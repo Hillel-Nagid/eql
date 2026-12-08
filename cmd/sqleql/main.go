@@ -48,17 +48,24 @@ Usage:
   sqleql parse-ddl [flags]   Parse MySQL or PostgreSQL 18 DDL into normalized JSON schema
 
 Check / Inspect Flags:
-  --dialect string     SQL dialect: postgres (PG18) or mysql (MySQL 8.0) (default "postgres")
-  --ddl string         CREATE TABLE DDL string or path to .sql file
-  --schema string      Path to JSON schema file (alternative to --ddl)
-  --q1 string          Original SQL query or path to .sql file
-  --q2 string          Candidate/rewritten SQL query or path to .sql file
-  --bound int          Max rows per base table (checks 0..N incrementally) (default 3)
-  --timeout duration   Z3 timeout per cardinality bound (default 5s)
-  --strict-order       Treat asymmetric top-level ORDER BY as blocking mismatch
-  --format string      Output format: json or compact (default "json")
-  --stdin              Read JSON checker.Request from stdin
-  --z3 string          Path to z3 binary (default "z3")
+  --dialect string        SQL dialect: postgres (PG18) or mysql (MySQL 8.0) (default "postgres")
+  --ddl string            CREATE TABLE DDL string or path to .sql file
+  --schema string         Path to JSON schema file (alternative to --ddl)
+  --q1 string             Original SQL query or path to .sql file
+  --q2 string             Candidate/rewritten SQL query or path to .sql file
+  --bound int             Max rows per base table (checks 0..N incrementally) (default 3)
+  --auto-bound            Automatically raise bound for LIMIT/OFFSET, HAVING, and window thresholds (default true)
+  --auto-bound-cap int    Maximum cardinality bound when --auto-bound is active (default 6)
+  --strict-numeric        Model exact NUMERIC(p,s) scale and INT2/INT4/INT8 column value bounds
+  --check-overflow        Detect asymmetric INT2/INT4/INT8 arithmetic overflow between Q1 and Q2
+  --validate-dsn string   Optional live PG18/MySQL DSN to confirm counterexamples & filter spurious models (CEGAR)
+  --minimize              Delta-minimize live-confirmed counterexamples to 1-minimal row sets (default true)
+  --cegar-rounds int      Max spurious CEGAR refinement rounds per bound when --validate-dsn is set (default 3)
+  --timeout duration      Z3 timeout per cardinality bound (default 5s)
+  --strict-order          Treat asymmetric top-level ORDER BY as blocking mismatch
+  --format string         Output format: json or compact (default "json")
+  --stdin                 Read JSON checker.Request from stdin
+  --z3 string             Path to z3 binary (default "z3")
 
 Exit codes:
   0  EQUIVALENT or EQUIVALENT_BOUNDED (or static inspect passed)
@@ -74,6 +81,13 @@ func runCheck(args []string, staticOnly bool) int {
 	q1Arg := fs.String("q1", "", "Query 1 SQL string or file path")
 	q2Arg := fs.String("q2", "", "Query 2 SQL string or file path")
 	bound := fs.Int("bound", checker.DefaultMaxBound, "Max rows per base table (0..N)")
+	autoBound := fs.Bool("auto-bound", true, "Automatically raise bound for LIMIT/HAVING/window thresholds")
+	autoBoundCap := fs.Int("auto-bound-cap", checker.DefaultAutoBoundCap, "Max bound when --auto-bound is active")
+	strictNumeric := fs.Bool("strict-numeric", false, "Exact NUMERIC(p,s) scale and INT bit-width bounds")
+	checkOverflow := fs.Bool("check-overflow", false, "Detect asymmetric INT2/INT4/INT8 arithmetic overflow")
+	validateDSN := fs.String("validate-dsn", "", "Optional live PG18/MySQL DSN for CEGAR counterexample validation")
+	minimize := fs.Bool("minimize", true, "Delta-minimize live-confirmed counterexamples")
+	cegarRounds := fs.Int("cegar-rounds", checker.DefaultMaxCEGARRounds, "Max CEGAR rounds per bound")
 	timeout := fs.Duration("timeout", checker.DefaultTimeoutPerN, "Z3 timeout per bound")
 	strictOrder := fs.Bool("strict-order", false, "Treat asymmetric ORDER BY as blocking")
 	format := fs.String("format", "json", "Output format: json or compact")
@@ -118,16 +132,23 @@ func runCheck(args []string, staticOnly bool) int {
 			}
 		}
 		req = checker.Request{
-			Dialect:       d,
-			DDL:           readFileOrInline(*ddlArg),
-			Schema:        s,
-			Q1:            readFileOrInline(*q1Arg),
-			Q2:            readFileOrInline(*q2Arg),
-			MaxBound:      *bound,
-			TimeoutPerN:   *timeout,
-			StrictOrderBy: *strictOrder,
-			StaticOnly:    staticOnly,
-			Z3Binary:      *z3Bin,
+			Dialect:                d,
+			DDL:                    readFileOrInline(*ddlArg),
+			Schema:                 s,
+			Q1:                     readFileOrInline(*q1Arg),
+			Q2:                     readFileOrInline(*q2Arg),
+			MaxBound:               *bound,
+			AutoBound:              *autoBound,
+			AutoBoundCap:           *autoBoundCap,
+			StrictNumeric:          *strictNumeric,
+			CheckOverflow:          *checkOverflow,
+			ValidateDSN:            *validateDSN,
+			MinimizeCounterexample: *minimize,
+			MaxCEGARRounds:         *cegarRounds,
+			TimeoutPerN:            *timeout,
+			StrictOrderBy:          *strictOrder,
+			StaticOnly:             staticOnly,
+			Z3Binary:               *z3Bin,
 		}
 	}
 

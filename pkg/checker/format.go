@@ -20,8 +20,16 @@ func (r Result) FormatJSON(pretty bool) string {
 // FormatCompact renders a token-efficient structured text report designed for LLM context windows.
 func (r Result) FormatCompact() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "VERDICT: %s | ACTION: %s | DIALECT: %s | SEMANTICS: %s | BOUND: %d/%d | TIME: %dms\n",
-		r.Verdict, r.NextAction, r.Dialect, r.Semantics, r.VerifiedBound, r.RequestedBound, r.TotalElapsedMS)
+	effBound := r.EffectiveBound
+	if effBound == 0 {
+		effBound = r.RequestedBound
+	}
+	boundStr := fmt.Sprintf("%d/%d", r.VerifiedBound, effBound)
+	if r.AutoBumpedBound {
+		boundStr += fmt.Sprintf(" (auto-bumped from %d)", r.RequestedBound)
+	}
+	fmt.Fprintf(&b, "VERDICT: %s | ACTION: %s | DIALECT: %s | SEMANTICS: %s | BOUND: %s | TIME: %dms\n",
+		r.Verdict, r.NextAction, r.Dialect, r.Semantics, boundStr, r.TotalElapsedMS)
 	fmt.Fprintf(&b, "SUMMARY: %s\n", r.Summary)
 
 	if len(r.BlockingIssues) > 0 {
@@ -37,8 +45,18 @@ func (r Result) FormatCompact() string {
 
 	if r.Counterexample != nil {
 		ce := r.Counterexample
-		fmt.Fprintf(&b, "COUNTEREXAMPLE (bound=%d, %s):\n", ce.Bound, ce.Semantics)
+		meta := fmt.Sprintf("bound=%d, %s", ce.Bound, ce.Semantics)
+		if ce.LiveVerified {
+			meta += ", live-verified"
+		}
+		if ce.Minimized {
+			meta += ", minimized"
+		}
+		fmt.Fprintf(&b, "COUNTEREXAMPLE (%s):\n", meta)
 		fmt.Fprintf(&b, "  DIFF: %s\n", ce.DiffSummary)
+		if ce.Q1Overflow || ce.Q2Overflow {
+			fmt.Fprintf(&b, "  OVERFLOW: q1=%v, q2=%v\n", ce.Q1Overflow, ce.Q2Overflow)
+		}
 		for _, tbl := range ce.Tables {
 			fmt.Fprintf(&b, "  TABLE %s(%s): ", tbl.Table, strings.Join(tbl.Columns, ", "))
 			if len(tbl.Rows) == 0 {

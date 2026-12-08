@@ -28,6 +28,15 @@ go test -v ./...
   --format compact
 ```
 
+### Supported Verification Features & Flags
+
+- **Correlated subqueries & `LATERAL` joins**: correlated `EXISTS`/`NOT EXISTS`, `IN`/`NOT IN`, scalar subqueries, and `LATERAL` joins (`FROM a, LATERAL (...)`, `LEFT/INNER JOIN LATERAL`).
+- **PostgreSQL `FILTER (WHERE ...)`**: automatically desugared to `CASE WHEN` aggregates.
+- **Bounded window functions**: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with `PARTITION BY`, `ORDER BY`, named `WINDOW` clauses, and `ROWS`/`RANGE` frames (PostgreSQL 18 & MySQL 8.0).
+- **Adaptive cardinality bounds (`--auto-bound`, `--auto-bound-cap`)**: automatically raises the verification bound up to `--auto-bound-cap` (default `6`) when `LIMIT`/`OFFSET`, `HAVING COUNT`, or window frame offsets exceed `--bound`.
+- **Live DB counterexample validation & CEGAR (`--validate-dsn`, `--minimize`, `--cegar-rounds`)**: validates SMT counterexamples inside rolled-back temp schemas (PostgreSQL) or session temp tables (MySQL), filters spurious models via blocking clauses, and delta-minimizes confirmed counterexamples.
+- **Exact numeric scale & integer overflow (`--strict-numeric`, `--check-overflow`)**: models `NUMERIC(p, s)` scaled-integer grids, `ROUND(x, s)`, `CAST(... AS NUMERIC(p, s) / SMALLINT / INT / BIGINT)`, and detects asymmetric integer arithmetic overflow.
+
 ### Fast static pre-check only (syntax, schema, VeriEQL limitations)
 
 ```bash

@@ -9,11 +9,14 @@ import (
 	"sqleql/pkg/frontend"
 	"sqleql/pkg/schema"
 	"sqleql/pkg/smt"
+	"sqleql/pkg/validator"
 )
 
 const (
-	DefaultMaxBound    = 3
-	DefaultTimeoutPerN = 5 * time.Second
+	DefaultMaxBound       = 3
+	DefaultAutoBoundCap   = 6
+	DefaultMaxCEGARRounds = 3
+	DefaultTimeoutPerN    = 5 * time.Second
 )
 
 // Check executes the complete static + incremental bounded VeriEQL verification pipeline.
@@ -22,6 +25,12 @@ func Check(ctx context.Context, req Request) Result {
 
 	if req.MaxBound <= 0 {
 		req.MaxBound = DefaultMaxBound
+	}
+	if req.AutoBoundCap <= 0 {
+		req.AutoBoundCap = DefaultAutoBoundCap
+	}
+	if req.MaxCEGARRounds <= 0 {
+		req.MaxCEGARRounds = DefaultMaxCEGARRounds
 	}
 	if req.TimeoutPerN <= 0 {
 		req.TimeoutPerN = DefaultTimeoutPerN
@@ -33,6 +42,7 @@ func Check(ctx context.Context, req Request) Result {
 	res := Result{
 		Dialect:        req.Dialect,
 		RequestedBound: req.MaxBound,
+		EffectiveBound: req.MaxBound,
 		Method:         "static",
 	}
 
@@ -80,7 +90,40 @@ func Check(ctx context.Context, req Request) Result {
 		StrictOrderBy: req.StrictOrderBy,
 	})
 	res.RecommendedMinBound = pa.RecommendedMinBound
-	res.Caveats = append(res.Caveats, pa.Caveats()...)
+
+	// 2b. Adaptive cardinality bound (AutoBound): raise effective bound to cover LIMIT/HAVING/window thresholds.
+	effectiveBound := req.MaxBound
+	if req.AutoBound && pa.RecommendedMinBound > effectiveBound {
+		target := pa.RecommendedMinBound
+		if target > req.AutoBoundCap {
+			target = req.AutoBoundCap
+		}
+		if target > effectiveBound {
+			effectiveBound = target
+			res.EffectiveBound = effectiveBound
+			res.AutoBumpedBound = true
+		}
+	}
+
+	for _, cav := range pa.Caveats() {
+		// Suppress small-scope warning if AutoBound raised effectiveBound to satisfy RecommendedMinBound.
+		if cav.Code == frontend.CodeSmallScopeThreshold && effectiveBound >= pa.RecommendedMinBound {
+			continue
+		}
+		res.Caveats = append(res.Caveats, cav)
+	}
+	if res.AutoBumpedBound {
+		res.Caveats = append(res.Caveats, frontend.Issue{
+			Code:     frontend.CodeAutoBoundApplied,
+			Severity: frontend.SeverityInfo,
+			Category: frontend.CategoryLimitation,
+			Query:    "pair",
+			Feature:  "AUTO_BOUND",
+			Message: fmt.Sprintf("automatically raised verification bound from N=%d to N=%d (recommended=%d, cap=%d) to cover query cardinality thresholds",
+				req.MaxBound, effectiveBound, pa.RecommendedMinBound, req.AutoBoundCap),
+		})
+	}
+
 	if pa.UseListSemantics {
 		res.Semantics = "list"
 	} else {
@@ -108,7 +151,7 @@ func Check(ctx context.Context, req Request) Result {
 		res.Verdict = VerdictEquivalent
 		res.NextAction = ActionAcceptRewrite
 		res.Method = "canonical_ir"
-		res.VerifiedBound = req.MaxBound
+		res.VerifiedBound = effectiveBound
 		res.Summary = "Queries are structurally identical after canonical IR lowering (provably equivalent for all cardinalities)."
 		res.TotalElapsedMS = time.Since(start).Milliseconds()
 		return res
@@ -123,61 +166,137 @@ func Check(ctx context.Context, req Request) Result {
 		return res
 	}
 
-	// 4. Incremental bounded SMT verification: N = 1 .. MaxBound.
+	// 4. Optional live-DB counterexample validator (Stage 3 CEGAR + delta-minimization).
+	liveVal := req.LiveValidator
+	if liveVal == nil && req.ValidateDSN != "" {
+		liveVal = validator.NewSQLValidator(req.ValidateDSN)
+	}
+
+	// 5. Incremental bounded SMT verification: N = 1 .. effectiveBound.
 	res.Method = "bounded_smt"
 	eng := smt.NewEngine(req.Z3Binary)
 
-	for bound := 1; bound <= req.MaxBound; bound++ {
-		out := eng.VerifyAtBound(ctx, smt.VerifyRequest{
-			Dialect:          req.Dialect,
-			Schema:           s,
-			Q1:               pa.Q1.IR,
-			Q2:               pa.Q2.IR,
-			Bound:            bound,
-			UseListSemantics: pa.UseListSemantics,
-			Timeout:          req.TimeoutPerN,
-		})
-		res.Bounds = append(res.Bounds, BoundTiming{
-			Bound:     bound,
-			Status:    string(out.Status),
-			ElapsedMS: out.Elapsed.Milliseconds(),
-		})
+	for bound := 1; bound <= effectiveBound; bound++ {
+		var excluded []smt.ExcludedDB
+		cegarRounds := 0
 
-		switch out.Status {
-		case smt.StatusUnsat:
-			res.VerifiedBound = bound
-			continue
+		for {
+			out := eng.VerifyAtBound(ctx, smt.VerifyRequest{
+				Dialect:          req.Dialect,
+				Schema:           s,
+				Q1:               pa.Q1.IR,
+				Q2:               pa.Q2.IR,
+				Bound:            bound,
+				UseListSemantics: pa.UseListSemantics,
+				StrictNumeric:    req.StrictNumeric,
+				CheckOverflow:    req.CheckOverflow,
+				ExcludedModels:   excluded,
+				Timeout:          req.TimeoutPerN,
+			})
+			res.Bounds = append(res.Bounds, BoundTiming{
+				Bound:     bound,
+				Status:    string(out.Status),
+				ElapsedMS: out.Elapsed.Milliseconds(),
+			})
 
-		case smt.StatusSat:
-			res.Verdict = VerdictNotEquivalent
-			res.NextAction = ActionFixFromCounterex
-			res.Counterexample = out.Counterexample
-			diff := "outputs differ"
-			if out.Counterexample != nil && out.Counterexample.DiffSummary != "" {
-				diff = out.Counterexample.DiffSummary
+			switch out.Status {
+			case smt.StatusUnsat:
+				res.VerifiedBound = bound
+				goto nextBound
+
+			case smt.StatusSat:
+				ce := out.Counterexample
+				if liveVal != nil && ce != nil {
+					vOut, vErr := liveVal.Validate(ctx, req.Dialect, req.DDL, s, req.Q1, req.Q2, ce.Tables, pa.UseListSemantics)
+					if vErr != nil {
+						ce.LiveStatus = fmt.Sprintf("error: %v", vErr)
+						res.Caveats = append(res.Caveats, frontend.Issue{
+							Code:     "LIVE_VALIDATION_ERROR",
+							Severity: frontend.SeverityCaveat,
+							Category: frontend.CategoryLimitation,
+							Query:    "pair",
+							Feature:  "LIVE_VALIDATOR",
+							Message:  fmt.Sprintf("live DB validation failed: %v (returning unverified SMT counterexample)", vErr),
+						})
+					} else if vOut.Confirmed {
+						ce.LiveVerified = true
+						ce.LiveStatus = "confirmed"
+						if vOut.Q1Rows != nil || vOut.Q1Err != "" {
+							ce.Q1Result.Rows = vOut.Q1Rows
+						}
+						if vOut.Q2Rows != nil || vOut.Q2Err != "" {
+							ce.Q2Result.Rows = vOut.Q2Rows
+						}
+						if vOut.DiffReason != "" {
+							ce.DiffSummary = vOut.DiffReason
+						}
+						if req.MinimizeCounterexample {
+							if minCE, changed, mErr := validator.Minimize(ctx, liveVal, req.Dialect, req.DDL, s, req.Q1, req.Q2, ce, pa.UseListSemantics); mErr == nil && changed {
+								ce = minCE
+							}
+						}
+					} else {
+						// Spurious SMT counterexample: exclude concrete base-table model and re-solve (CEGAR).
+						res.CEGARFilteredCount++
+						cegarRounds++
+						if cegarRounds < req.MaxCEGARRounds {
+							excluded = append(excluded, smt.ExcludedDB{Tables: ce.Tables})
+							continue
+						}
+						res.Caveats = append(res.Caveats, frontend.Issue{
+							Code:     "CEGAR_SPURIOUS_EXHAUSTED",
+							Severity: frontend.SeverityCaveat,
+							Category: frontend.CategoryLimitation,
+							Query:    "pair",
+							Feature:  "LIVE_VALIDATOR",
+							Message:  fmt.Sprintf("filtered %d spurious SMT counterexample(s) at bound N=%d via live DB validation (%s)", cegarRounds, bound, vOut.DiffReason),
+						})
+						res.VerifiedBound = bound
+						goto nextBound
+					}
+				}
+
+				res.Verdict = VerdictNotEquivalent
+				res.NextAction = ActionFixFromCounterex
+				res.Counterexample = ce
+				diff := "outputs differ"
+				if ce != nil && ce.DiffSummary != "" {
+					diff = ce.DiffSummary
+				}
+				verifiedTag := ""
+				if ce != nil && ce.LiveVerified {
+					verifiedTag = ", live-DB confirmed"
+					if ce.Minimized {
+						verifiedTag += " & minimized"
+					}
+				}
+				res.Summary = fmt.Sprintf("Not equivalent under %s semantics (counterexample at bound N=%d%s): %s.", res.Semantics, bound, verifiedTag, diff)
+				res.TotalElapsedMS = time.Since(start).Milliseconds()
+				return res
+
+			case smt.StatusTimeout, smt.StatusUnknown, smt.StatusError:
+				res.Verdict = VerdictUnknown
+				res.NextAction = ActionRetryOrFallback
+				reason := out.ErrMsg
+				if reason == "" {
+					reason = string(out.Status)
+				}
+				res.Summary = fmt.Sprintf("SMT solver returned %s at bound N=%d (verified up to N=%d): %s.",
+					out.Status, bound, res.VerifiedBound, reason)
+				res.TotalElapsedMS = time.Since(start).Milliseconds()
+				return res
 			}
-			res.Summary = fmt.Sprintf("Not equivalent under %s semantics (counterexample at bound N=%d): %s.", res.Semantics, bound, diff)
-			res.TotalElapsedMS = time.Since(start).Milliseconds()
-			return res
-
-		case smt.StatusTimeout, smt.StatusUnknown, smt.StatusError:
-			res.Verdict = VerdictUnknown
-			res.NextAction = ActionRetryOrFallback
-			reason := out.ErrMsg
-			if reason == "" {
-				reason = string(out.Status)
-			}
-			res.Summary = fmt.Sprintf("SMT solver returned %s at bound N=%d (verified up to N=%d): %s.",
-				out.Status, bound, res.VerifiedBound, reason)
-			res.TotalElapsedMS = time.Since(start).Milliseconds()
-			return res
 		}
+	nextBound:
 	}
 
 	res.Verdict = VerdictEquivalentBounded
 	res.NextAction = ActionAcceptRewrite
 	res.Summary = fmt.Sprintf("Equivalent for all valid %s databases with 0..%d rows per table under %s semantics.",
-		req.Dialect, req.MaxBound, res.Semantics)
+		req.Dialect, effectiveBound, res.Semantics)
+	if res.CEGARFilteredCount > 0 {
+		res.Summary += fmt.Sprintf(" (%d spurious SMT model(s) filtered by live DB.)", res.CEGARFilteredCount)
+	}
 	if len(res.Caveats) > 0 {
 		res.Summary += fmt.Sprintf(" (%d caveat(s) noted.)", len(res.Caveats))
 	}

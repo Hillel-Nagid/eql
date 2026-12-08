@@ -61,6 +61,14 @@ func parseMySQLDDL(ddl string) (*Schema, []string, error) {
 				RawType:  rawType,
 				Nullable: true,
 			}
+			c.BitWidth, c.Precision, c.Scale = ParseNumericSpec(rawType)
+			if col.Tp != nil && c.Type == TypeFloat && col.Tp.GetFlen() > 0 && col.Tp.GetDecimal() >= 0 {
+				upper := strings.ToUpper(rawType)
+				if strings.HasPrefix(upper, "DECIMAL") || strings.HasPrefix(upper, "NUMERIC") || strings.HasPrefix(upper, "DEC") || strings.HasPrefix(upper, "FIXED") {
+					c.Precision = col.Tp.GetFlen()
+					c.Scale = col.Tp.GetDecimal()
+				}
+			}
 
 			for _, opt := range col.Options {
 				switch opt.Tp {
@@ -384,6 +392,20 @@ func parsePostgresDDL(ddl string) (*Schema, []string, error) {
 					Type:     NormalizeSQLType(rawType),
 					RawType:  rawType,
 					Nullable: !col.GetIsNotNull(),
+				}
+				c.BitWidth, c.Precision, c.Scale = ParseNumericSpec(rawType)
+				if mods := col.GetTypeName().GetTypmods(); len(mods) > 0 && c.Type == TypeFloat {
+					upper := strings.ToUpper(rawType)
+					if upper == "NUMERIC" || upper == "DECIMAL" {
+						if ac := mods[0].GetAConst(); ac != nil && ac.GetIval() != nil {
+							c.Precision = int(ac.GetIval().GetIval())
+						}
+						if len(mods) >= 2 {
+							if ac := mods[1].GetAConst(); ac != nil && ac.GetIval() != nil {
+								c.Scale = int(ac.GetIval().GetIval())
+							}
+						}
+					}
 				}
 				upperRaw := strings.ToUpper(rawType)
 				if upperRaw == "SERIAL" || upperRaw == "BIGSERIAL" || upperRaw == "SMALLSERIAL" {

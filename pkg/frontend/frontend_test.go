@@ -102,22 +102,31 @@ func TestVeriEQLLimitationsDetection(t *testing.T) {
 	for _, d := range []dialect.Dialect{dialect.MySQL, dialect.Postgres} {
 		s := testSchema(t, d)
 
-		// Correlated subquery
+		// Correlated subquery is now supported!
 		pa := AnalyzePair(d,
 			"SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM depts d WHERE d.id = u.dept_id)",
 			"SELECT u.id FROM users u JOIN depts d ON d.id = u.dept_id",
 			s, AnalyzeOptions{MaxBound: 3})
-		if pa.CanVerify() || !hasCode(pa.Issues, CodeCorrelatedSubquery) {
-			t.Fatalf("[%s] expected CORRELATED_SUBQUERY, got issues: %+v", d, pa.Issues)
+		if !pa.CanVerify() || !pa.Q1.Profile.HasCorrelatedSubq {
+			t.Fatalf("[%s] expected correlated subquery to be supported and flagged, got issues: %+v", d, pa.Issues)
 		}
 
-		// Window function
+		// Supported window function (ROW_NUMBER) lowers cleanly with ROW_NUMBER ties caveat
 		pa = AnalyzePair(d,
 			"SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM users",
 			"SELECT id, salary FROM users",
 			s, AnalyzeOptions{MaxBound: 3})
+		if !pa.CanVerify() || !pa.Q1.Profile.HasWindowFunctions || !hasCode(pa.Issues, CodeWindowTiesCaveat) {
+			t.Fatalf("[%s] expected ROW_NUMBER to be supported with caveat, got issues: %+v", d, pa.Issues)
+		}
+
+		// Unsupported window function (LAG) is still rejected
+		pa = AnalyzePair(d,
+			"SELECT id, LAG(salary) OVER (ORDER BY id) FROM users",
+			"SELECT id, salary FROM users",
+			s, AnalyzeOptions{MaxBound: 3})
 		if pa.CanVerify() || !hasCode(pa.Issues, CodeWindowFunction) {
-			t.Fatalf("[%s] expected WINDOW_FUNCTION_UNSUPPORTED, got issues: %+v", d, pa.Issues)
+			t.Fatalf("[%s] expected WINDOW_FUNCTION for unsupported LAG, got issues: %+v", d, pa.Issues)
 		}
 
 		// Recursive CTE
@@ -189,22 +198,22 @@ func TestPostgres18SpecificFeatures(t *testing.T) {
 		t.Fatalf("expected DISTINCT_ON_UNSUPPORTED, got: %+v", pa.Issues)
 	}
 
-	// Unsupported PG FILTER (WHERE ...)
+	// PG FILTER (WHERE ...) is now automatically desugared into CASE WHEN!
 	pa = AnalyzePair(dialect.Postgres,
 		"SELECT COUNT(*) FILTER (WHERE salary > 50) FROM users",
 		"SELECT COUNT(CASE WHEN salary > 50 THEN 1 END) FROM users",
 		s, AnalyzeOptions{MaxBound: 3})
-	if pa.CanVerify() || !hasCode(pa.Issues, CodeAggregateFilter) {
-		t.Fatalf("expected AGGREGATE_FILTER_UNSUPPORTED, got: %+v", pa.Issues)
+	if !pa.CanVerify() || !pa.StructurallyIdentical {
+		t.Fatalf("expected FILTER (WHERE ...) to desugar cleanly and match CASE WHEN canonically, got: %+v", pa.Issues)
 	}
 
-	// Unsupported PG LATERAL join
+	// PG LATERAL join is now supported!
 	pa = AnalyzePair(dialect.Postgres,
 		"SELECT u.id FROM users u, LATERAL (SELECT d.id FROM depts d WHERE d.id = u.dept_id) sub",
 		"SELECT u.id FROM users u JOIN depts d ON d.id = u.dept_id",
 		s, AnalyzeOptions{MaxBound: 3})
-	if pa.CanVerify() || !hasCode(pa.Issues, CodeLateralJoin) {
-		t.Fatalf("expected LATERAL_JOIN_UNSUPPORTED, got: %+v", pa.Issues)
+	if !pa.CanVerify() || !pa.Q1.Profile.HasCorrelatedSubq {
+		t.Fatalf("expected LATERAL join to be supported, got: %+v", pa.Issues)
 	}
 
 	// Unsupported FETCH FIRST ... WITH TIES

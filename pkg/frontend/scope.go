@@ -54,10 +54,13 @@ func (sc *Scope) LookupTable(name string) ([]ir.Attr, bool) {
 	out := make([]ir.Attr, len(tbl.Columns))
 	for i, c := range tbl.Columns {
 		out[i] = ir.Attr{
-			Table:    lower,
-			Name:     strings.ToLower(c.Name),
-			Type:     c.Type,
-			Nullable: c.Nullable,
+			Table:     lower,
+			Name:      strings.ToLower(c.Name),
+			Type:      c.Type,
+			Nullable:  c.Nullable,
+			BitWidth:  c.BitWidth,
+			Precision: c.Precision,
+			Scale:     c.Scale,
 		}
 	}
 	return out, true
@@ -72,8 +75,8 @@ type ResolveResult struct {
 }
 
 // ResolveColumn resolves an optionally qualified column reference against the current
-// scope. If not found in the current scope, it checks enclosing scopes to detect
-// correlated subqueries statically.
+// scope. If not found in the current scope, it walks enclosing tuple-bearing scopes
+// and returns a correlated ColRef with OuterDepth >= 1.
 func (sc *Scope) ResolveColumn(table, col string) ResolveResult {
 	tl := strings.ToLower(table)
 	cl := strings.ToLower(col)
@@ -84,10 +87,14 @@ func (sc *Scope) ResolveColumn(table, col string) ResolveResult {
 		a := sc.Attrs[idx]
 		return ResolveResult{
 			Col: &ir.ColRef{
-				Index: idx,
-				Table: a.Table,
-				Name:  a.Name,
-				Type:  a.Type,
+				Index:      idx,
+				OuterDepth: 0,
+				Table:      a.Table,
+				Name:       a.Name,
+				Type:       a.Type,
+				BitWidth:   a.BitWidth,
+				Precision:  a.Precision,
+				Scale:      a.Scale,
 			},
 		}
 	}
@@ -95,10 +102,33 @@ func (sc *Scope) ResolveColumn(table, col string) ResolveResult {
 		return ResolveResult{Ambiguous: true}
 	}
 
-	// Not found in current scope: inspect outer scopes to detect correlation.
+	// Not found in current scope: walk enclosing tuple-bearing scopes for correlated references.
+	depth := 0
 	for outer := sc.Outer; outer != nil; outer = outer.Outer {
-		if len(findMatches(outer.Attrs, tl, cl)) > 0 {
-			return ResolveResult{Correlated: true}
+		if len(outer.Attrs) == 0 {
+			continue
+		}
+		depth++
+		om := findMatches(outer.Attrs, tl, cl)
+		if len(om) == 1 {
+			idx := om[0]
+			a := outer.Attrs[idx]
+			return ResolveResult{
+				Correlated: true,
+				Col: &ir.ColRef{
+					Index:      idx,
+					OuterDepth: depth,
+					Table:      a.Table,
+					Name:       a.Name,
+					Type:       a.Type,
+					BitWidth:   a.BitWidth,
+					Precision:  a.Precision,
+					Scale:      a.Scale,
+				},
+			}
+		}
+		if len(om) > 1 {
+			return ResolveResult{Ambiguous: true, Correlated: true}
 		}
 	}
 
@@ -156,6 +186,23 @@ func ContainsAgg(e ir.Expr) bool {
 		return ContainsAgg(n.Left) || ContainsAgg(n.Right)
 	case *ir.CastExpr:
 		return ContainsAgg(n.Arg)
+	case *ir.RoundExpr:
+		return ContainsAgg(n.Arg)
+	case *ir.WindowExpr:
+		if ContainsAgg(n.Arg) {
+			return true
+		}
+		for _, p := range n.PartitionBy {
+			if ContainsAgg(p) {
+				return true
+			}
+		}
+		for _, o := range n.OrderBy {
+			if ContainsAgg(o.Expr) {
+				return true
+			}
+		}
+		return false
 	case *ir.InListExpr:
 		if ContainsAgg(n.Expr) {
 			return true
@@ -191,6 +238,9 @@ func ValidateGroupByExpr(e ir.Expr, groupBy []ir.Expr) (badCol string, ok bool) 
 	case *ir.Literal:
 		return "", true
 	case *ir.ColRef:
+		if n.OuterDepth > 0 {
+			return "", true
+		}
 		return FormatColName(n.Table, n.Name), false
 	case *ir.UnaryExpr:
 		return ValidateGroupByExpr(n.Arg, groupBy)
@@ -223,6 +273,23 @@ func ValidateGroupByExpr(e ir.Expr, groupBy []ir.Expr) (badCol string, ok bool) 
 		return ValidateGroupByExpr(n.Right, groupBy)
 	case *ir.CastExpr:
 		return ValidateGroupByExpr(n.Arg, groupBy)
+	case *ir.RoundExpr:
+		return ValidateGroupByExpr(n.Arg, groupBy)
+	case *ir.WindowExpr:
+		if bad, ok := ValidateGroupByExpr(n.Arg, groupBy); !ok {
+			return bad, false
+		}
+		for _, p := range n.PartitionBy {
+			if bad, ok := ValidateGroupByExpr(p, groupBy); !ok {
+				return bad, false
+			}
+		}
+		for _, o := range n.OrderBy {
+			if bad, ok := ValidateGroupByExpr(o.Expr, groupBy); !ok {
+				return bad, false
+			}
+		}
+		return "", true
 	case *ir.InListExpr:
 		if bad, ok := ValidateGroupByExpr(n.Expr, groupBy); !ok {
 			return bad, false

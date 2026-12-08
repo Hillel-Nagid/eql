@@ -14,11 +14,12 @@ import (
 )
 
 type pgLowerer struct {
-	queryID string
-	schema  *schema.Schema
-	profile QueryProfile
-	issues  []Issue
-	inAgg   bool
+	queryID      string
+	schema       *schema.Schema
+	profile      QueryProfile
+	issues       []Issue
+	inAgg        bool
+	namedWindows map[string]*pg_query.WindowDef
 }
 
 func analyzePostgres(queryID, sql string, s *schema.Schema) *SingleAnalysis {
@@ -182,12 +183,18 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			"remove the INTO clause to verify the underlying SELECT query")
 		return nil
 	}
+	prevWin := l.namedWindows
 	if len(st.GetWindowClause()) > 0 {
-		l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW",
-			"WINDOW definitions and window functions are not supported by VeriEQL",
-			"rewrite window functions using GROUP BY / self-joins when possible, or validate against Postgres")
-		return nil
+		l.namedWindows = make(map[string]*pg_query.WindowDef, len(st.GetWindowClause()))
+		for _, wn := range st.GetWindowClause() {
+			if wd := wn.GetWindowDef(); wd != nil && wd.GetName() != "" {
+				l.namedWindows[strings.ToLower(wd.GetName())] = wd
+			}
+		}
+	} else {
+		l.namedWindows = nil
 	}
+	defer func() { l.namedWindows = prevWin }()
 
 	// Handle Set Operations (UNION / INTERSECT / EXCEPT).
 	if st.GetOp() != pg_query.SetOperation_SETOP_NONE && st.GetOp() != pg_query.SetOperation_SET_OPERATION_UNDEFINED {
@@ -282,7 +289,15 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 	sc := baseScope.Child()
 	var fromQ ir.Query
 	for _, fn := range st.GetFromClause() {
-		nextQ := l.lowerFromNode(fn, sc)
+		var leftScope *Scope
+		isLat := pgIsLateralNode(fn)
+		if isLat && fromQ != nil {
+			leftScope = sc.Child()
+			leftScope.Attrs = fromQ.OutputAttrs()
+		} else {
+			leftScope = sc
+		}
+		nextQ := l.lowerFromNode(fn, leftScope)
 		if nextQ == nil {
 			return nil
 		}
@@ -290,7 +305,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			fromQ = nextQ
 		} else {
 			combined := append(slices.Clone(fromQ.OutputAttrs()), nextQ.OutputAttrs()...)
-			fromQ = &ir.Join{Type: ir.JoinCross, Left: fromQ, Right: nextQ, Attrs: combined}
+			fromQ = &ir.Join{Type: ir.JoinCross, Left: fromQ, Right: nextQ, Lateral: isLat, Attrs: combined}
 		}
 	}
 	sc.Attrs = fromQ.OutputAttrs()
@@ -597,8 +612,17 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 
 	if je := n.GetJoinExpr(); je != nil {
 		leftQ := l.lowerFromNode(je.GetLarg(), sc)
-		rightQ := l.lowerFromNode(je.GetRarg(), sc)
-		if leftQ == nil || rightQ == nil {
+		if leftQ == nil {
+			return nil
+		}
+		isLat := pgIsLateralNode(je.GetRarg())
+		rightScope := sc
+		if isLat {
+			rightScope = sc.Child()
+			rightScope.Attrs = leftQ.OutputAttrs()
+		}
+		rightQ := l.lowerFromNode(je.GetRarg(), rightScope)
+		if rightQ == nil {
 			return nil
 		}
 		var jt ir.JoinType
@@ -618,6 +642,11 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			} else {
 				jt = ir.JoinInner
 			}
+		}
+		if isLat && (jt == ir.JoinRight || jt == ir.JoinFull) {
+			l.addBlocking(CodeLateralJoin, CategoryUnsupported, "RIGHT/FULL LATERAL",
+				"RIGHT/FULL JOIN LATERAL is invalid in PostgreSQL", "")
+			return nil
 		}
 
 		leftAttrs := leftQ.OutputAttrs()
@@ -660,15 +689,12 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			}
 		}
 
-		return &ir.Join{Type: jt, Left: leftQ, Right: rightQ, On: onExpr, Attrs: combined}
+		return &ir.Join{Type: jt, Left: leftQ, Right: rightQ, On: onExpr, Lateral: isLat, Attrs: combined}
 	}
 
 	if rs := n.GetRangeSubselect(); rs != nil {
 		if rs.GetLateral() {
-			l.addBlocking(CodeLateralJoin, CategoryUnsupported, "LATERAL",
-				"LATERAL subqueries are correlated joins and are not supported by VeriEQL",
-				"rewrite LATERAL joins into standard JOIN + GROUP BY / CTE when possible")
-			return nil
+			l.profile.HasCorrelatedSubq = true
 		}
 		l.profile.HasSubqueries = true
 		subSel := rs.GetSubquery().GetSelectStmt()
@@ -886,12 +912,6 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			col = parts[len(parts)-1]
 		}
 		res := sc.ResolveColumn(tbl, col)
-		if res.Correlated {
-			l.addBlocking(CodeCorrelatedSubquery, CategoryUnsupported, "CORRELATED_SUBQUERY",
-				fmt.Sprintf("correlated subquery references outer column %q (unsupported by VeriEQL)", FormatColName(tbl, col)),
-				"decorrelate the subquery using an explicit JOIN, CTE, or GROUP BY")
-			return nil
-		}
 		if res.Ambiguous {
 			l.addBlocking(CodeAmbiguousColumn, CategorySchema, "COLUMN",
 				fmt.Sprintf("ambiguous column reference %q", FormatColName(tbl, col)),
@@ -903,6 +923,9 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 				fmt.Sprintf("unknown column %q", FormatColName(tbl, col)),
 				"verify column name against table schema and FROM aliases")
 			return nil
+		}
+		if res.Correlated {
+			l.profile.HasCorrelatedSubq = true
 		}
 		return res.Col
 	}
@@ -1077,10 +1100,24 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 				return &ir.Literal{Type: schema.TypeDate, StrVal: lit.StrVal}
 			}
 		}
+		bw, prec, scale := schema.ParseNumericSpec(rawType)
+		if mods := tc.GetTypeName().GetTypmods(); len(mods) > 0 && targetType == schema.TypeFloat {
+			upper := strings.ToUpper(rawType)
+			if upper == "NUMERIC" || upper == "DECIMAL" {
+				if ac := mods[0].GetAConst(); ac != nil && ac.GetIval() != nil {
+					prec = int(ac.GetIval().GetIval())
+				}
+				if len(mods) >= 2 {
+					if ac := mods[1].GetAConst(); ac != nil && ac.GetIval() != nil {
+						scale = int(ac.GetIval().GetIval())
+					}
+				}
+			}
+		}
 		if targetType == schema.TypeFloat {
 			l.profile.HasFloatOrAvg = true
 		}
-		return &ir.CastExpr{Arg: arg, TargetType: targetType}
+		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Precision: prec, Scale: scale}
 	}
 
 	if fc := n.GetFuncCall(); fc != nil {
@@ -1292,16 +1329,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 	fn := strings.ToUpper(parts[len(parts)-1])
 
 	if fc.GetOver() != nil {
-		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn,
-			fmt.Sprintf("window function %s(...) OVER (...) is not supported by VeriEQL", fn),
-			"rewrite window functions using GROUP BY / self-joins when possible, or validate against Postgres")
-		return nil
-	}
-	if fc.GetAggFilter() != nil {
-		l.addBlocking(CodeAggregateFilter, CategoryUnsupported, "FILTER (WHERE ...)",
-			fmt.Sprintf("aggregate FILTER (WHERE ...) on %s is not directly supported; rewrite as %s(CASE WHEN cond THEN expr END)", fn, fn),
-			fmt.Sprintf("rewrite `%s(x) FILTER (WHERE cond)` to `%s(CASE WHEN cond THEN x END)`", fn, fn))
-		return nil
+		return l.lowerPGWindowFunc(fn, fc, sc, allowAgg)
 	}
 	if len(fc.GetAggOrder()) > 0 || fc.GetAggWithinGroup() {
 		l.addBlocking(CodeUnsupportedAggregate, CategoryUnsupported, fn,
@@ -1309,7 +1337,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		return nil
 	}
 
-	// Aggregates.
+	// Aggregates (with automatic semantics-preserving desugaring of FILTER (WHERE ...)).
 	switch fn {
 	case "COUNT", "SUM", "AVG", "MIN", "MAX", "BOOL_AND", "EVERY", "BOOL_OR":
 		if !allowAgg {
@@ -1326,11 +1354,37 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		l.inAgg = true
 		defer func() { l.inAgg = false }()
 
+		var filterPred ir.Expr
+		if fc.GetAggFilter() != nil {
+			filterPred = l.lowerExpr(fc.GetAggFilter(), sc, false)
+			if filterPred == nil {
+				return nil
+			}
+		}
+		wrapFilter := func(arg ir.Expr) ir.Expr {
+			if filterPred == nil {
+				return arg
+			}
+			return &ir.CaseExpr{
+				Whens: []ir.CaseWhen{{Cond: filterPred, Result: arg}},
+				Else:  nil,
+				Type:  arg.ExprType(),
+			}
+		}
+
 		if fn == "COUNT" {
 			if fc.GetAggStar() {
 				if fc.GetAggDistinct() {
 					l.addBlocking(CodeSyntaxError, CategorySyntax, "COUNT", "COUNT(DISTINCT *) is invalid SQL", "")
 					return nil
+				}
+				if filterPred != nil {
+					// COUNT(*) FILTER (WHERE p) === COUNT(CASE WHEN p THEN 1 END)
+					return &ir.AggExpr{
+						Func: ir.AggCount,
+						Arg:  wrapFilter(&ir.Literal{Type: schema.TypeInt, IntVal: 1}),
+						Type: schema.TypeInt,
+					}
 				}
 				return &ir.AggExpr{Func: ir.AggCount, Star: true, Type: schema.TypeInt}
 			}
@@ -1342,7 +1396,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 			if arg == nil {
 				return nil
 			}
-			return &ir.AggExpr{Func: ir.AggCount, Arg: arg, Distinct: fc.GetAggDistinct(), Type: schema.TypeInt}
+			return &ir.AggExpr{Func: ir.AggCount, Arg: wrapFilter(arg), Distinct: fc.GetAggDistinct(), Type: schema.TypeInt}
 		}
 
 		if len(fc.GetArgs()) != 1 {
@@ -1353,6 +1407,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		if arg == nil {
 			return nil
 		}
+		arg = wrapFilter(arg)
 		switch fn {
 		case "SUM":
 			tp := schema.TypeInt
@@ -1392,6 +1447,27 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 			return nil
 		}
 		return &ir.UnaryExpr{Op: ir.UnaryAbs, Arg: arg, Type: arg.ExprType()}
+
+	case "ROUND":
+		if len(fc.GetArgs()) < 1 || len(fc.GetArgs()) > 2 {
+			l.addBlocking(CodeSyntaxError, CategorySyntax, "ROUND", "ROUND requires 1 or 2 arguments", "")
+			return nil
+		}
+		arg := l.lowerExpr(fc.GetArgs()[0], sc, allowAgg)
+		if arg == nil {
+			return nil
+		}
+		scale := 0
+		if len(fc.GetArgs()) == 2 {
+			v, ok := pgExtractIntConst(fc.GetArgs()[1])
+			if !ok {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "ROUND", "ROUND scale must be an integer constant", "")
+				return nil
+			}
+			scale = int(v)
+		}
+		l.profile.HasFloatOrAvg = true
+		return &ir.RoundExpr{Arg: arg, Scale: scale, Type: schema.TypeFloat}
 
 	case "MOD":
 		if len(fc.GetArgs()) != 2 {
@@ -1575,4 +1651,296 @@ func pgExtractTypeName(tn *pg_query.TypeName) string {
 		return parts[1]
 	}
 	return strings.Join(parts, ".")
+}
+
+func pgIsLateralNode(n *pg_query.Node) bool {
+	if n == nil {
+		return false
+	}
+	if rs := n.GetRangeSubselect(); rs != nil {
+		return rs.GetLateral()
+	}
+	return false
+}
+
+// PG18 FRAMEOPTION_* bitmask constants from parsenodes.h.
+const (
+	pgFrameNonDefault              int32 = 0x00001
+	pgFrameRange                   int32 = 0x00002
+	pgFrameRows                    int32 = 0x00004
+	pgFrameGroups                  int32 = 0x00008
+	pgFrameBetween                 int32 = 0x00010
+	pgFrameStartUnboundedPreceding int32 = 0x00020
+	pgFrameEndUnboundedFollowing   int32 = 0x00100
+	pgFrameStartCurrentRow         int32 = 0x00200
+	pgFrameEndCurrentRow           int32 = 0x00400
+	pgFrameStartOffsetPreceding    int32 = 0x00800
+	pgFrameEndOffsetPreceding      int32 = 0x01000
+	pgFrameStartOffsetFollowing    int32 = 0x02000
+	pgFrameEndOffsetFollowing      int32 = 0x04000
+	pgFrameExclusionMask           int32 = 0x08000 | 0x10000 | 0x20000
+)
+
+func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scope, allowAgg bool) ir.Expr {
+	if !allowAgg {
+		l.addBlocking(CodeWindowFunction, CategorySchema, fn,
+			fmt.Sprintf("window function %s(...) OVER (...) is only allowed in SELECT and ORDER BY", fn),
+			"compute window functions in a CTE or derived table before filtering in WHERE")
+		return nil
+	}
+	l.profile.HasWindowFunctions = true
+
+	var wf ir.WindowFunc
+	var resType schema.DataType
+	var arg ir.Expr
+	var star bool
+
+	var filterPred ir.Expr
+	if fc.GetAggFilter() != nil {
+		filterPred = l.lowerExpr(fc.GetAggFilter(), sc, false)
+		if filterPred == nil {
+			return nil
+		}
+	}
+	wrapFilter := func(a ir.Expr) ir.Expr {
+		if filterPred == nil {
+			return a
+		}
+		return &ir.CaseExpr{
+			Whens: []ir.CaseWhen{{Cond: filterPred, Result: a}},
+			Type:  a.ExprType(),
+		}
+	}
+
+	switch fn {
+	case "ROW_NUMBER":
+		wf = ir.WinRowNumber
+		resType = schema.TypeInt
+		l.profile.HasRowNumber = true
+	case "RANK":
+		wf = ir.WinRank
+		resType = schema.TypeInt
+	case "DENSE_RANK":
+		wf = ir.WinDenseRank
+		resType = schema.TypeInt
+	case "COUNT":
+		wf = ir.WinCount
+		resType = schema.TypeInt
+		if fc.GetAggStar() {
+			if filterPred != nil {
+				arg = wrapFilter(&ir.Literal{Type: schema.TypeInt, IntVal: 1})
+			} else {
+				star = true
+			}
+		} else if len(fc.GetArgs()) == 1 {
+			a := l.lowerExpr(fc.GetArgs()[0], sc, true)
+			if a == nil {
+				return nil
+			}
+			arg = wrapFilter(a)
+		} else {
+			l.addBlocking(CodeWindowFunction, CategorySchema, "COUNT", "COUNT OVER requires 0 (*) or 1 argument", "")
+			return nil
+		}
+	case "SUM", "AVG", "MIN", "MAX":
+		if len(fc.GetArgs()) != 1 {
+			l.addBlocking(CodeWindowFunction, CategorySchema, fn, fmt.Sprintf("%s OVER requires 1 argument", fn), "")
+			return nil
+		}
+		a := l.lowerExpr(fc.GetArgs()[0], sc, true)
+		if a == nil {
+			return nil
+		}
+		arg = wrapFilter(a)
+		switch fn {
+		case "SUM":
+			wf = ir.WinSum
+			resType = schema.TypeInt
+			if arg.ExprType() == schema.TypeFloat {
+				resType = schema.TypeFloat
+				l.profile.HasFloatOrAvg = true
+			}
+		case "AVG":
+			wf = ir.WinAvg
+			resType = schema.TypeFloat
+			l.profile.HasFloatOrAvg = true
+		case "MIN":
+			wf = ir.WinMin
+			resType = arg.ExprType()
+		case "MAX":
+			wf = ir.WinMax
+			resType = arg.ExprType()
+		}
+	default:
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn,
+			fmt.Sprintf("window function %s(...) OVER (...) is not supported by bounded VeriEQL encoding", fn),
+			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX")
+		return nil
+	}
+
+	wd := fc.GetOver()
+	// Merge referenced named WINDOW definition if present (`OVER w`).
+	partNodes := wd.GetPartitionClause()
+	ordNodes := wd.GetOrderClause()
+	frameOpts := wd.GetFrameOptions()
+	startOff := wd.GetStartOffset()
+	endOff := wd.GetEndOffset()
+	if ref := strings.ToLower(wd.GetRefname()); ref != "" {
+		base, ok := l.namedWindows[ref]
+		if !ok {
+			l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW",
+				fmt.Sprintf("unknown named window %q", wd.GetRefname()), "")
+			return nil
+		}
+		if len(partNodes) == 0 {
+			partNodes = base.GetPartitionClause()
+		}
+		if len(ordNodes) == 0 {
+			ordNodes = base.GetOrderClause()
+		}
+		if frameOpts&pgFrameNonDefault == 0 {
+			frameOpts = base.GetFrameOptions()
+			startOff = base.GetStartOffset()
+			endOff = base.GetEndOffset()
+		}
+	}
+
+	var partBy []ir.Expr
+	for _, pn := range partNodes {
+		pe := l.lowerExpr(pn, sc, true)
+		if pe == nil {
+			return nil
+		}
+		partBy = append(partBy, pe)
+	}
+
+	var orderBy []ir.OrderKey
+	for _, on := range ordNodes {
+		sb := on.GetSortBy()
+		if sb == nil {
+			continue
+		}
+		desc := sb.GetSortbyDir() == pg_query.SortByDir_SORTBY_DESC
+		nullsFirst := dialect.Postgres.DefaultNullsFirst(desc)
+		switch sb.GetSortbyNulls() {
+		case pg_query.SortByNulls_SORTBY_NULLS_FIRST:
+			nullsFirst = true
+		case pg_query.SortByNulls_SORTBY_NULLS_LAST:
+			nullsFirst = false
+		}
+		oe := l.lowerExpr(sb.GetNode(), sc, true)
+		if oe == nil {
+			return nil
+		}
+		orderBy = append(orderBy, ir.OrderKey{Expr: oe, Desc: desc, NullsFirst: nullsFirst})
+	}
+
+	var frame *ir.WindowFrame
+	if frameOpts&pgFrameNonDefault != 0 {
+		var ok bool
+		frame, ok = l.lowerPGWindowFrame(frameOpts, startOff, endOff)
+		if !ok {
+			return nil
+		}
+	}
+
+	return &ir.WindowExpr{
+		Func:        wf,
+		Arg:         arg,
+		Star:        star,
+		Distinct:    fc.GetAggDistinct(),
+		PartitionBy: partBy,
+		OrderBy:     orderBy,
+		Frame:       frame,
+		Type:        resType,
+	}
+}
+
+func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.Node) (*ir.WindowFrame, bool) {
+	if opts&pgFrameGroups != 0 {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, "GROUPS FRAME",
+			"GROUPS window frame mode is not supported; use ROWS or RANGE", "")
+		return nil, false
+	}
+	if opts&pgFrameExclusionMask != 0 {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW EXCLUDE",
+			"window frame EXCLUDE clauses are not supported", "")
+		return nil, false
+	}
+
+	mode := ir.FrameRange
+	if opts&pgFrameRows != 0 {
+		mode = ir.FrameRows
+	}
+
+	var startB ir.WindowBound
+	switch {
+	case opts&pgFrameStartUnboundedPreceding != 0:
+		startB = ir.WindowBound{Kind: ir.BoundUnboundedPreceding}
+	case opts&pgFrameStartCurrentRow != 0:
+		startB = ir.WindowBound{Kind: ir.BoundCurrentRow}
+	case opts&pgFrameStartOffsetPreceding != 0:
+		v, ok := pgExtractIntConst(startOff)
+		if !ok || v < 0 {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW FRAME",
+				"window frame offset must be a non-negative integer constant", "")
+			return nil, false
+		}
+		if mode == ir.FrameRange {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, "RANGE OFFSET",
+				"RANGE with value offsets is not supported; use ROWS BETWEEN k PRECEDING AND m FOLLOWING", "")
+			return nil, false
+		}
+		startB = ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}
+		if v+1 > l.profile.MaxWindowThreshold {
+			l.profile.MaxWindowThreshold = v + 1
+		}
+	case opts&pgFrameStartOffsetFollowing != 0:
+		v, ok := pgExtractIntConst(startOff)
+		if !ok || v < 0 || mode == ir.FrameRange {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW FRAME",
+				"window frame offset must be a non-negative integer constant in ROWS mode", "")
+			return nil, false
+		}
+		startB = ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}
+		if v+1 > l.profile.MaxWindowThreshold {
+			l.profile.MaxWindowThreshold = v + 1
+		}
+	default:
+		startB = ir.WindowBound{Kind: ir.BoundUnboundedPreceding}
+	}
+
+	endB := ir.WindowBound{Kind: ir.BoundCurrentRow}
+	if opts&pgFrameBetween != 0 {
+		switch {
+		case opts&pgFrameEndUnboundedFollowing != 0:
+			endB = ir.WindowBound{Kind: ir.BoundUnboundedFollowing}
+		case opts&pgFrameEndCurrentRow != 0:
+			endB = ir.WindowBound{Kind: ir.BoundCurrentRow}
+		case opts&pgFrameEndOffsetPreceding != 0:
+			v, ok := pgExtractIntConst(endOff)
+			if !ok || v < 0 || mode == ir.FrameRange {
+				l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW FRAME",
+					"window frame offset must be a non-negative integer constant in ROWS mode", "")
+				return nil, false
+			}
+			endB = ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}
+			if v+1 > l.profile.MaxWindowThreshold {
+				l.profile.MaxWindowThreshold = v + 1
+			}
+		case opts&pgFrameEndOffsetFollowing != 0:
+			v, ok := pgExtractIntConst(endOff)
+			if !ok || v < 0 || mode == ir.FrameRange {
+				l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW FRAME",
+					"window frame offset must be a non-negative integer constant in ROWS mode", "")
+				return nil, false
+			}
+			endB = ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}
+			if v+1 > l.profile.MaxWindowThreshold {
+				l.profile.MaxWindowThreshold = v + 1
+			}
+		}
+	}
+
+	return &ir.WindowFrame{Mode: mode, Start: startB, End: endB}, true
 }

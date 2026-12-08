@@ -17,11 +17,12 @@ import (
 )
 
 type mysqlLowerer struct {
-	queryID string
-	schema  *schema.Schema
-	profile QueryProfile
-	issues  []Issue
-	inAgg   bool
+	queryID      string
+	schema       *schema.Schema
+	profile      QueryProfile
+	issues       []Issue
+	inAgg        bool
+	namedWindows map[string]*ast.WindowSpec
 }
 
 func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
@@ -289,12 +290,19 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 			"remove the INTO clause to verify the underlying SELECT query")
 		return nil
 	}
+	prevWin := l.namedWindows
 	if len(st.WindowSpecs) > 0 {
-		l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW",
-			"WINDOW definitions and window functions are not supported by VeriEQL",
-			"rewrite window functions using GROUP BY / self-joins if possible, or verify with DB testing")
-		return nil
+		l.namedWindows = make(map[string]*ast.WindowSpec, len(st.WindowSpecs))
+		for i := range st.WindowSpecs {
+			ws := &st.WindowSpecs[i]
+			if ws.Name.L != "" {
+				l.namedWindows[ws.Name.L] = ws
+			}
+		}
+	} else {
+		l.namedWindows = nil
 	}
+	defer func() { l.namedWindows = prevWin }()
 	if st.Kind == ast.SelectStmtKindValues {
 		l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "VALUES",
 			"standalone MySQL VALUES ROW(...) statements are not supported",
@@ -796,12 +804,6 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		tbl := n.Name.Table.O
 		col := n.Name.Name.O
 		res := sc.ResolveColumn(tbl, col)
-		if res.Correlated {
-			l.addBlocking(CodeCorrelatedSubquery, CategoryUnsupported, "CORRELATED_SUBQUERY",
-				fmt.Sprintf("correlated subquery references outer column %q (unsupported by VeriEQL)", FormatColName(tbl, col)),
-				"decorrelate the subquery using an explicit JOIN, CTE, or GROUP BY")
-			return nil
-		}
 		if res.Ambiguous {
 			l.addBlocking(CodeAmbiguousColumn, CategorySchema, "COLUMN",
 				fmt.Sprintf("ambiguous column reference %q", FormatColName(tbl, col)),
@@ -813,6 +815,9 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 				fmt.Sprintf("unknown column %q", FormatColName(tbl, col)),
 				"verify column name against table schema and FROM aliases")
 			return nil
+		}
+		if res.Correlated {
+			l.profile.HasCorrelatedSubq = true
 		}
 		return res.Col
 
@@ -1033,10 +1038,7 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return &ir.CaseExpr{Whens: whens, Else: elseExpr, Type: resType}
 
 	case *ast.WindowFuncExpr:
-		l.addBlocking(CodeWindowFunction, CategoryUnsupported, n.Name,
-			fmt.Sprintf("window function %s(...) OVER (...) is not supported by VeriEQL", strings.ToUpper(n.Name)),
-			"rewrite using GROUP BY / self-joins when possible, or validate against a real DB")
-		return nil
+		return l.lowerMySQLWindowFunc(n, sc, allowAgg)
 
 	case *ast.AggregateFuncExpr:
 		if !allowAgg {
@@ -1058,13 +1060,23 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 			return nil
 		}
 		targetType := schema.TypeInt
+		var bw, prec, scale int
 		if n.Tp != nil {
-			targetType = schema.NormalizeSQLType(n.Tp.CompactStr())
+			raw := n.Tp.CompactStr()
+			targetType = schema.NormalizeSQLType(raw)
+			bw, prec, scale = schema.ParseNumericSpec(raw)
+			if targetType == schema.TypeFloat && n.Tp.GetFlen() > 0 && n.Tp.GetDecimal() >= 0 {
+				upper := strings.ToUpper(raw)
+				if strings.HasPrefix(upper, "DECIMAL") || strings.HasPrefix(upper, "NUMERIC") || strings.HasPrefix(upper, "DEC") {
+					prec = n.Tp.GetFlen()
+					scale = n.Tp.GetDecimal()
+				}
+			}
 		}
 		if targetType == schema.TypeFloat {
 			l.profile.HasFloatOrAvg = true
 		}
-		return &ir.CastExpr{Arg: arg, TargetType: targetType}
+		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Precision: prec, Scale: scale}
 
 	case *ast.FuncCallExpr:
 		return l.lowerMySQLFunc(n, sc, allowAgg)
@@ -1299,6 +1311,27 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 		}
 		return &ir.UnaryExpr{Op: ir.UnaryAbs, Arg: a, Type: a.ExprType()}
 
+	case "ROUND":
+		if len(n.Args) < 1 || len(n.Args) > 2 {
+			l.addBlocking(CodeSyntaxError, CategorySyntax, "ROUND", "ROUND requires 1 or 2 arguments", "")
+			return nil
+		}
+		a := l.lowerExpr(n.Args[0], sc, allowAgg)
+		if a == nil {
+			return nil
+		}
+		scale := 0
+		if len(n.Args) == 2 {
+			v, ok := extractMySQLIntLit(n.Args[1])
+			if !ok {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "ROUND", "ROUND scale must be an integer constant", "")
+				return nil
+			}
+			scale = int(v)
+		}
+		l.profile.HasFloatOrAvg = true
+		return &ir.RoundExpr{Arg: a, Scale: scale, Type: schema.TypeFloat}
+
 	case "MOD":
 		if len(n.Args) != 2 {
 			l.addBlocking(CodeSyntaxError, CategorySyntax, "MOD", "MOD requires 2 arguments", "")
@@ -1500,6 +1533,202 @@ func promoteNumType(a, b schema.DataType) schema.DataType {
 		return schema.TypeFloat
 	}
 	return schema.TypeInt
+}
+
+func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, allowAgg bool) ir.Expr {
+	fn := strings.ToUpper(n.Name)
+	if !allowAgg {
+		l.addBlocking(CodeWindowFunction, CategorySchema, fn,
+			fmt.Sprintf("window function %s(...) OVER (...) is only allowed in SELECT and ORDER BY", fn),
+			"compute window functions in a CTE or derived table before filtering in WHERE")
+		return nil
+	}
+	l.profile.HasWindowFunctions = true
+
+	var wf ir.WindowFunc
+	var resType schema.DataType
+	var arg ir.Expr
+	var star bool
+
+	switch fn {
+	case "ROW_NUMBER":
+		wf = ir.WinRowNumber
+		resType = schema.TypeInt
+		l.profile.HasRowNumber = true
+	case "RANK":
+		wf = ir.WinRank
+		resType = schema.TypeInt
+	case "DENSE_RANK":
+		wf = ir.WinDenseRank
+		resType = schema.TypeInt
+	case "COUNT":
+		wf = ir.WinCount
+		resType = schema.TypeInt
+		if len(n.Args) == 0 {
+			star = true
+		} else if len(n.Args) == 1 {
+			if lit, ok := n.Args[0].(*test_driver.ValueExpr); ok && lit.Datum.GetInt64() == 1 && !n.Distinct {
+				// COUNT(*) is parsed as COUNT(1) in TiDB parser.
+				arg = lowerMySQLValue(lit)
+			} else {
+				arg = l.lowerExpr(n.Args[0], sc, true)
+				if arg == nil {
+					return nil
+				}
+			}
+		} else {
+			l.addBlocking(CodeWindowFunction, CategorySchema, "COUNT", "COUNT OVER requires 0 or 1 argument", "")
+			return nil
+		}
+	case "SUM", "AVG", "MIN", "MAX":
+		if len(n.Args) != 1 {
+			l.addBlocking(CodeWindowFunction, CategorySchema, fn, fmt.Sprintf("%s OVER requires 1 argument", fn), "")
+			return nil
+		}
+		arg = l.lowerExpr(n.Args[0], sc, true)
+		if arg == nil {
+			return nil
+		}
+		switch fn {
+		case "SUM":
+			wf = ir.WinSum
+			resType = schema.TypeInt
+			if arg.ExprType() == schema.TypeFloat {
+				resType = schema.TypeFloat
+				l.profile.HasFloatOrAvg = true
+			}
+		case "AVG":
+			wf = ir.WinAvg
+			resType = schema.TypeFloat
+			l.profile.HasFloatOrAvg = true
+		case "MIN":
+			wf = ir.WinMin
+			resType = arg.ExprType()
+		case "MAX":
+			wf = ir.WinMax
+			resType = arg.ExprType()
+		}
+	default:
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn,
+			fmt.Sprintf("window function %s(...) OVER (...) is not supported by bounded VeriEQL encoding", fn),
+			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX")
+		return nil
+	}
+
+	spec := n.Spec
+	partClause := spec.PartitionBy
+	ordClause := spec.OrderBy
+	frameClause := spec.Frame
+	if ref := spec.Ref.L; ref != "" {
+		base, ok := l.namedWindows[ref]
+		if !ok {
+			l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW", fmt.Sprintf("unknown named window %q", spec.Ref.O), "")
+			return nil
+		}
+		if partClause == nil {
+			partClause = base.PartitionBy
+		}
+		if ordClause == nil {
+			ordClause = base.OrderBy
+		}
+		if frameClause == nil {
+			frameClause = base.Frame
+		}
+	}
+
+	var partBy []ir.Expr
+	if partClause != nil {
+		for _, item := range partClause.Items {
+			pe := l.lowerExpr(item.Expr, sc, true)
+			if pe == nil {
+				return nil
+			}
+			partBy = append(partBy, pe)
+		}
+	}
+
+	var orderBy []ir.OrderKey
+	if ordClause != nil {
+		for _, item := range ordClause.Items {
+			oe := l.lowerExpr(item.Expr, sc, true)
+			if oe == nil {
+				return nil
+			}
+			orderBy = append(orderBy, ir.OrderKey{
+				Expr:       oe,
+				Desc:       item.Desc,
+				NullsFirst: dialect.MySQL.DefaultNullsFirst(item.Desc),
+			})
+		}
+	}
+
+	var frame *ir.WindowFrame
+	if frameClause != nil {
+		if frameClause.Type == ast.Groups {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, "GROUPS FRAME",
+				"GROUPS window frame mode is not supported; use ROWS or RANGE", "")
+			return nil
+		}
+		mode := ir.FrameRange
+		if frameClause.Type == ast.Rows {
+			mode = ir.FrameRows
+		}
+		convBound := func(fb ast.FrameBound) (ir.WindowBound, bool) {
+			switch fb.Type {
+			case ast.CurrentRow:
+				return ir.WindowBound{Kind: ir.BoundCurrentRow}, true
+			case ast.Preceding:
+				if fb.UnBounded {
+					return ir.WindowBound{Kind: ir.BoundUnboundedPreceding}, true
+				}
+				v, ok := extractMySQLIntLit(fb.Expr)
+				if !ok || v < 0 || mode == ir.FrameRange {
+					l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW FRAME",
+						"window frame offset must be a non-negative integer constant in ROWS mode", "")
+					return ir.WindowBound{}, false
+				}
+				if v+1 > l.profile.MaxWindowThreshold {
+					l.profile.MaxWindowThreshold = v + 1
+				}
+				return ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}, true
+			case ast.Following:
+				if fb.UnBounded {
+					return ir.WindowBound{Kind: ir.BoundUnboundedFollowing}, true
+				}
+				v, ok := extractMySQLIntLit(fb.Expr)
+				if !ok || v < 0 || mode == ir.FrameRange {
+					l.addBlocking(CodeWindowFunction, CategoryUnsupported, "WINDOW FRAME",
+						"window frame offset must be a non-negative integer constant in ROWS mode", "")
+					return ir.WindowBound{}, false
+				}
+				if v+1 > l.profile.MaxWindowThreshold {
+					l.profile.MaxWindowThreshold = v + 1
+				}
+				return ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}, true
+			}
+			return ir.WindowBound{Kind: ir.BoundCurrentRow}, true
+		}
+		sb, ok := convBound(frameClause.Extent.Start)
+		if !ok {
+			return nil
+		}
+		eb, ok := convBound(frameClause.Extent.End)
+		if !ok {
+			return nil
+		}
+		frame = &ir.WindowFrame{Mode: mode, Start: sb, End: eb}
+	}
+
+	return &ir.WindowExpr{
+		Func:        wf,
+		Arg:         arg,
+		Star:        star,
+		Distinct:    n.Distinct,
+		PartitionBy: partBy,
+		OrderBy:     orderBy,
+		Frame:       frame,
+		Type:        resType,
+	}
 }
 
 func isISODate(s string) bool {

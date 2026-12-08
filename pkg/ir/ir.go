@@ -9,10 +9,13 @@ import (
 
 // Attr describes a single output column of a relational operator.
 type Attr struct {
-	Table    string          // qualifier / alias (lowercased), may be empty for computed columns
-	Name     string          // column name or alias (lowercased)
-	Type     schema.DataType // logical data type
-	Nullable bool            // conservative nullability hint
+	Table     string          // qualifier / alias (lowercased), may be empty for computed columns
+	Name      string          // column name or alias (lowercased)
+	Type      schema.DataType // logical data type
+	Nullable  bool            // conservative nullability hint
+	BitWidth  int             // optional integer bit width (16/32/64)
+	Precision int             // optional DECIMAL/NUMERIC precision
+	Scale     int             // optional DECIMAL/NUMERIC scale
 }
 
 // Query is a node in the typed relational algebra IR (based on VeriEQL OOPSLA'24 Fig. 4).
@@ -89,17 +92,79 @@ const (
 	JoinFull  JoinType = "FULL"
 )
 
-// Join represents Q1 ⊗_on Q2.
+// Join represents Q1 ⊗_on Q2 (including LATERAL correlated joins).
 type Join struct {
-	Type  JoinType
-	Left  Query
-	Right Query
-	On    Expr // nil for CROSS JOIN
-	Attrs []Attr
+	Type    JoinType
+	Left    Query
+	Right   Query
+	On      Expr // nil for CROSS JOIN
+	Lateral bool // true when Right may reference columns of Left at OuterDepth=1
+	Attrs   []Attr
 }
 
 func (*Join) isQuery()            {}
 func (j *Join) OutputAttrs() []Attr { return j.Attrs }
+
+// WindowFrameMode specifies ROWS vs RANGE window framing.
+type WindowFrameMode string
+
+const (
+	FrameRange WindowFrameMode = "RANGE"
+	FrameRows  WindowFrameMode = "ROWS"
+)
+
+// WindowBoundKind specifies a window frame boundary.
+type WindowBoundKind string
+
+const (
+	BoundUnboundedPreceding WindowBoundKind = "UNBOUNDED_PRECEDING"
+	BoundPreceding          WindowBoundKind = "PRECEDING"
+	BoundCurrentRow         WindowBoundKind = "CURRENT_ROW"
+	BoundFollowing          WindowBoundKind = "FOLLOWING"
+	BoundUnboundedFollowing WindowBoundKind = "UNBOUNDED_FOLLOWING"
+)
+
+// WindowBound is one endpoint of a window frame.
+type WindowBound struct {
+	Kind   WindowBoundKind
+	Offset int64 // used when Kind is BoundPreceding or BoundFollowing
+}
+
+// WindowFrame specifies a window frame (ROWS/RANGE BETWEEN Start AND End).
+type WindowFrame struct {
+	Mode  WindowFrameMode
+	Start WindowBound
+	End   WindowBound
+}
+
+// WindowFunc identifies a supported SQL window function.
+type WindowFunc string
+
+const (
+	WinRowNumber WindowFunc = "ROW_NUMBER"
+	WinRank      WindowFunc = "RANK"
+	WinDenseRank WindowFunc = "DENSE_RANK"
+	WinCount     WindowFunc = "COUNT"
+	WinSum       WindowFunc = "SUM"
+	WinAvg       WindowFunc = "AVG"
+	WinMin       WindowFunc = "MIN"
+	WinMax       WindowFunc = "MAX"
+)
+
+// WindowExpr represents a window function invocation inside Project items (evaluated over input rows).
+type WindowExpr struct {
+	Func        WindowFunc
+	Arg         Expr        // nil for ROW_NUMBER/RANK/DENSE_RANK/COUNT(*)
+	Star        bool
+	Distinct    bool
+	PartitionBy []Expr
+	OrderBy     []OrderKey
+	Frame       *WindowFrame // nil means SQL default frame
+	Type        schema.DataType
+}
+
+func (*WindowExpr) isExpr()                 {}
+func (w *WindowExpr) ExprType() schema.DataType { return w.Type }
 
 // Aggregate represents GROUP BY (GroupBy non-empty) or ungrouped global aggregation (GroupBy empty)
 // with optional HAVING predicate and output projections (GroupBy(Q, E, L, phi) in VeriEQL Fig. 4).
@@ -187,12 +252,17 @@ type Expr interface {
 	ExprType() schema.DataType
 }
 
-// ColRef references column at Index in the current operator's input tuple.
+// ColRef references column at Index in the current operator's input tuple,
+// or in an enclosing outer query's tuple when OuterDepth > 0 (correlated subquery / LATERAL).
 type ColRef struct {
-	Index int
-	Table string
-	Name  string
-	Type  schema.DataType
+	Index      int
+	OuterDepth int // 0 = current scope; 1 = immediate enclosing scope; 2 = grandparent, etc.
+	Table      string
+	Name       string
+	Type       schema.DataType
+	BitWidth   int // optional integer bit width (e.g. 16/32/64)
+	Precision  int // optional DECIMAL/NUMERIC precision
+	Scale      int // optional DECIMAL/NUMERIC scale
 }
 
 func (*ColRef) isExpr()                 {}
@@ -304,14 +374,27 @@ type NullIfExpr struct {
 func (*NullIfExpr) isExpr()                 {}
 func (n *NullIfExpr) ExprType() schema.DataType { return n.Type }
 
-// CastExpr represents CAST(arg AS TargetType).
+// CastExpr represents CAST(arg AS TargetType) with optional numeric precision/scale/bitwidth.
 type CastExpr struct {
 	Arg        Expr
 	TargetType schema.DataType
+	BitWidth   int
+	Precision  int
+	Scale      int
 }
 
 func (*CastExpr) isExpr()                 {}
 func (c *CastExpr) ExprType() schema.DataType { return c.TargetType }
+
+// RoundExpr represents ROUND(arg [, scale]) using half-away-from-zero semantics.
+type RoundExpr struct {
+	Arg   Expr
+	Scale int
+	Type  schema.DataType
+}
+
+func (*RoundExpr) isExpr()                 {}
+func (r *RoundExpr) ExprType() schema.DataType { return r.Type }
 
 // InListExpr represents `Expr [NOT] IN (List...)`.
 type InListExpr struct {
@@ -470,7 +553,11 @@ func writeQuery(b *strings.Builder, q Query) {
 		// Renaming does not change relational tuples, only names; emit inner query.
 		writeQuery(b, n.Input)
 	case *Join:
-		fmt.Fprintf(b, "Join(%s,", n.Type)
+		if n.Lateral {
+			fmt.Fprintf(b, "LateralJoin(%s,", n.Type)
+		} else {
+			fmt.Fprintf(b, "Join(%s,", n.Type)
+		}
 		writeQuery(b, n.Left)
 		b.WriteString(",")
 		writeQuery(b, n.Right)
@@ -552,7 +639,11 @@ func writeExpr(b *strings.Builder, e Expr) {
 	}
 	switch n := e.(type) {
 	case *ColRef:
-		fmt.Fprintf(b, "$%d", n.Index)
+		if n.OuterDepth > 0 {
+			fmt.Fprintf(b, "^%d$%d", n.OuterDepth, n.Index)
+		} else {
+			fmt.Fprintf(b, "$%d", n.Index)
+		}
 	case *Literal:
 		if n.IsNull {
 			b.WriteString("NULL")
@@ -609,7 +700,34 @@ func writeExpr(b *strings.Builder, e Expr) {
 	case *CastExpr:
 		fmt.Fprintf(b, "CAST(")
 		writeExpr(b, n.Arg)
-		fmt.Fprintf(b, ",%s)", n.TargetType)
+		fmt.Fprintf(b, ",%s:%d:%d:%d)", n.TargetType, n.BitWidth, n.Precision, n.Scale)
+	case *RoundExpr:
+		fmt.Fprintf(b, "ROUND(")
+		writeExpr(b, n.Arg)
+		fmt.Fprintf(b, ",%d)", n.Scale)
+	case *WindowExpr:
+		fmt.Fprintf(b, "WIN(%s,dist=%v,star=%v,", n.Func, n.Distinct, n.Star)
+		writeExpr(b, n.Arg)
+		b.WriteString(",part=[")
+		for i, p := range n.PartitionBy {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			writeExpr(b, p)
+		}
+		b.WriteString("],ord=[")
+		for i, k := range n.OrderBy {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			writeExpr(b, k.Expr)
+			fmt.Fprintf(b, ":%v:%v", k.Desc, k.NullsFirst)
+		}
+		b.WriteString("]")
+		if n.Frame != nil {
+			fmt.Fprintf(b, ",frame=%s:%s:%d:%s:%d", n.Frame.Mode, n.Frame.Start.Kind, n.Frame.Start.Offset, n.Frame.End.Kind, n.Frame.End.Offset)
+		}
+		b.WriteString(")")
 	case *InListExpr:
 		if n.Not {
 			b.WriteString("NOT_IN(")

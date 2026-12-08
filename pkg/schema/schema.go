@@ -20,10 +20,13 @@ const (
 
 // Column describes a single column in a table schema.
 type Column struct {
-	Name     string   `json:"name"`
-	Type     DataType `json:"type"`
-	RawType  string   `json:"raw_type,omitempty"`
-	Nullable bool     `json:"nullable"`
+	Name      string   `json:"name"`
+	Type      DataType `json:"type"`
+	RawType   string   `json:"raw_type,omitempty"`
+	Nullable  bool     `json:"nullable"`
+	BitWidth  int      `json:"bit_width,omitempty"`  // e.g. 16 (SMALLINT), 32 (INT/INT4), 64 (BIGINT/INT8)
+	Precision int      `json:"precision,omitempty"`  // e.g. 10 for NUMERIC(10, 2)
+	Scale     int      `json:"scale,omitempty"`      // e.g. 2 for NUMERIC(10, 2)
 }
 
 // Table describes a relational table and its ordered columns.
@@ -311,4 +314,47 @@ func NormalizeSQLType(raw string) DataType {
 	default:
 		return TypeUnknown
 	}
+}
+
+// ParseNumericSpec extracts integer bit width (16/32/64) or DECIMAL/NUMERIC (precision, scale)
+// from a raw SQL type string such as "INT4", "SMALLINT", "BIGINT", or "NUMERIC(10, 2)".
+func ParseNumericSpec(raw string) (bitWidth, precision, scale int) {
+	u := strings.ToUpper(strings.TrimSpace(raw))
+	base := u
+	args := ""
+	if idx := strings.IndexByte(u, '('); idx != -1 {
+		base = strings.TrimSpace(u[:idx])
+		if closeIdx := strings.IndexByte(u[idx+1:], ')'); closeIdx != -1 {
+			args = u[idx+1 : idx+1+closeIdx]
+		}
+	}
+	if dot := strings.LastIndexByte(base, '.'); dot != -1 {
+		base = base[dot+1:]
+	}
+	base = strings.TrimSuffix(base, " UNSIGNED")
+	base = strings.TrimSuffix(base, " SIGNED")
+
+	switch base {
+	case "TINYINT":
+		bitWidth = 8
+	case "SMALLINT", "INT2", "SMALLSERIAL":
+		bitWidth = 16
+	case "MEDIUMINT":
+		bitWidth = 24
+	case "INT", "INTEGER", "INT4", "SERIAL":
+		bitWidth = 32
+	case "BIGINT", "INT8", "BIGSERIAL":
+		bitWidth = 64
+	case "NUMERIC", "DECIMAL", "DEC", "FIXED":
+		if args != "" {
+			parts := strings.Split(args, ",")
+			if len(parts) >= 1 {
+				fmt.Sscanf(strings.TrimSpace(parts[0]), "%d", &precision)
+			}
+			if len(parts) >= 2 {
+				fmt.Sscanf(strings.TrimSpace(parts[1]), "%d", &scale)
+			}
+		}
+	}
+	return bitWidth, precision, scale
 }

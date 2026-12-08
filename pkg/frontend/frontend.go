@@ -127,12 +127,14 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 	}
 
 	// 4. Small-Scope Hypothesis check (VeriEQL OOPSLA'24 §6.2):
-	// LIMIT/OFFSET or HAVING COUNT(...) > K require bound > K to exercise non-vacuous behavior.
+	// LIMIT/OFFSET, HAVING COUNT(...) > K, and window frame offsets require bound > K.
 	maxThresh := max(
 		pa.Q1.Profile.MaxLimitOffset,
 		pa.Q2.Profile.MaxLimitOffset,
 		pa.Q1.Profile.MaxCountThreshold,
 		pa.Q2.Profile.MaxCountThreshold,
+		pa.Q1.Profile.MaxWindowThreshold,
+		pa.Q2.Profile.MaxWindowThreshold,
 	)
 	if maxThresh > 0 {
 		rec := int(maxThresh) + 1
@@ -146,10 +148,22 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 				Category: CategoryLimitation,
 				Query:    "pair",
 				Feature:  "BOUNDED_VERIFICATION",
-				Message:  fmt.Sprintf("query contains cardinality threshold %d (LIMIT/OFFSET or HAVING COUNT), which exceeds max_bound=%d; VeriEQL bounded check may miss counterexamples requiring >= %d rows (Small-Scope Hypothesis limit)", maxThresh, opts.MaxBound, rec),
-				Hint:     fmt.Sprintf("increase --bound to at least %d or validate cardinality-sensitive clauses with DB testing", rec),
+				Message:  fmt.Sprintf("query contains cardinality threshold %d (LIMIT/OFFSET, HAVING COUNT, or window frame), which exceeds max_bound=%d; VeriEQL bounded check may miss counterexamples requiring >= %d rows (Small-Scope Hypothesis limit)", maxThresh, opts.MaxBound, rec),
+				Hint:     fmt.Sprintf("increase --bound to at least %d (or enable --auto-bound) or validate cardinality-sensitive clauses with DB testing", rec),
 			})
 		}
+	}
+
+	if pa.Q1.Profile.HasRowNumber || pa.Q2.Profile.HasRowNumber {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeWindowTiesCaveat,
+			Severity: SeverityCaveat,
+			Category: CategoryLimitation,
+			Query:    "pair",
+			Feature:  "ROW_NUMBER",
+			Message:  "ROW_NUMBER() over non-unique ORDER BY keys breaks ties arbitrarily in production DBs",
+			Hint:     "include a unique tie-breaker (e.g. primary key) in ROW_NUMBER() OVER (ORDER BY ...) for deterministic results",
+		})
 	}
 
 	// 5. Integrity constraint coverage caveat (VeriEQL OOPSLA'24 §6.3: >75% of refutations without ICs are spurious).

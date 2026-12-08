@@ -67,7 +67,9 @@ const (
 	CodeTimestampPrecision     DiagnosticCode = "TIMESTAMP_PRECISION_LOSS"
 	CodeCollationCaveat        DiagnosticCode = "STRING_COLLATION_CAVEAT"
 	CodeOrderByTiesCaveat      DiagnosticCode = "ORDER_BY_TIES_NON_DETERMINISTIC"
+	CodeWindowTiesCaveat       DiagnosticCode = "WINDOW_ROW_NUMBER_TIES_NON_DETERMINISTIC"
 	CodeFloatPrecisionCaveat   DiagnosticCode = "FLOAT_PRECISION_CAVEAT"
+	CodeAutoBoundApplied       DiagnosticCode = "AUTO_BOUND_APPLIED"
 )
 
 // Issue is a single static diagnostic produced during syntax, schema, or VeriEQL capability checks.
@@ -89,8 +91,12 @@ type QueryProfile struct {
 	HasLimit           bool     `json:"has_limit"`
 	MaxLimitOffset     int64    `json:"max_limit_offset,omitempty"`
 	MaxCountThreshold  int64    `json:"max_count_threshold,omitempty"`
+	MaxWindowThreshold int64    `json:"max_window_threshold,omitempty"`
 	HasAggregates      bool     `json:"has_aggregates"`
 	HasSubqueries      bool     `json:"has_subqueries"`
+	HasCorrelatedSubq  bool     `json:"has_correlated_subquery"`
+	HasWindowFunctions bool     `json:"has_window_functions"`
+	HasRowNumber       bool     `json:"has_row_number"`
 	HasCTEs            bool     `json:"has_ctes"`
 	HasSetOps          bool     `json:"has_set_ops"`
 	HasOuterJoin       bool     `json:"has_outer_join"`

@@ -1,0 +1,209 @@
+package frontend
+
+import (
+	"fmt"
+
+	"sqleql/pkg/dialect"
+	"sqleql/pkg/ir"
+	"sqleql/pkg/schema"
+)
+
+// AnalyzeOptions configures static analysis and VeriEQL limitation checks.
+type AnalyzeOptions struct {
+	MaxBound           int  // Planned VeriEQL upper bound (used for Small-Scope Hypothesis checks)
+	StrictOrderBy      bool // If true, asymmetric top-level ORDER BY is treated as a blocking semantic mismatch
+}
+
+// AnalyzeSingle parses, schema-checks, and lowers a single SQL query into IR.
+func AnalyzeSingle(d dialect.Dialect, queryID, sql string, s *schema.Schema) *SingleAnalysis {
+	switch d {
+	case dialect.MySQL:
+		return analyzeMySQL(queryID, sql, s)
+	case dialect.Postgres:
+		return analyzePostgres(queryID, sql, s)
+	default:
+		return &SingleAnalysis{
+			QueryID: queryID,
+			Issues: []Issue{{
+				Code:     CodeSyntaxError,
+				Severity: SeverityBlocking,
+				Category: CategorySyntax,
+				Query:    queryID,
+				Message:  fmt.Sprintf("unsupported dialect %q", d),
+			}},
+		}
+	}
+}
+
+// AnalyzePair runs full static syntax, schema, and VeriEQL capability/limitation analysis
+// across both queries (Q1, Q2) before any SMT solving begins.
+func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts AnalyzeOptions) *PairAnalysis {
+	if opts.MaxBound <= 0 {
+		opts.MaxBound = 3
+	}
+
+	pa := &PairAnalysis{
+		RecommendedMinBound: 1,
+	}
+
+	if s == nil || len(s.Tables) == 0 {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeMissingSchema,
+			Severity: SeverityBlocking,
+			Category: CategorySchema,
+			Query:    "pair",
+			Feature:  "SCHEMA",
+			Message:  "schema with at least one table is required for static validation and bounded SMT verification",
+			Hint:     "supply table definitions via CREATE TABLE DDL (--ddl) or JSON schema (--schema)",
+		})
+		return pa
+	}
+
+	pa.Q1 = AnalyzeSingle(d, "q1", q1, s)
+	pa.Q2 = AnalyzeSingle(d, "q2", q2, s)
+	pa.Issues = append(pa.Issues, pa.Q1.Issues...)
+	pa.Issues = append(pa.Issues, pa.Q2.Issues...)
+
+	if pa.Q1.HasBlocking() || pa.Q2.HasBlocking() || pa.Q1.IR == nil || pa.Q2.IR == nil {
+		return pa
+	}
+
+	// 1. Output column count check (avoids VeriEQL's -1 mismatch hazard & short-circuits Z3).
+	c1, c2 := pa.Q1.Profile.OutputColumns, pa.Q2.Profile.OutputColumns
+	if c1 != c2 {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeColumnCountMismatch,
+			Severity: SeverityBlocking,
+			Category: CategorySemantics,
+			Query:    "pair",
+			Feature:  "PROJECTION",
+			Message:  fmt.Sprintf("output column count mismatch: q1 returns %d columns, q2 returns %d columns", c1, c2),
+			Hint:     "ensure the rewritten query projects the exact same number and order of columns as the original query",
+		})
+		return pa
+	}
+
+	// 2. Bag vs List semantics & asymmetric ORDER BY detection.
+	ord1, ord2 := pa.Q1.Profile.HasOrderBy, pa.Q2.Profile.HasOrderBy
+	lim1, lim2 := pa.Q1.Profile.HasLimit, pa.Q2.Profile.HasLimit
+	if ord1 && ord2 {
+		pa.UseListSemantics = true
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeOrderByTiesCaveat,
+			Severity: SeverityCaveat,
+			Category: CategoryLimitation,
+			Query:    "pair",
+			Feature:  "ORDER BY",
+			Message:  "list semantics active; if ORDER BY keys do not uniquely determine row order, SQL ties are non-deterministic in production DBs",
+			Hint:     "add a unique tie-breaker column (e.g. primary key) to ORDER BY if deterministic ordering is required",
+		})
+	} else if ord1 != ord2 {
+		sev := SeverityCaveat
+		if opts.StrictOrderBy {
+			sev = SeverityBlocking
+		}
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeAsymmetricOrderBy,
+			Severity: sev,
+			Category: CategorySemantics,
+			Query:    "pair",
+			Feature:  "ORDER BY",
+			Message:  fmt.Sprintf("asymmetric top-level ORDER BY (q1 has ORDER BY=%v, q2 has ORDER BY=%v); bag semantics will ignore row ordering", ord1, ord2),
+			Hint:     "preserve top-level ORDER BY if callers rely on sorted output",
+		})
+	}
+
+	// 3. LIMIT without ORDER BY (non-deterministic row subset).
+	if (lim1 && !ord1) || (lim2 && !ord2) {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeLimitWithoutOrderBy,
+			Severity: SeverityCaveat,
+			Category: CategoryLimitation,
+			Query:    "pair",
+			Feature:  "LIMIT",
+			Message:  "LIMIT/OFFSET without ORDER BY returns an implementation-dependent arbitrary subset in MySQL and PostgreSQL",
+			Hint:     "add an ORDER BY with deterministic tie-breakers before LIMIT when verifying strict equivalence",
+		})
+	}
+
+	// 4. Small-Scope Hypothesis check (VeriEQL OOPSLA'24 §6.2):
+	// LIMIT/OFFSET or HAVING COUNT(...) > K require bound > K to exercise non-vacuous behavior.
+	maxThresh := max(
+		pa.Q1.Profile.MaxLimitOffset,
+		pa.Q2.Profile.MaxLimitOffset,
+		pa.Q1.Profile.MaxCountThreshold,
+		pa.Q2.Profile.MaxCountThreshold,
+	)
+	if maxThresh > 0 {
+		rec := int(maxThresh) + 1
+		if rec > pa.RecommendedMinBound {
+			pa.RecommendedMinBound = rec
+		}
+		if int64(opts.MaxBound) <= maxThresh {
+			pa.Issues = append(pa.Issues, Issue{
+				Code:     CodeSmallScopeThreshold,
+				Severity: SeverityCaveat,
+				Category: CategoryLimitation,
+				Query:    "pair",
+				Feature:  "BOUNDED_VERIFICATION",
+				Message:  fmt.Sprintf("query contains cardinality threshold %d (LIMIT/OFFSET or HAVING COUNT), which exceeds max_bound=%d; VeriEQL bounded check may miss counterexamples requiring >= %d rows (Small-Scope Hypothesis limit)", maxThresh, opts.MaxBound, rec),
+				Hint:     fmt.Sprintf("increase --bound to at least %d or validate cardinality-sensitive clauses with DB testing", rec),
+			})
+		}
+	}
+
+	// 5. Integrity constraint coverage caveat (VeriEQL OOPSLA'24 §6.3: >75% of refutations without ICs are spurious).
+	if !s.HasIntegrityConstraints() {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeMissingConstraints,
+			Severity: SeverityCaveat,
+			Category: CategoryLimitation,
+			Query:    "pair",
+			Feature:  "INTEGRITY_CONSTRAINTS",
+			Message:  "schema defines no PRIMARY KEY, NOT NULL, UNIQUE, FOREIGN KEY, or CHECK constraints; counterexamples may use NULLs or duplicates impossible in production",
+			Hint:     "pass full production CREATE TABLE DDL with NOT NULL, PK, FK, and CHECK constraints to prevent spurious counterexamples",
+		})
+	}
+
+	// 6. Data-type & dialect approximation caveats.
+	if pa.Q1.Profile.HasTimestampColumn || pa.Q2.Profile.HasTimestampColumn {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeTimestampPrecision,
+			Severity: SeverityCaveat,
+			Category: CategoryLimitation,
+			Query:    "pair",
+			Feature:  "TIMESTAMP",
+			Message:  "TIMESTAMP/DATETIME columns are modeled as integer points without timezone or sub-second arithmetic rules",
+			Hint:     "verify timezone-sensitive or fractional-second timestamp comparisons on the target DB",
+		})
+	}
+	if d == dialect.MySQL && (pa.Q1.Profile.HasStringEquality || pa.Q2.Profile.HasStringEquality) {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeCollationCaveat,
+			Severity: SeverityCaveat,
+			Category: CategoryLimitation,
+			Query:    "pair",
+			Feature:  "COLLATION",
+			Message:  "MySQL string equality is modeled as case-insensitive (matching default utf8mb4_0900_ai_ci); if the production column uses a binary/case-sensitive collation (e.g. utf8mb4_bin), results may differ",
+			Hint:     "confirm column collation if string casing affects equivalence",
+		})
+	}
+	if pa.Q1.Profile.HasFloatOrAvg || pa.Q2.Profile.HasFloatOrAvg {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeFloatPrecisionCaveat,
+			Severity: SeverityCaveat,
+			Category: CategoryLimitation,
+			Query:    "pair",
+			Feature:  "NUMERIC_PRECISION",
+			Message:  "AVG and floating-point arithmetic are modeled with exact rational reals in SMT, ignoring IEEE-754 rounding and fixed-scale DECIMAL truncation",
+			Hint:     "verify floating-point/DECIMAL rounding edge cases directly if exact decimal scale matters",
+		})
+	}
+
+	// 7. Fast-path canonical structural identity check.
+	if ir.CanonicalString(pa.Q1.IR) == ir.CanonicalString(pa.Q2.IR) {
+		pa.StructurallyIdentical = true
+	}
+
+	return pa
+}

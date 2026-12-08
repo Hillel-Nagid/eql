@@ -14,11 +14,16 @@ import (
 	"sqleql/pkg/schema"
 )
 
-// SymVal is a symbolic SQL value with 3-valued NULL tracking.
+// SymVal is a symbolic SQL value with 3-valued NULL tracking and optional numeric metadata.
 type SymVal struct {
-	IsNull Term
-	Val    Term
-	Type   schema.DataType
+	IsNull        Term
+	Val           Term
+	Type          schema.DataType
+	BitWidth      int
+	Precision     int
+	Scale         int
+	HasFixedScale bool
+	ScaledInt     Term // underlying exact integer when HasFixedScale is true (val * 10^Scale == to_real(ScaledInt))
 }
 
 // SymTuple is a symbolic SQL tuple with a VeriEQL DEL(t) deletion flag.
@@ -41,6 +46,9 @@ type VerifyRequest struct {
 	Q2               ir.Query
 	Bound            int
 	UseListSemantics bool
+	StrictNumeric    bool
+	CheckOverflow    bool
+	ExcludedModels   []ExcludedDB
 	Timeout          time.Duration
 }
 
@@ -94,6 +102,12 @@ func (eng *Engine) VerifyAtBound(ctx context.Context, req VerifyRequest) VerifyO
 	q2Vars := enc.bindOutputVars("q2", r2)
 	evalVars = append(evalVars, q1Vars...)
 	evalVars = append(evalVars, q2Vars...)
+	if enc.q1ErrVar != "" {
+		evalVars = append(evalVars, enc.q1ErrVar)
+	}
+	if enc.q2ErrVar != "" {
+		evalVars = append(evalVars, enc.q2ErrVar)
+	}
 
 	scriptStr := enc.sc.Render(evalVars)
 	res := eng.Solver.Solve(ctx, scriptStr, req.Timeout)
@@ -116,6 +130,15 @@ type encoder struct {
 	baseTables map[string]*SymRel
 	tableOrder []string
 	cteEnv     map[string]*SymRel
+	outerRows  []SymTuple
+
+	// Overflow tracking when CheckOverflow is enabled.
+	curQuery     int
+	activeRowDel Term
+	q1Overflows  []Term
+	q2Overflows  []Term
+	q1ErrVar     string
+	q2ErrVar     string
 
 	// Interned string & date literals so Z3 operates purely over Ints.
 	strToID map[string]int64
@@ -199,20 +222,26 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 		e.createBaseTable(tbl)
 	}
 
-	// 3. Encode integrity constraints (PK, UNIQUE, FK, CHECK, AUTO_INCREMENT).
+	// 3. Encode integrity constraints (PK, UNIQUE, FK, CHECK, AUTO_INCREMENT) and CEGAR exclusions.
 	if err := e.encodeIntegrityConstraints(); err != nil {
 		return nil, nil, err
 	}
+	e.encodeExcludedModels()
 
 	// 4. Symbolically execute Q1 and Q2.
+	e.curQuery = 1
+	e.activeRowDel = False
 	r1, err := e.evalQuery(e.req.Q1)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode q1: %w", err)
 	}
+	e.curQuery = 2
+	e.activeRowDel = False
 	r2, err := e.evalQuery(e.req.Q2)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode q2: %w", err)
 	}
+	e.curQuery = 0
 
 	// 5. Assert non-equivalence: NOT equiv(r1, r2) so SAT = counterexample, UNSAT = equivalent up to bound N.
 	var eqFormula Term
@@ -220,6 +249,18 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 		eqFormula = e.encodeListEquivalence(r1, r2)
 	} else {
 		eqFormula = e.encodeBagEquivalence(r1, r2)
+	}
+	if e.req.CheckOverflow && (len(e.q1Overflows) > 0 || len(e.q2Overflows) > 0) {
+		q1Err := e.sc.DeclareConst("out_q1_overflow", SortBool)
+		q2Err := e.sc.DeclareConst("out_q2_overflow", SortBool)
+		e.sc.Assert(Eq(q1Err, Or(e.q1Overflows...)))
+		e.sc.Assert(Eq(q2Err, Or(e.q2Overflows...)))
+		e.q1ErrVar = q1Err.Raw
+		e.q2ErrVar = q2Err.Raw
+		eqFormula = And(
+			Eq(q1Err, q2Err),
+			Implies(And(Not(q1Err), Not(q2Err)), eqFormula),
+		)
 	}
 	e.sc.Assert(Not(eqFormula))
 
@@ -256,6 +297,16 @@ func (e *encoder) collectNeededTables() []string {
 			walkExpr(n.Right)
 		case *ir.CastExpr:
 			walkExpr(n.Arg)
+		case *ir.RoundExpr:
+			walkExpr(n.Arg)
+		case *ir.WindowExpr:
+			walkExpr(n.Arg)
+			for _, p := range n.PartitionBy {
+				walkExpr(p)
+			}
+			for _, o := range n.OrderBy {
+				walkExpr(o.Expr)
+			}
 		case *ir.InListExpr:
 			walkExpr(n.Expr)
 			for _, it := range n.List {
@@ -369,7 +420,14 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 			}
 			valSort := dataTypeToSort(c.Type)
 			val := e.sc.DeclareConst(fmt.Sprintf("val_%s_%d_%s", sanitizeSMT(tbl.Name), i, sanitizeSMT(c.Name)), valSort)
-			cols[j] = SymVal{IsNull: isNull, Val: val, Type: c.Type}
+			cols[j] = SymVal{
+				IsNull:    isNull,
+				Val:       val,
+				Type:      c.Type,
+				BitWidth:  c.BitWidth,
+				Precision: c.Precision,
+				Scale:     c.Scale,
+			}
 
 			// Canonicalize deleted rows and NULL values to eliminate redundant Z3 search states.
 			zeroVal := defaultZeroForSort(valSort)
@@ -377,6 +435,7 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 			if c.Nullable {
 				e.sc.Assert(Implies(isNull, Eq(val, zeroVal)))
 			}
+			e.applyNumericColumnBounds(tbl.Name, i, c, del, isNull, &cols[j])
 		}
 		rows[i] = SymTuple{Del: del, Cols: cols}
 
@@ -738,14 +797,17 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		}
 		rows := make([]SymTuple, len(in.Rows))
 		for i, r := range in.Rows {
+			e.activeRowDel = r.Del
 			pred, err := e.evalExpr(n.Pred, r)
 			if err != nil {
+				e.activeRowDel = False
 				return nil, err
 			}
 			predTrue := And(Not(pred.IsNull), toBoolTerm(pred.Val))
 			del := e.sc.Bind("fdel", Or(r.Del, Not(predTrue)))
 			rows[i] = SymTuple{Del: del, Cols: r.Cols}
 		}
+		e.activeRowDel = False
 		return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
 
 	case *ir.Project:
@@ -753,18 +815,31 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		if err != nil {
 			return nil, err
 		}
+		hasWin := false
+		for _, it := range n.Items {
+			if containsWindowExpr(it.Expr) {
+				hasWin = true
+				break
+			}
+		}
+		if hasWin {
+			return e.evalProjectWithWindows(n, in)
+		}
 		rows := make([]SymTuple, len(in.Rows))
 		for i, r := range in.Rows {
+			e.activeRowDel = r.Del
 			cols := make([]SymVal, len(n.Items))
 			for j, it := range n.Items {
 				v, err := e.evalExpr(it.Expr, r)
 				if err != nil {
+					e.activeRowDel = False
 					return nil, err
 				}
 				cols[j] = e.bindVal("p", v)
 			}
 			rows[i] = SymTuple{Del: r.Del, Cols: cols}
 		}
+		e.activeRowDel = False
 		rel := &SymRel{Attrs: n.Attrs, Rows: rows}
 		if n.Distinct {
 			rel = e.deduplicate(rel)
@@ -795,6 +870,9 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 	left, err := e.evalQuery(j.Left)
 	if err != nil {
 		return nil, err
+	}
+	if j.Lateral {
+		return e.evalLateralJoin(j, left)
 	}
 	right, err := e.evalQuery(j.Right)
 	if err != nil {
@@ -1354,6 +1432,16 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 	switch n := ex.(type) {
 	case *ir.ColRef:
+		if n.OuterDepth > 0 {
+			if n.OuterDepth > len(e.outerRows) {
+				return SymVal{}, fmt.Errorf("correlated outer depth %d exceeds outer stack (%d)", n.OuterDepth, len(e.outerRows))
+			}
+			outerRow := e.outerRows[len(e.outerRows)-n.OuterDepth]
+			if n.Index < 0 || n.Index >= len(outerRow.Cols) {
+				return SymVal{}, fmt.Errorf("correlated column index %d out of bounds", n.Index)
+			}
+			return outerRow.Cols[n.Index], nil
+		}
 		if n.Index < 0 || n.Index >= len(row.Cols) {
 			return SymVal{}, fmt.Errorf("column index %d out of bounds (row has %d cols)", n.Index, len(row.Cols))
 		}
@@ -1452,7 +1540,14 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		if err != nil {
 			return SymVal{}, err
 		}
-		return e.coerceType(a, n.TargetType), nil
+		return e.applyCast(n, a), nil
+
+	case *ir.RoundExpr:
+		a, err := e.evalExpr(n.Arg, row)
+		if err != nil {
+			return SymVal{}, err
+		}
+		return e.applyRound(a, n.Scale), nil
 
 	case *ir.InListExpr:
 		lhs, err := e.evalExpr(n.Expr, row)
@@ -1483,7 +1578,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 			}
 			lhs[i] = v
 		}
+		e.outerRows = append(e.outerRows, row)
 		sub, err := e.evalQuery(n.Subquery)
+		e.outerRows = e.outerRows[:len(e.outerRows)-1]
 		if err != nil {
 			return SymVal{}, err
 		}
@@ -1508,7 +1605,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return acc, nil
 
 	case *ir.ExistsExpr:
+		e.outerRows = append(e.outerRows, row)
 		sub, err := e.evalQuery(n.Subquery)
+		e.outerRows = e.outerRows[:len(e.outerRows)-1]
 		if err != nil {
 			return SymVal{}, err
 		}
@@ -1523,16 +1622,18 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return SymVal{IsNull: False, Val: exVal, Type: schema.TypeBool}, nil
 
 	case *ir.ScalarSubqueryExpr:
+		e.outerRows = append(e.outerRows, row)
 		sub, err := e.evalQuery(n.Subquery)
+		e.outerRows = e.outerRows[:len(e.outerRows)-1]
 		if err != nil {
 			return SymVal{}, err
 		}
-		// SQL requires scalar subquery to return at most 1 row.
+		// SQL requires scalar subquery to return at most 1 row whenever outer row is active.
 		countTerms := make([]Term, len(sub.Rows))
 		for i, r := range sub.Rows {
 			countTerms[i] = Ite(Not(r.Del), One, Zero)
 		}
-		e.sc.Assert(Lte(Add(countTerms...), One))
+		e.sc.Assert(Implies(Not(row.Del), Lte(Add(countTerms...), One)))
 
 		res := nullValOfType(n.Type)
 		for i := len(sub.Rows) - 1; i >= 0; i-- {
@@ -1563,9 +1664,13 @@ func (e *encoder) applyUnary(op ir.UnaryOp, a SymVal, outType schema.DataType) S
 	case ir.UnaryIsNotFalse:
 		return SymVal{IsNull: False, Val: Or(a.IsNull, toBoolTerm(a.Val)), Type: schema.TypeBool}
 	case ir.UnaryNeg:
-		return SymVal{IsNull: a.IsNull, Val: Neg(a.Val), Type: outType}
+		res := SymVal{IsNull: a.IsNull, Val: Neg(a.Val), Type: outType, BitWidth: a.BitWidth}
+		e.recordIntOverflow(res)
+		return res
 	case ir.UnaryAbs:
-		return SymVal{IsNull: a.IsNull, Val: Abs(a.Val), Type: outType}
+		res := SymVal{IsNull: a.IsNull, Val: Abs(a.Val), Type: outType, BitWidth: a.BitWidth}
+		e.recordIntOverflow(res)
+		return res
 	default:
 		return a
 	}
@@ -1612,11 +1717,17 @@ func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataTy
 		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gte(l.Val, r.Val), Type: schema.TypeBool}
 
 	case ir.BinAdd:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Add(l.Val, r.Val), Type: outType}
+		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Add(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
+		e.recordIntOverflow(res)
+		return res
 	case ir.BinSub:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Sub(l.Val, r.Val), Type: outType}
+		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Sub(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
+		e.recordIntOverflow(res)
+		return res
 	case ir.BinMul:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Mul(l.Val, r.Val), Type: outType}
+		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Mul(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
+		e.recordIntOverflow(res)
+		return res
 
 	case ir.BinDiv:
 		if e.req.Dialect.IntegerDivisionTruncates() && l.Val.Sort == SortInt && r.Val.Sort == SortInt {
@@ -1762,9 +1873,14 @@ func (e *encoder) bindOutputVars(prefix string, rel *SymRel) []string {
 
 func (e *encoder) bindVal(prefix string, v SymVal) SymVal {
 	return SymVal{
-		IsNull: e.sc.Bind(prefix+"n", v.IsNull),
-		Val:    e.sc.Bind(prefix+"v", v.Val),
-		Type:   v.Type,
+		IsNull:        e.sc.Bind(prefix+"n", v.IsNull),
+		Val:           e.sc.Bind(prefix+"v", v.Val),
+		Type:          v.Type,
+		BitWidth:      v.BitWidth,
+		Precision:     v.Precision,
+		Scale:         v.Scale,
+		HasFixedScale: v.HasFixedScale,
+		ScaledInt:     v.ScaledInt,
 	}
 }
 

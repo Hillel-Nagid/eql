@@ -24,12 +24,17 @@ type QueryOutput struct {
 
 // Counterexample is a minimal concrete database instance refuting equivalence of Q1 and Q2.
 type Counterexample struct {
-	Bound       int                   `json:"bound"`
-	Semantics   string                `json:"semantics"` // "bag" or "list"
-	Tables      []CounterexampleTable `json:"tables"`
-	Q1Result    QueryOutput           `json:"q1_result"`
-	Q2Result    QueryOutput           `json:"q2_result"`
-	DiffSummary string                `json:"diff_summary"`
+	Bound        int                   `json:"bound"`
+	Semantics    string                `json:"semantics"` // "bag" or "list"
+	Tables       []CounterexampleTable `json:"tables"`
+	Q1Result     QueryOutput           `json:"q1_result"`
+	Q2Result     QueryOutput           `json:"q2_result"`
+	Q1Overflow   bool                  `json:"q1_overflow,omitempty"`
+	Q2Overflow   bool                  `json:"q2_overflow,omitempty"`
+	DiffSummary  string                `json:"diff_summary"`
+	LiveVerified bool                  `json:"live_verified,omitempty"`
+	LiveStatus   string                `json:"live_status,omitempty"` // "confirmed", "spurious_filtered", "skipped"
+	Minimized    bool                  `json:"minimized,omitempty"`
 }
 
 func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel) *Counterexample {
@@ -76,7 +81,21 @@ func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel)
 
 	ce.Q1Result = e.decodeQueryOutput(vals, r1, e.q1OutSym)
 	ce.Q2Result = e.decodeQueryOutput(vals, r2, e.q2OutSym)
-	ce.DiffSummary = summarizeDiff(ce.Q1Result.Rows, ce.Q2Result.Rows, e.req.UseListSemantics)
+	if e.q1ErrVar != "" {
+		ce.Q1Overflow = vals[e.q1ErrVar].BoolVal
+	}
+	if e.q2ErrVar != "" {
+		ce.Q2Overflow = vals[e.q2ErrVar].BoolVal
+	}
+	if ce.Q1Overflow != ce.Q2Overflow {
+		if ce.Q1Overflow {
+			ce.DiffSummary = "asymmetric integer overflow: q1 overflows its SQL integer type (runtime error) while q2 succeeds"
+		} else {
+			ce.DiffSummary = "asymmetric integer overflow: q2 overflows its SQL integer type (runtime error) while q1 succeeds"
+		}
+	} else {
+		ce.DiffSummary = summarizeDiff(ce.Q1Result.Rows, ce.Q2Result.Rows, e.req.UseListSemantics)
+	}
 	return ce
 }
 

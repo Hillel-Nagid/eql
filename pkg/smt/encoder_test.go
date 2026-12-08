@@ -262,3 +262,183 @@ func TestAggregatesGroupByHavingAndDistinct(t *testing.T) {
 	}
 	t.Logf("AVG vs SUM/COUNT(*) counterexample: %s", resBug.Counterexample.DiffSummary)
 }
+
+func runVerifyOpts(t *testing.T, d dialect.Dialect, ddl, q1, q2 string, bound int, strictNum, checkOvf bool) smt.VerifyOutcome {
+	t.Helper()
+	s, _, err := schema.ParseDDL(d, ddl)
+	if err != nil {
+		t.Fatalf("ParseDDL(%s) failed: %v", d, err)
+	}
+	pa := frontend.AnalyzePair(d, q1, q2, s, frontend.AnalyzeOptions{MaxBound: bound})
+	if !pa.CanVerify() {
+		t.Fatalf("AnalyzePair failed with blocking issues: %+v", pa.BlockingIssues())
+	}
+	eng := smt.NewEngine("z3")
+	return eng.VerifyAtBound(context.Background(), smt.VerifyRequest{
+		Dialect:          d,
+		Schema:           s,
+		Q1:               pa.Q1.IR,
+		Q2:               pa.Q2.IR,
+		Bound:            bound,
+		UseListSemantics: pa.UseListSemantics,
+		StrictNumeric:    strictNum,
+		CheckOverflow:    checkOvf,
+		Timeout:          10 * time.Second,
+	})
+}
+
+func TestCorrelatedSubqueriesAndLateral(t *testing.T) {
+	ddl := `
+		CREATE TABLE depts (id INT PRIMARY KEY, title TEXT NOT NULL);
+		CREATE TABLE users (id INT PRIMARY KEY, dept_id INT, salary INT NOT NULL);
+		CREATE TABLE sales (id INT PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL);
+	`
+	// 1. Correlated EXISTS vs INNER JOIN (depts.id is PK -> equivalent!)
+	res := runVerify(t, dialect.Postgres, ddl,
+		`SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM depts d WHERE d.id = u.dept_id)`,
+		`SELECT u.id FROM users u INNER JOIN depts d ON d.id = u.dept_id`,
+		3,
+	)
+	if res.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT for correlated EXISTS vs INNER JOIN on PK, got %s (ce=%+v)", res.Status, res.Counterexample)
+	}
+
+	// 2. Correlated NOT EXISTS vs LEFT JOIN ... IS NULL (equivalent EVEN with nullable column!)
+	ddlNullable := `
+		CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT NOT NULL);
+		CREATE TABLE blocked (id INT PRIMARY KEY, cust_id INT);
+	`
+	resNotEx := runVerify(t, dialect.Postgres, ddlNullable,
+		`SELECT o.id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM blocked b WHERE b.cust_id = o.cust_id)`,
+		`SELECT o.id FROM orders o LEFT JOIN blocked b ON o.cust_id = b.cust_id WHERE b.cust_id IS NULL`,
+		3,
+	)
+	if resNotEx.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT for correlated NOT EXISTS vs LEFT JOIN IS NULL, got %s (ce=%+v)", resNotEx.Status, resNotEx.Counterexample)
+	}
+
+	// 3. Correlated scalar aggregate subquery vs LEFT JOIN grouped CTE!
+	resScalar := runVerify(t, dialect.Postgres, ddl,
+		`SELECT u.id, (SELECT MAX(s.amount) FROM sales s WHERE s.user_id = u.id) AS max_amt FROM users u`,
+		`WITH m AS (SELECT user_id, MAX(amount) AS max_amt FROM sales GROUP BY user_id)
+		 SELECT u.id, m.max_amt FROM users u LEFT JOIN m ON m.user_id = u.id`,
+		3,
+	)
+	if resScalar.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT for correlated scalar MAX subquery vs LEFT JOIN CTE, got %s (ce=%+v)", resScalar.Status, resScalar.Counterexample)
+	}
+
+	// 4. PostgreSQL LEFT JOIN LATERAL vs standard LEFT JOIN!
+	resLat := runVerify(t, dialect.Postgres, ddl,
+		`SELECT u.id, sub.title FROM users u LEFT JOIN LATERAL (SELECT d.title FROM depts d WHERE d.id = u.dept_id) sub ON TRUE`,
+		`SELECT u.id, d.title FROM users u LEFT JOIN depts d ON d.id = u.dept_id`,
+		3,
+	)
+	if resLat.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT for LEFT JOIN LATERAL vs LEFT JOIN, got %s (ce=%+v)", resLat.Status, resLat.Counterexample)
+	}
+}
+
+func TestPostgresFilterDesugaring(t *testing.T) {
+	ddl := `CREATE TABLE sales (id INT PRIMARY KEY, store_id INT NOT NULL, amount INT);`
+
+	res := runVerify(t, dialect.Postgres, ddl,
+		`SELECT store_id, SUM(amount) FILTER (WHERE amount > 10), COUNT(*) FILTER (WHERE amount > 10) FROM sales GROUP BY store_id`,
+		`SELECT store_id, SUM(CASE WHEN amount > 10 THEN amount END), COUNT(CASE WHEN amount > 10 THEN 1 END) FROM sales GROUP BY store_id`,
+		3,
+	)
+	if res.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT for FILTER (WHERE ...) vs CASE WHEN, got %s (ce=%+v)", res.Status, res.Counterexample)
+	}
+}
+
+func TestBoundedWindowFunctions(t *testing.T) {
+	ddl := `
+		CREATE TABLE emp (
+			id INT PRIMARY KEY,
+			dept_id INT NOT NULL,
+			salary INT NOT NULL
+		);
+	`
+	// 1. ROW_NUMBER vs RANK with unique tie-breaker (id is PK) -> equivalent!
+	resEq := runVerify(t, dialect.Postgres, ddl,
+		`WITH r AS (SELECT id, dept_id, ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC, id ASC) AS rn FROM emp)
+		 SELECT id FROM r WHERE rn = 1`,
+		`WITH r AS (SELECT id, dept_id, RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC, id ASC) AS rk FROM emp)
+		 SELECT id FROM r WHERE rk = 1`,
+		3,
+	)
+	if resEq.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT for ROW_NUMBER vs RANK with PK tie-breaker, got %s (ce=%+v)", resEq.Status, resEq.Counterexample)
+	}
+
+	// 2. ROW_NUMBER vs RANK WITHOUT tie-breaker -> catches tie counterexample!
+	resTie := runVerify(t, dialect.Postgres, ddl,
+		`WITH r AS (SELECT id, ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS rn FROM emp)
+		 SELECT id FROM r WHERE rn = 1`,
+		`WITH r AS (SELECT id, RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS rk FROM emp)
+		 SELECT id FROM r WHERE rk = 1`,
+		2,
+	)
+	if resTie.Status != smt.StatusSat {
+		t.Fatalf("expected SAT for ROW_NUMBER vs RANK with ties, got %s", resTie.Status)
+	}
+	t.Logf("Window ROW_NUMBER vs RANK tie counterexample: %s", resTie.Counterexample.DiffSummary)
+
+	// 3. Partition SUM OVER vs JOIN grouped CTE -> equivalent!
+	resSum := runVerify(t, dialect.Postgres, ddl,
+		`SELECT id, SUM(salary) OVER (PARTITION BY dept_id) AS dept_total FROM emp`,
+		`WITH g AS (SELECT dept_id, SUM(salary) AS dept_total FROM emp GROUP BY dept_id)
+		 SELECT e.id, g.dept_total FROM emp e JOIN g ON e.dept_id = g.dept_id`,
+		3,
+	)
+	if resSum.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT for SUM OVER PARTITION vs JOIN GROUP BY, got %s (ce=%+v)", resSum.Status, resSum.Counterexample)
+	}
+
+	// 4. ROWS vs RANGE running sum when ORDER BY column has ties -> catches peer-inclusion difference!
+	resFrame := runVerify(t, dialect.Postgres, ddl,
+		`SELECT id, SUM(salary) OVER (PARTITION BY dept_id ORDER BY salary ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM emp`,
+		`SELECT id, SUM(salary) OVER (PARTITION BY dept_id ORDER BY salary ASC RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM emp`,
+		2,
+	)
+	if resFrame.Status != smt.StatusSat {
+		t.Fatalf("expected SAT for ROWS vs RANGE running sum on non-unique key, got %s", resFrame.Status)
+	}
+	t.Logf("Window ROWS vs RANGE counterexample: %s", resFrame.Counterexample.DiffSummary)
+}
+
+func TestStrictNumericAndOverflowDetection(t *testing.T) {
+	// 1. NUMERIC(10, 2) exact base-10 grid: ROUND(price, 2) == price under StrictNumeric!
+	ddlDec := `CREATE TABLE ledger (id INT PRIMARY KEY, price NUMERIC(10, 2) NOT NULL);`
+	resDec := runVerifyOpts(t, dialect.Postgres, ddlDec,
+		`SELECT id, ROUND(price, 2) FROM ledger`,
+		`SELECT id, price FROM ledger`,
+		2, true, false,
+	)
+	if resDec.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT for ROUND(NUMERIC(10,2), 2) == price under StrictNumeric, got %s (ce=%+v)", resDec.Status, resDec.Counterexample)
+	}
+
+	// 2. Asymmetric INT4 overflow: (a + b) - b vs a is equivalent in unbounded Int,
+	//    but NOT equivalent under CheckOverflow because a + b can overflow INT4!
+	ddlInt := `CREATE TABLE nums (id INT PRIMARY KEY, a INT4 NOT NULL, b INT4 NOT NULL);`
+	resNoOvf := runVerifyOpts(t, dialect.Postgres, ddlInt,
+		`SELECT id, (a + b) - b FROM nums`,
+		`SELECT id, a FROM nums`,
+		2, false, false,
+	)
+	if resNoOvf.Status != smt.StatusUnsat {
+		t.Fatalf("expected UNSAT without CheckOverflow, got %s", resNoOvf.Status)
+	}
+
+	resOvf := runVerifyOpts(t, dialect.Postgres, ddlInt,
+		`SELECT id, (a + b) - b FROM nums`,
+		`SELECT id, a FROM nums`,
+		1, true, true,
+	)
+	if resOvf.Status != smt.StatusSat || resOvf.Counterexample == nil || !resOvf.Counterexample.Q1Overflow || resOvf.Counterexample.Q2Overflow {
+		t.Fatalf("expected SAT with Q1Overflow=true, Q2Overflow=false, got status=%s ce=%+v", resOvf.Status, resOvf.Counterexample)
+	}
+	t.Logf("INT4 overflow counterexample: %s | rows=%+v", resOvf.Counterexample.DiffSummary, resOvf.Counterexample.Tables)
+}

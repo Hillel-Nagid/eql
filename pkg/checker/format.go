@@ -1,0 +1,95 @@
+package checker
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// FormatJSON renders Result as indented JSON.
+func (r Result) FormatJSON(pretty bool) string {
+	var b []byte
+	if pretty {
+		b, _ = json.MarshalIndent(r, "", "  ")
+	} else {
+		b, _ = json.Marshal(r)
+	}
+	return string(b)
+}
+
+// FormatCompact renders a token-efficient structured text report designed for LLM context windows.
+func (r Result) FormatCompact() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "VERDICT: %s | ACTION: %s | DIALECT: %s | SEMANTICS: %s | BOUND: %d/%d | TIME: %dms\n",
+		r.Verdict, r.NextAction, r.Dialect, r.Semantics, r.VerifiedBound, r.RequestedBound, r.TotalElapsedMS)
+	fmt.Fprintf(&b, "SUMMARY: %s\n", r.Summary)
+
+	if len(r.BlockingIssues) > 0 {
+		b.WriteString("BLOCKING ISSUES:\n")
+		for _, iss := range r.BlockingIssues {
+			fmt.Fprintf(&b, "  - [%s] (%s/%s) %s", iss.Code, iss.Query, iss.Category, iss.Message)
+			if iss.Hint != "" {
+				fmt.Fprintf(&b, " | HINT: %s", iss.Hint)
+			}
+			b.WriteByte('\n')
+		}
+	}
+
+	if r.Counterexample != nil {
+		ce := r.Counterexample
+		fmt.Fprintf(&b, "COUNTEREXAMPLE (bound=%d, %s):\n", ce.Bound, ce.Semantics)
+		fmt.Fprintf(&b, "  DIFF: %s\n", ce.DiffSummary)
+		for _, tbl := range ce.Tables {
+			fmt.Fprintf(&b, "  TABLE %s(%s): ", tbl.Table, strings.Join(tbl.Columns, ", "))
+			if len(tbl.Rows) == 0 {
+				b.WriteString("<empty>\n")
+			} else {
+				rowStrs := make([]string, len(tbl.Rows))
+				for i, row := range tbl.Rows {
+					rowStrs[i] = formatCompactRow(row)
+				}
+				b.WriteString(strings.Join(rowStrs, ", "))
+				b.WriteByte('\n')
+			}
+		}
+		fmt.Fprintf(&b, "  Q1_OUT(%s): %s\n", strings.Join(ce.Q1Result.Columns, ", "), formatCompactRows(ce.Q1Result.Rows))
+		fmt.Fprintf(&b, "  Q2_OUT(%s): %s\n", strings.Join(ce.Q2Result.Columns, ", "), formatCompactRows(ce.Q2Result.Rows))
+	}
+
+	if len(r.Caveats) > 0 {
+		b.WriteString("CAVEATS:\n")
+		for _, cav := range r.Caveats {
+			fmt.Fprintf(&b, "  - [%s] %s", cav.Code, cav.Message)
+			if cav.Hint != "" {
+				fmt.Fprintf(&b, " | HINT: %s", cav.Hint)
+			}
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func formatCompactRows(rows [][]any) string {
+	if len(rows) == 0 {
+		return "<empty>"
+	}
+	parts := make([]string, len(rows))
+	for i, r := range rows {
+		parts[i] = formatCompactRow(r)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatCompactRow(row []any) string {
+	parts := make([]string, len(row))
+	for i, v := range row {
+		if v == nil {
+			parts[i] = "NULL"
+		} else if s, ok := v.(string); ok {
+			parts[i] = fmt.Sprintf("%q", s)
+		} else {
+			parts[i] = fmt.Sprintf("%v", v)
+		}
+	}
+	return "(" + strings.Join(parts, ", ") + ")"
+}

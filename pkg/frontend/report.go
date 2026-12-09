@@ -1,7 +1,7 @@
 package frontend
 
 import (
-	"sqleql/pkg/ir"
+	"eql/pkg/ir"
 )
 
 // Severity indicates how an issue affects equivalence verification.

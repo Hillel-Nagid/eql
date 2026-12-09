@@ -3,8 +3,8 @@ package frontend
 import (
 	"testing"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/schema"
+	"eql/pkg/dialect"
+	"eql/pkg/schema"
 )
 
 func testSchema(t *testing.T, d dialect.Dialect) *schema.Schema {

@@ -5,10 +5,10 @@ import (
 	"errors"
 	"testing"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/schema"
-	"sqleql/pkg/smt"
-	"sqleql/pkg/validator"
+	"eql/pkg/dialect"
+	"eql/pkg/schema"
+	"eql/pkg/smt"
+	"eql/pkg/validator"
 )
 
 type funcValidator struct {

@@ -5,8 +5,8 @@ import (
 	"math"
 	"strings"
 
-	"sqleql/pkg/ir"
-	"sqleql/pkg/schema"
+	"eql/pkg/ir"
+	"eql/pkg/schema"
 )
 
 // ExcludedDB represents a concrete base-database model rejected by live DB validation

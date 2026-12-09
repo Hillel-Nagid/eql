@@ -11,9 +11,9 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/ir"
-	"sqleql/pkg/schema"
+	"eql/pkg/dialect"
+	"eql/pkg/ir"
+	"eql/pkg/schema"
 )
 
 type mysqlLowerer struct {

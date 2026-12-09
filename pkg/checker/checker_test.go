@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"sqleql/pkg/checker"
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/schema"
-	"sqleql/pkg/smt"
-	"sqleql/pkg/validator"
+	"eql/pkg/checker"
+	"eql/pkg/dialect"
+	"eql/pkg/schema"
+	"eql/pkg/smt"
+	"eql/pkg/validator"
 )
 
 type mockLiveValidator struct {

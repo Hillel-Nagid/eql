@@ -3,7 +3,7 @@ package schema
 import (
 	"testing"
 
-	"sqleql/pkg/dialect"
+	"eql/pkg/dialect"
 )
 
 func TestParseMySQLDDL(t *testing.T) {

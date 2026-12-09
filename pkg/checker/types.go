@@ -3,11 +3,11 @@ package checker
 import (
 	"time"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/frontend"
-	"sqleql/pkg/schema"
-	"sqleql/pkg/smt"
-	"sqleql/pkg/validator"
+	"eql/pkg/dialect"
+	"eql/pkg/frontend"
+	"eql/pkg/schema"
+	"eql/pkg/smt"
+	"eql/pkg/validator"
 )
 
 // Verdict is the top-level machine-readable decision for an LLM optimization loop.

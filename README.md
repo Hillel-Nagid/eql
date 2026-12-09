@@ -1,25 +1,41 @@
-# sqleql
+# eql
 
-Pure-Go (Go 1.27) bounded SQL equivalence verifier implementing VeriEQL (*OOPSLA'24*) for **PostgreSQL 18** and **MySQL 8.0**, designed for automated LLM SQL query-optimization loops.
+`eql` is a bounded SQL query equivalence verifier written in Go for PostgreSQL 18 and MySQL 8.0, implementing the VeriEQL (*OOPSLA '24*) verification approach. Given a database schema and two SQL queries, it parses both queries with native dialect parsers (`pg_query_go` for PostgreSQL and the TiDB parser for MySQL), runs static schema and semantic validation, lowers them to a canonical intermediate representation, and encodes bounded equivalence checks as SMT-LIB2 constraints solved by Z3. Within a configurable per-table row bound, it checks equivalence under bag or list semantics, supporting correlated subqueries, `LATERAL` joins, bounded window functions, `FILTER` aggregates, exact `NUMERIC(p, s)` scaling, and integer overflow detection. When two queries are not equivalent, `eql` produces a concrete counterexample database, which can optionally be validated and delta-minimized against a live PostgreSQL or MySQL instance via CEGAR refinement.
 
 ## Requirements
 
-- **Go 1.27+** (with CGO enabled for native PostgreSQL 18 `libpg_query` bindings)
-- **Z3** (`z3` binary on `PATH`, or pass `--z3 /path/to/z3`)
+- **Go 1.27+** with **CGO enabled** and a C compiler (required by `pg_query_go/v18` for `libpg_query`)
+- **Z3** (`z3` binary on `PATH`, or specified via `--z3`)
+- **PostgreSQL 18** or **MySQL 8.0** *(optional)*: only required when using live counterexample validation (`--validate-dsn`)
 
-## Build & Test
+## Build
+
+Build the CLI binary:
 
 ```bash
-go build -o bin/sqleql ./cmd/sqleql
-go test -v ./...
+go build -o bin/eql ./cmd/eql
+```
+
+Run the test suite:
+
+```bash
+go test ./...
 ```
 
 ## Usage
 
-### Verify two PostgreSQL 18 queries
+`eql` provides three subcommands:
+
+- `eql check [flags]`: run static analysis and incremental bounded SMT equivalence verification.
+- `eql inspect [flags]`: run static syntax, schema, and supported-subset checks without invoking Z3.
+- `eql parse-ddl [flags]`: parse PostgreSQL or MySQL `CREATE TABLE` DDL into a normalized JSON schema.
+
+Arguments to `--ddl`, `--q1`, and `--q2` accept either an inline SQL string or a path to a `.sql` file.
+
+### Checking query equivalence
 
 ```bash
-./bin/sqleql check \
+./bin/eql check \
   --dialect postgres \
   --ddl 'CREATE TABLE orders (id INT PRIMARY KEY, cust_id INT NOT NULL); CREATE TABLE blocked (id INT PRIMARY KEY, cust_id INT);' \
   --q1 'SELECT o.id FROM orders o LEFT JOIN blocked b ON o.cust_id = b.cust_id WHERE b.cust_id IS NULL' \
@@ -28,30 +44,23 @@ go test -v ./...
   --format compact
 ```
 
-### Supported Verification Features & Flags
-
-- **Correlated subqueries & `LATERAL` joins**: correlated `EXISTS`/`NOT EXISTS`, `IN`/`NOT IN`, scalar subqueries, and `LATERAL` joins (`FROM a, LATERAL (...)`, `LEFT/INNER JOIN LATERAL`).
-- **PostgreSQL `FILTER (WHERE ...)`**: automatically desugared to `CASE WHEN` aggregates.
-- **Bounded window functions**: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with `PARTITION BY`, `ORDER BY`, named `WINDOW` clauses, and `ROWS`/`RANGE` frames (PostgreSQL 18 & MySQL 8.0).
-- **Adaptive cardinality bounds (`--auto-bound`, `--auto-bound-cap`)**: automatically raises the verification bound up to `--auto-bound-cap` (default `6`) when `LIMIT`/`OFFSET`, `HAVING COUNT`, or window frame offsets exceed `--bound`.
-- **Live DB counterexample validation & CEGAR (`--validate-dsn`, `--minimize`, `--cegar-rounds`)**: validates SMT counterexamples inside rolled-back temp schemas (PostgreSQL) or session temp tables (MySQL), filters spurious models via blocking clauses, and delta-minimizes confirmed counterexamples.
-- **Exact numeric scale & integer overflow (`--strict-numeric`, `--check-overflow`)**: models `NUMERIC(p, s)` scaled-integer grids, `ROUND(x, s)`, `CAST(... AS NUMERIC(p, s) / SMALLINT / INT / BIGINT)`, and detects asymmetric integer arithmetic overflow.
-
-### Fast static pre-check only (syntax, schema, VeriEQL limitations)
+### Static inspection (without Z3)
 
 ```bash
-./bin/sqleql inspect \
+./bin/eql inspect \
   --dialect postgres \
   --ddl schema.sql \
-  --q1 orig.sql \
-  --q2 rewrite.sql \
+  --q1 q1.sql \
+  --q2 q2.sql \
   --format json
 ```
 
-### Verify via JSON stdin (ideal for LLM tool-calling loops)
+### Reading JSON requests from stdin
+
+For scripting or programmatic integration, `check` and `inspect` can read a JSON request payload from `stdin`:
 
 ```bash
-./bin/sqleql check --stdin <<'EOF'
+./bin/eql check --stdin <<'EOF'
 {
   "dialect": "postgres",
   "ddl": "CREATE TABLE emp (id INT PRIMARY KEY, salary INT NOT NULL CHECK (salary >= 0));",
@@ -62,8 +71,39 @@ go test -v ./...
 EOF
 ```
 
-### Parse DDL into normalized JSON schema
+### Parsing DDL to JSON schema
 
 ```bash
-./bin/sqleql parse-ddl --dialect postgres --ddl schema.sql
+./bin/eql parse-ddl --dialect postgres --ddl schema.sql
 ```
+
+If `--ddl` is omitted, `parse-ddl` reads DDL from `stdin`.
+
+### Flags (`check` and `inspect`)
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--dialect` | `postgres` | Target SQL dialect: `postgres` (PG 18) or `mysql` (MySQL 8.0) |
+| `--ddl` | `""` | `CREATE TABLE` DDL string or path to a `.sql` file |
+| `--schema` | `""` | Path to a normalized JSON schema file (alternative to `--ddl`) |
+| `--q1` | `""` | First SQL query or path to a `.sql` file |
+| `--q2` | `""` | Second SQL query or path to a `.sql` file |
+| `--bound` | `3` | Maximum rows per base table (checks `0..N` incrementally) |
+| `--auto-bound` | `true` | Raise the bound automatically when `LIMIT`/`OFFSET`, `HAVING`, or window frames exceed `--bound` |
+| `--auto-bound-cap` | `6` | Upper limit on the cardinality bound when `--auto-bound` is enabled |
+| `--strict-numeric` | `false` | Model exact `NUMERIC(p, s)` scale and `INT2`/`INT4`/`INT8` column value ranges |
+| `--check-overflow` | `false` | Detect asymmetric `INT2`/`INT4`/`INT8` arithmetic overflow between `q1` and `q2` |
+| `--validate-dsn` | `""` | Live PostgreSQL or MySQL DSN to confirm counterexamples and filter spurious SMT models via CEGAR |
+| `--minimize` | `true` | Delta-minimize live-confirmed counterexamples to 1-minimal row sets |
+| `--cegar-rounds` | `3` | Maximum spurious CEGAR refinement rounds per bound when `--validate-dsn` is set |
+| `--strict-order` | `false` | Treat asymmetric top-level `ORDER BY` as a blocking mismatch |
+| `--timeout` | `5s` | Z3 solver timeout per cardinality bound |
+| `--format` | `json` | Output format: `json` or `compact` |
+| `--stdin` | `false` | Read the verification request as JSON from `stdin` |
+| `--z3` | `z3` | Path to the `z3` executable |
+
+### Exit codes
+
+- `0`: `EQUIVALENT`, `EQUIVALENT_BOUNDED`, or `inspect` passed with no blocking issues
+- `1`: `NOT_EQUIVALENT` (counterexample found)
+- `2`: `INVALID_QUERY`, `UNSUPPORTED`, `UNKNOWN`, or CLI usage error

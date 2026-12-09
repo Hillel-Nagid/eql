@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"sqleql/pkg/ir"
-	"sqleql/pkg/schema"
+	"eql/pkg/ir"
+	"eql/pkg/schema"
 )
 
 // Scope manages visible columns, aliases, CTEs, and outer scopes for static

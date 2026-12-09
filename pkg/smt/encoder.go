@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/ir"
-	"sqleql/pkg/schema"
+	"eql/pkg/dialect"
+	"eql/pkg/ir"
+	"eql/pkg/schema"
 )
 
 // SymVal is a symbolic SQL value with 3-valued NULL tracking and optional numeric metadata.

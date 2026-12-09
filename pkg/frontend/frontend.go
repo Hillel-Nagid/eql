@@ -3,9 +3,9 @@ package frontend
 import (
 	"fmt"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/ir"
-	"sqleql/pkg/schema"
+	"eql/pkg/dialect"
+	"eql/pkg/ir"
+	"eql/pkg/schema"
 )
 
 // AnalyzeOptions configures static analysis and VeriEQL limitation checks.

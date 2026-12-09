@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"sqleql/pkg/schema"
+	"eql/pkg/schema"
 )
 
 // CounterexampleTable holds the minimal concrete rows for one base table.

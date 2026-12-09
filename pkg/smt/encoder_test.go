@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/frontend"
-	"sqleql/pkg/schema"
-	"sqleql/pkg/smt"
+	"eql/pkg/dialect"
+	"eql/pkg/frontend"
+	"eql/pkg/schema"
+	"eql/pkg/smt"
 )
 
 func runVerify(t *testing.T, d dialect.Dialect, ddl, q1, q2 string, bound int) smt.VerifyOutcome {

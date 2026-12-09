@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"sqleql/pkg/checker"
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/schema"
+	"eql/pkg/checker"
+	"eql/pkg/dialect"
+	"eql/pkg/schema"
 )
 
 func main() {
@@ -40,12 +40,12 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `sqleql - Bounded SQL Equivalence Verifier (VeriEQL in Go 1.27 for MySQL & PostgreSQL 18)
+	fmt.Fprintln(os.Stderr, `eql - Bounded SQL Equivalence Verifier (VeriEQL in Go 1.27 for MySQL & PostgreSQL 18)
 
 Usage:
-  sqleql check [flags]       Verify equivalence of Q1 and Q2 (static checks + bounded Z3 SMT)
-  sqleql inspect [flags]     Static syntax, schema, and VeriEQL limitation check only (no Z3)
-  sqleql parse-ddl [flags]   Parse MySQL or PostgreSQL 18 DDL into normalized JSON schema
+  eql check [flags]       Verify equivalence of Q1 and Q2 (static checks + bounded Z3 SMT)
+  eql inspect [flags]     Static syntax, schema, and VeriEQL limitation check only (no Z3)
+  eql parse-ddl [flags]   Parse MySQL or PostgreSQL 18 DDL into normalized JSON schema
 
 Check / Inspect Flags:
   --dialect string        SQL dialect: postgres (PG18) or mysql (MySQL 8.0) (default "postgres")

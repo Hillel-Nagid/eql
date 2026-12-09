@@ -8,9 +8,9 @@ import (
 
 	pg_query "github.com/pganalyze/pg_query_go/v18"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/ir"
-	"sqleql/pkg/schema"
+	"eql/pkg/dialect"
+	"eql/pkg/ir"
+	"eql/pkg/schema"
 )
 
 type pgLowerer struct {

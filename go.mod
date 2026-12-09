@@ -1,4 +1,4 @@
-module sqleql
+module eql
 
 go 1.27.4
 

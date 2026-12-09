@@ -11,7 +11,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
-	"sqleql/pkg/dialect"
+	"eql/pkg/dialect"
 )
 
 // ParseDDL parses one or more CREATE TABLE statements in the given SQL dialect

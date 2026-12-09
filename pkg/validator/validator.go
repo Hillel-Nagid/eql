@@ -14,9 +14,9 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 
-	"sqleql/pkg/dialect"
-	"sqleql/pkg/schema"
-	"sqleql/pkg/smt"
+	"eql/pkg/dialect"
+	"eql/pkg/schema"
+	"eql/pkg/smt"
 )
 
 // Outcome describes the ground-truth result of executing Q1 and Q2 on a concrete database.
@@ -111,7 +111,7 @@ func validatePostgres(
 	}
 	defer tx.Rollback()
 
-	tmpSchema := "sqleql_tmp_" + randHex(6)
+	tmpSchema := "eql_tmp_" + randHex(6)
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
 		return Outcome{}, fmt.Errorf("create temp schema: %w", err)
 	}

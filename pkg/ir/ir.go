@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"sqleql/pkg/schema"
+	"eql/pkg/schema"
 )
 
 // Attr describes a single output column of a relational operator.

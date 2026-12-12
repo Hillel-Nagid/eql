@@ -32,6 +32,8 @@ func main() {
 		os.Exit(runCheckBatch(os.Args[2:]))
 	case "check-fragment":
 		os.Exit(runCheckFragment(os.Args[2:]))
+	case "check-family", "check-pagination", "check-dml", "check-workload", "diff", "explain-diff", "replay":
+		os.Exit(runWorkflow(sub, os.Args[2:], os.Stdin, os.Stdout))
 	case "parse-ddl":
 		os.Exit(runParseDDL(os.Args[2:]))
 	case "dump-schema":
@@ -54,6 +56,13 @@ Usage:
   eql inspect [flags]         Static syntax, schema, and VeriEQL limitation check only (no Z3)
   eql check-batch [flags]     Verify N+1 per-item query against a batched SQL rewrite (+ key uniqueness)
   eql check-fragment [flags]  Verify an isolated CTE or subquery fragment with optional virtual context tables
+  eql check-family --stdin    Verify coverage, disjointness and equivalence of conditional SQL variants
+  eql check-pagination --stdin Compare offset and cursor endpoints page by page
+  eql check-dml --stdin       Compare bounded target-table post-states (never executes writes)
+  eql check-workload --stdin  Check weighted rewrite candidates with shared solver scopes
+  eql diff --stdin            Compare live SELECT profiles or a fixture; snapshot evidence only
+  eql replay --stdin          Replay a counterexample fixture on a disposable engine
+  eql explain-diff --stdin    Compare plans by profile (analyze:true executes queries)
   eql parse-ddl [flags]       Parse MySQL or PostgreSQL 18 DDL into normalized JSON schema
   eql dump-schema [flags]     Introspect a live PostgreSQL or MySQL database into normalized JSON schema
 
@@ -78,6 +87,9 @@ Check / Inspect Flags:
   --require-order         Require top-level ORDER BY in both statements
   --max-encoding-cost int Limit symbolic expansion before calling Z3
   --recursion-bound int   Opt into bounded recursive CTE unfolding
+  --array-bound int       Symbolic array length bound independent of table size (default 3)
+  --symbolic-now          Compare both statements at a shared arbitrary reference time
+  --time-zone string      Session time zone (UTC only)
   --format string         Output format: json or compact (default "json")
   --stdin                 Read JSON request over flag defaults (JSON fields take precedence)
   --z3 string             Path to z3 binary (default "z3")
@@ -90,7 +102,11 @@ Check-Batch Flags (in addition to common flags):
   --parent-key-type string SQL type of parent key (auto-inferred from batch-key if omitted)
   --parent-unique          Assume parent keys are unique (default true)
   --batch-param string     Optional array/slice placeholder in q-batch (e.g. "$1", "sqlc.slice('ids')")
-  --mode string            Consumption mode: all_rows | first_row | scalar_value | exists_bool (default "all_rows")
+  --mode string            all_rows | ordered_rows | top_k | first_row | scalar_value | exists_bool
+  --parent-query string    Actual parent query; use JSON parent_keys and parent_attributes for composite bindings
+  --grouping string        group_by | key_by | first | last
+  --top-k int              Take the first K of each ordered collection
+  --chunk-size int         Concatenate results from batches of this many parents
   --missing-default string Default for missing batch keys: EMPTY_SET | NULL | 0 | FALSE | <SQL literal>
 
 Check-Fragment Flags (in addition to common flags):
@@ -103,9 +119,13 @@ Dump-Schema Flags:
   --db-schema string       Database/schema name to introspect (default "public" for PG, active DB for MySQL)
   --timeout duration       Introspection query timeout (default 15s)
 
+JSON: use --stdin with parameter_contract, bindings (rewrite -> original), table_bounds,
+application_contract and other options. Use <command> --help for workflow examples.
+Live validation and fixture replay execute supplied SQL: use disposable databases.
+
 Exit codes:
   0  EQUIVALENT or EQUIVALENT_BOUNDED (or static inspect / parse-ddl / dump-schema succeeded)
-  1  NOT_EQUIVALENT (counterexample found)
+  1  NOT_EQUIVALENT, live difference, or performance regression
   2  INVALID_QUERY, UNSUPPORTED, UNKNOWN, or CLI usage error`)
 }
 
@@ -131,6 +151,9 @@ func runCheck(args []string, staticOnly bool) int {
 	requireOrder := fs.Bool("require-order", false, "Require ordered results")
 	cost := fs.Int64("max-encoding-cost", 0, "Maximum symbolic expansion cost")
 	recursion := fs.Int("recursion-bound", 0, "Bounded recursive CTE depth")
+	arrayBound := fs.Int("array-bound", 0, "Maximum symbolic array length (default 3)")
+	symbolicNow := fs.Bool("symbolic-now", false, "Use a shared symbolic statement clock")
+	timeZone := fs.String("time-zone", "", "Session time zone (UTC only)")
 	format := fs.String("format", "json", "Output format: json or compact")
 	fromStdin := fs.Bool("stdin", false, "Read JSON request from stdin")
 	z3Bin := fs.String("z3", "z3", "Path to z3 binary")
@@ -161,6 +184,9 @@ func runCheck(args []string, staticOnly bool) int {
 		Z3Binary:               *z3Bin,
 		MaxEncodingCost:        *cost,
 		RecursionBound:         *recursion,
+		ArrayBound:             *arrayBound,
+		SymbolicNow:            *symbolicNow,
+		TimeZone:               *timeZone,
 	}
 	if *contract || *requireOrder || *cardinality != "" {
 		req.ApplicationContract = &checker.ApplicationContract{RequireOrder: *requireOrder, Cardinality: *cardinality}
@@ -196,6 +222,7 @@ func decodeRequest(r io.Reader, dst any) error {
 		return fmt.Errorf("expected a JSON request object")
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
@@ -261,7 +288,11 @@ func runCheckBatch(args []string) int {
 	parentKeyType := fs.String("parent-key-type", "", "SQL type of parent key")
 	parentUnique := fs.Bool("parent-unique", true, "Assume parent keys are unique")
 	batchParam := fs.String("batch-param", "", "Optional array/slice placeholder in q-batch")
-	mode := fs.String("mode", string(checker.BatchModeAllRows), "Item mode: all_rows | first_row | scalar_value | exists_bool")
+	mode := fs.String("mode", string(checker.BatchModeAllRows), "Item mode: all_rows | ordered_rows | top_k | first_row | scalar_value | exists_bool")
+	parentQuery := fs.String("parent-query", "", "SQL selecting the actual parents")
+	grouping := fs.String("grouping", "", "group_by | key_by | first | last")
+	topK := fs.Int("top-k", 0, "Per-parent top K")
+	chunkSize := fs.Int("chunk-size", 0, "Parent chunk size")
 	missingDef := fs.String("missing-default", "", "Missing key default: EMPTY_SET | NULL | 0 | FALSE | <SQL literal>")
 	bound := fs.Int("bound", checker.DefaultMaxBound, "Max rows per base table")
 	autoBound := fs.Bool("auto-bound", true, "Auto-bump bound for thresholds")
@@ -280,7 +311,6 @@ func runCheckBatch(args []string) int {
 		fmt.Fprintf(os.Stderr, "error loading schema: %v\n", err)
 		return 2
 	}
-	pu := *parentUnique
 	req := checker.BatchRequest{
 		Dialect:           dialect.Dialect(*dialectStr),
 		DDL:               readFileOrInline(*ddlArg),
@@ -289,7 +319,10 @@ func runCheckBatch(args []string) int {
 		QBatch:            readFileOrInline(*qBatchArg),
 		ParentParam:       *parentParam,
 		ParentKeyType:     *parentKeyType,
-		ParentUnique:      &pu,
+		ParentQuery:       readFileOrInline(*parentQuery),
+		Grouping:          *grouping,
+		TopK:              *topK,
+		ChunkSize:         *chunkSize,
 		BatchKeyColumn:    *batchKey,
 		BatchParam:        *batchParam,
 		ItemMode:          checker.BatchItemMode(*mode),
@@ -303,6 +336,11 @@ func runCheckBatch(args []string) int {
 		ValidateDSN:       *validateDSN,
 		Z3Binary:          *z3Bin,
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "parent-unique" {
+			req.ParentUnique = parentUnique
+		}
+	})
 	if *fromStdin {
 		if err := decodeRequest(os.Stdin, &req); err != nil {
 			fmt.Fprintf(os.Stderr, "invalid JSON request on stdin: %v\n", err)

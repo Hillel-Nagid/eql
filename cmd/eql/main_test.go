@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -9,6 +10,23 @@ import (
 
 	"eql/pkg/checker"
 )
+
+func TestWorkflowExamples(t *testing.T) {
+	if _, err := exec.LookPath("z3"); err != nil {
+		t.Skip("z3 unavailable")
+	}
+	for name, example := range workflowExamples {
+		if !strings.HasPrefix(name, "check-") {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			if code := runWorkflow(name, []string{"--stdin"}, strings.NewReader(example), &out); code != 0 || !json.Valid(out.Bytes()) {
+				t.Fatalf("exit %d: %s", code, out.String())
+			}
+		})
+	}
+}
 
 func TestJSONRequestOptions(t *testing.T) {
 	var req checker.Request

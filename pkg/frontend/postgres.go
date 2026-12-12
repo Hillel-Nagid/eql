@@ -1069,15 +1069,20 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 	}
 
 	if nt := n.GetNullTest(); nt != nil {
-		arg := l.lowerExpr(nt.GetArg(), sc, allowAgg)
-		if arg == nil {
-			return nil
-		}
 		op := ir.UnaryIsNull
 		if nt.GetNulltesttype() == pg_query.NullTestType_IS_NOT_NULL {
 			op = ir.UnaryIsNotNull
 		}
-		return &ir.UnaryExpr{Op: op, Arg: arg, Type: schema.TypeBool}
+		// A row containing both NULL and non-NULL fields satisfies neither
+		// IS NULL nor IS NOT NULL.
+		args := l.operands(nt.GetArg(), sc, allowAgg)
+		if args == nil {
+			return nil
+		}
+		for i, arg := range args {
+			args[i] = &ir.UnaryExpr{Op: op, Arg: arg, Type: schema.TypeBool}
+		}
+		return conjoin(args)
 	}
 
 	if bt := n.GetBooleanTest(); bt != nil {
@@ -1362,15 +1367,49 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 				fmt.Sprintf("quantified array operator %q is not supported", opName), "")
 			return nil
 		}
-		// Literal ARRAY[a, b, c]
-		if arr := ae.GetRexpr().GetAArrayExpr(); arr != nil {
+		// Literal ARRAY[a, b, c], including explicitly typed empty arrays.
+		rhs := ae.GetRexpr()
+		elementType := schema.TypeUnknown
+		var elementWidth int
+		if cast := rhs.GetTypeCast(); cast != nil && (cast.GetArg().GetAArrayExpr() != nil || cast.GetArg().GetAConst().GetIsnull()) {
+			tn := cast.GetTypeName()
+			if l.unsupportedTypeName(tn) {
+				return nil
+			}
+			raw := pgExtractTypeName(tn)
+			elementType = schema.NormalizeSQLType(raw)
+			elementWidth, _, _ = schema.ParseNumericSpec(raw)
+			if len(tn.GetArrayBounds()) != 1 || len(tn.GetTypmods()) != 0 || elementType == schema.TypeUnknown {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "ANY/ALL", "unsupported array cast", "")
+				return nil
+			}
+			rhs = cast.GetArg()
+		}
+		if rhs.GetAConst().GetIsnull() {
+			return boolBinary(ir.BinEq, lhs, &ir.Literal{IsNull: true, Type: lhs.ExprType()})
+		}
+		if arr := rhs.GetAArrayExpr(); arr != nil {
 			var elems []ir.Expr
 			for _, el := range arr.GetElements() {
 				ex := l.lowerExpr(el, sc, allowAgg)
 				if ex == nil {
 					return nil
 				}
+				if elementType != schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown && elementType != ex.ExprType() {
+					l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "ANY/ALL", "implicit array element conversion is not modeled", "")
+					return nil
+				}
+				if elementType != schema.TypeUnknown {
+					ex = &ir.CastExpr{Arg: ex, TargetType: elementType, BitWidth: elementWidth}
+				}
 				elems = append(elems, ex)
+			}
+			if len(elems) == 0 {
+				if elementType == schema.TypeUnknown {
+					l.addBlocking(CodeUnsupportedExpr, CategorySchema, "ANY/ALL", "empty array requires a type", "cast ARRAY[] to the desired array type")
+					return nil
+				}
+				return &ir.InListExpr{Expr: lhs, Not: isAll}
 			}
 			if !isAll && binOp == ir.BinEq {
 				return &ir.InListExpr{Expr: lhs, List: elems, Not: false}
@@ -1379,9 +1418,6 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 				return &ir.InListExpr{Expr: lhs, List: elems, Not: true}
 			}
 			// General op ANY/ALL over literal ARRAY[...]: expand directly.
-			if len(elems) == 0 {
-				return &ir.Literal{Type: schema.TypeBool, BoolVal: isAll}
-			}
 			combOp := ir.BinOr
 			if isAll {
 				combOp = ir.BinAnd
@@ -1489,25 +1525,23 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 
 	case pg_query.A_Expr_Kind_AEXPR_BETWEEN, pg_query.A_Expr_Kind_AEXPR_NOT_BETWEEN,
 		pg_query.A_Expr_Kind_AEXPR_BETWEEN_SYM, pg_query.A_Expr_Kind_AEXPR_NOT_BETWEEN_SYM:
-		val := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+		val := l.operands(ae.GetLexpr(), sc, allowAgg)
 		lst := ae.GetRexpr().GetList()
 		if val == nil || lst == nil || len(lst.GetItems()) != 2 {
 			return nil
 		}
-		lo := l.lowerExpr(lst.GetItems()[0], sc, allowAgg)
-		hi := l.lowerExpr(lst.GetItems()[1], sc, allowAgg)
+		lo := l.operands(lst.GetItems()[0], sc, allowAgg)
+		hi := l.operands(lst.GetItems()[1], sc, allowAgg)
 		if lo == nil || hi == nil {
 			return nil
 		}
-		inRange := func(a, b ir.Expr) ir.Expr {
-			return &ir.BinaryExpr{
-				Op:    ir.BinAnd,
-				Left:  &ir.BinaryExpr{Op: ir.BinGte, Left: val, Right: a, Type: schema.TypeBool},
-				Right: &ir.BinaryExpr{Op: ir.BinLte, Left: val, Right: b, Type: schema.TypeBool},
-				Type:  schema.TypeBool,
-			}
+		inRange := func(a, b []ir.Expr) ir.Expr {
+			return boolBinary(ir.BinAnd, compareRows(l, ir.BinGte, val, a), compareRows(l, ir.BinLte, val, b))
 		}
 		pred := inRange(lo, hi)
+		if l.hasBlocking() {
+			return nil
+		}
 		if ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_BETWEEN_SYM || ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_NOT_BETWEEN_SYM {
 			pred = &ir.BinaryExpr{Op: ir.BinOr, Left: pred, Right: inRange(hi, lo), Type: schema.TypeBool}
 		}

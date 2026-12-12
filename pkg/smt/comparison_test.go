@@ -34,9 +34,15 @@ func TestRowAndQuantifiedComparisons(t *testing.T) {
 		}
 	}
 	for _, pair := range [][2]string{
+		{"SELECT (a,b) IS NULL,(a,b) IS NOT NULL FROM t", "SELECT a IS NULL AND b IS NULL,a IS NOT NULL AND b IS NOT NULL FROM t"},
+		{"SELECT (a,b) BETWEEN (1,2) AND (3,4) FROM t", "SELECT (a,b) >= (1,2) AND (a,b) <= (3,4) FROM t"},
 		{"SELECT (a,b) IS DISTINCT FROM (NULL,2) FROM t", "SELECT a IS NOT NULL OR b IS DISTINCT FROM 2 FROM t"},
 		{"SELECT (a,b) < ANY (SELECT 1,NULL UNION ALL SELECT 2,3) FROM t", "SELECT (a,b)<(1,NULL) OR (a,b)<(2,3) FROM t"},
 		{"SELECT a >= ALL (ARRAY[1,2,NULL]) FROM t", "SELECT a>=1 AND a>=2 AND a>=NULL FROM t"},
+		{"SELECT a >= ALL (ARRAY[]::int[]) FROM t", "SELECT TRUE FROM t"},
+		{"SELECT a = SOME (ARRAY[]::int[]) FROM t", "SELECT FALSE FROM t"},
+		{"SELECT (a < ANY (NULL::int[])) IS NULL FROM t", "SELECT TRUE FROM t"},
+		{"SELECT a = ANY (ARRAY[1,2]::int[]) FROM t", "SELECT a IN (1,2) FROM t"},
 	} {
 		res := runVerify(t, dialect.Postgres, ddl, pair[0], pair[1], 2)
 		if res.Status != smt.StatusUnsat {

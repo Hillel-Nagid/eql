@@ -83,6 +83,7 @@ const virtualParentKeyCol = "_k"
 
 func resolveSchema(d dialect.Dialect, s *schema.Schema, ddl string) (*schema.Schema, []frontend.Issue) {
 	if s != nil {
+		s = cloneSchema(s)
 		// Normalize updates column nullability and appends constraints. Keep
 		// callers' shared schema snapshots read-only.
 		cp := &schema.Schema{Tables: slices.Clone(s.Tables), Constraints: slices.Clone(s.Constraints)}
@@ -123,6 +124,7 @@ func resolveSchema(d dialect.Dialect, s *schema.Schema, ddl string) (*schema.Sch
 // CheckBatch checks the map's cardinality contract separately from the
 // lifted per-parent observations. Neither obligation may be inconclusive.
 func CheckBatch(ctx context.Context, req BatchRequest) (res Result) {
+	defer func() { res.assess("batch") }()
 	start := time.Now()
 	defer func() { res.TotalElapsedMS = time.Since(start).Milliseconds() }()
 	if req.MaxBound <= 0 {

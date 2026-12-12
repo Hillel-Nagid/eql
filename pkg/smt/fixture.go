@@ -11,6 +11,7 @@ import (
 // ReplayFixture is the input to a concrete replay, not another equivalence
 // search. Keep parameters separate from SQL and never serialize a DSN.
 type ReplayFixture struct {
+	Bindings  map[string]string     `json:"bindings,omitempty"`
 	Dialect   dialect.Dialect       `json:"dialect"`
 	DDL       string                `json:"ddl,omitempty"`
 	Schema    *schema.Schema        `json:"schema,omitempty"`

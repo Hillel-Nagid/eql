@@ -20,7 +20,7 @@ func AttachExplanation(ce *smt.Counterexample, req Request, s *schema.Schema) {
 	ce.RefreshExplanation()
 	ce.Fixture = &smt.ReplayFixture{
 		Dialect: req.Dialect, DDL: req.DDL, Schema: s, Q1: req.Q1, Q2: req.Q2,
-		Semantics: ce.Semantics, Tables: ce.Tables, Params: ce.Params,
+		Semantics: ce.Semantics, Tables: ce.Tables, Params: ce.Params, Bindings: ce.Bindings,
 	}
 	x := ce.Explanation
 	x.Locations = nil
@@ -38,7 +38,7 @@ type FixtureValidator interface {
 
 // Replay runs the two queries on exactly this fixture without invoking Z3.
 func Replay(ctx context.Context, v FixtureValidator, f smt.ReplayFixture) (validator.Outcome, error) {
-	ce := &smt.Counterexample{Semantics: f.Semantics, Tables: f.Tables, Params: f.Params}
+	ce := &smt.Counterexample{Semantics: f.Semantics, Tables: f.Tables, Params: f.Params, Bindings: f.Bindings}
 	return v.ValidateCandidate(ctx, f.Dialect, f.DDL, f.Schema, f.Q1, f.Q2, ce, f.Semantics == "list")
 }
 

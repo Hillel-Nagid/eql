@@ -137,10 +137,26 @@ func postgresMarkers(query string, isolated bool) ([]marker, error) {
 // frontend. Parser offsets (not textual replacements) handle strings, comments,
 // repeated parameters, sparse PostgreSQL positions and sqlc.slice expansion.
 func BindPair(d dialect.Dialect, q1, q2 string, params map[string]any, isolated bool) ([2]BoundQuery, error) {
+	return BindPairMapped(d, q1, q2, params, nil, isolated)
+}
+
+// BindPairMapped remaps only parsed placeholders of the second query. A
+// swapped binding must be applied simultaneously, not by rewriting the SQL.
+func BindPairMapped(d dialect.Dialect, q1, q2 string, params map[string]any, bindings map[string]string, isolated bool) ([2]BoundQuery, error) {
 	var pair [2]BoundQuery
 	used := make(map[string]bool)
+	remap := make(map[string]string)
 	for i, q := range []string{q1, q2} {
-		b, err := bind(d, q, params, used, isolated)
+		if i == 1 {
+			for key, target := range bindings {
+				local := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(key), ":"))
+				if _, exists := remap[local]; exists {
+					return pair, fmt.Errorf("duplicate binding %q", key)
+				}
+				remap[local] = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(target), ":"))
+			}
+		}
+		b, err := bind(d, q, params, used, remap, isolated)
 		if err != nil {
 			return pair, fmt.Errorf("q%d: %w", i+1, err)
 		}
@@ -154,7 +170,7 @@ func BindPair(d dialect.Dialect, q1, q2 string, params map[string]any, isolated 
 	return pair, nil
 }
 
-func bind(d dialect.Dialect, q string, params map[string]any, used map[string]bool, isolated bool) (BoundQuery, error) {
+func bind(d dialect.Dialect, q string, params map[string]any, used map[string]bool, remap map[string]string, isolated bool) (BoundQuery, error) {
 	var result BoundQuery
 	if !d.Valid() || strings.IndexByte(q, 0) >= 0 {
 		return result, fmt.Errorf("invalid dialect or NUL in SQL")
@@ -176,6 +192,7 @@ func bind(d dialect.Dialect, q string, params map[string]any, used map[string]bo
 	var sql strings.Builder
 	last := 0
 	positions := make(map[int]string)
+	mapped := make(map[string]bool)
 	for _, m := range markers {
 		if m.start < last || m.end > len(query) {
 			return result, fmt.Errorf("invalid placeholder position")
@@ -190,6 +207,10 @@ func bind(d dialect.Dialect, q string, params map[string]any, used map[string]bo
 		if !named {
 			p.Name = "$" + strconv.Itoa(m.index)
 			p.Nullable = true
+		}
+		if target, ok := remap[p.Name]; ok {
+			mapped[p.Name] = true
+			p.Name = target
 		}
 		value, ok := params[p.Name]
 		if !ok || (!p.Nullable && value == nil) {
@@ -227,6 +248,9 @@ func bind(d dialect.Dialect, q string, params map[string]any, used map[string]bo
 		sql.WriteString(placeholder)
 	}
 	sql.WriteString(query[last:])
+	if len(mapped) != len(remap) {
+		return result, fmt.Errorf("unused rewrite binding")
+	}
 	result.SQL = sql.String()
 	return result, nil
 }

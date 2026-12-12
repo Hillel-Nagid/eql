@@ -114,6 +114,7 @@ func TestDMLValidation(t *testing.T) {
 }
 
 func TestMySQLState(t *testing.T) {
+	skipIfNoZ3(t)
 	for _, tc := range []struct {
 		a, b      string
 		different bool

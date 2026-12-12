@@ -65,14 +65,18 @@ type Request struct {
 	ParameterContract      *ParameterContract   `json:"parameter_contract,omitempty"`
 	Bindings               map[string]string    `json:"bindings,omitempty"` // rewrite -> original
 	ArrayBound             int                  `json:"array_bound,omitempty"`
+	SymbolicNow            bool                 `json:"symbolic_now,omitempty"`
+	TimeZone               string               `json:"time_zone,omitempty"`
 	activation             *Condition
 }
 
 // BoundTiming records solver performance at a single cardinality bound.
 type BoundTiming struct {
-	Bound     int    `json:"bound"`
-	Status    string `json:"status"`
-	ElapsedMS int64  `json:"elapsed_ms"`
+	Bound        int             `json:"bound"`
+	Status       string          `json:"status"`
+	ElapsedMS    int64           `json:"elapsed_ms"`
+	EncodingCost int64           `json:"encoding_cost,omitempty"`
+	ProofScope   *smt.ProofScope `json:"proof_scope,omitempty"`
 }
 
 // Result is the structured, LLM-optimized output returned by Check.
@@ -89,6 +93,7 @@ type Result struct {
 	VerifiedBound       int                 `json:"verified_bound"`
 	RequestedBound      int                 `json:"requested_bound"`
 	EffectiveBound      int                 `json:"effective_bound,omitempty"`
+	TableBounds         map[string]int      `json:"table_bounds,omitempty"`
 	ArrayBounds         map[string]int      `json:"array_bounds,omitempty"`
 	ParameterContract   *ParameterContract  `json:"parameter_contract,omitempty"`
 	AutoBumpedBound     bool                `json:"auto_bumped_bound,omitempty"`

@@ -20,7 +20,9 @@ const (
 // CheckRecursive checks the seed plus depth applications of the recursive
 // term, not convergence. The request passed by Check has recursion disabled
 // so that the translated SELECT pair can use the ordinary verification path.
-func CheckRecursive(ctx context.Context, req Request, depth int) Result {
+func CheckRecursive(ctx context.Context, req Request, depth int) (result Result) {
+	req.RecursionBound = 0
+	defer func() { result.assess("recursive") }()
 	if req.Dialect == "" {
 		req.Dialect = dialect.Postgres
 	}

@@ -26,6 +26,7 @@ type QueryOutput struct {
 
 // Counterexample is a minimal concrete database instance refuting equivalence of Q1 and Q2.
 type Counterexample struct {
+	Bindings     map[string]string     `json:"bindings,omitempty"`
 	Bound        int                   `json:"bound"`
 	Semantics    string                `json:"semantics"` // "bag" or "list"
 	Tables       []CounterexampleTable `json:"tables"`

@@ -62,7 +62,7 @@ func validate(ctx context.Context, db *sql.DB, d dialect.Dialect, ddl string, s 
 	if ce == nil {
 		return Outcome{Inconclusive: true}, fmt.Errorf("missing counterexample")
 	}
-	pair, err := BindPair(d, q1, q2, ce.Params, true)
+	pair, err := BindPairMapped(d, q1, q2, ce.Params, ce.Bindings, true)
 	if err != nil {
 		return Outcome{Inconclusive: true}, err
 	}

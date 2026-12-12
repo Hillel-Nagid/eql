@@ -20,6 +20,7 @@ type Profile struct {
 }
 
 type Request struct {
+	Bindings  map[string]string         `json:"bindings,omitempty"`
 	Dialect   dialect.Dialect           `json:"dialect"`
 	DSN       string                    `json:"dsn,omitempty"`
 	Q1        string                    `json:"q1"`
@@ -123,7 +124,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 				return fmt.Errorf("duplicate profile name %q", p.Name)
 			}
 			seen[p.Name] = true
-			pair, err := validator.BindPair(req.Dialect, req.Q1, req.Q2, p.Params, fixture)
+			pair, err := validator.BindPairMapped(req.Dialect, req.Q1, req.Q2, p.Params, req.Bindings, fixture)
 			if err != nil {
 				return fmt.Errorf("profile %q: %w", p.Name, err)
 			}

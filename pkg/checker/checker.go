@@ -23,6 +23,9 @@ const (
 
 // Check executes the complete static + incremental bounded VeriEQL verification pipeline.
 func Check(ctx context.Context, req Request) (res Result) {
+	if req.RecursionBound != 0 {
+		return CheckRecursive(ctx, req, req.RecursionBound)
+	}
 	start := time.Now()
 	defer func() {
 		checkCardinality(ctx, req, &res)
@@ -77,10 +80,7 @@ func Check(ctx context.Context, req Request) (res Result) {
 		}
 	} else if s != nil {
 		// Do not mutate shared catalog snapshots when checking many candidates.
-		cp := &schema.Schema{Tables: slices.Clone(s.Tables), Constraints: slices.Clone(s.Constraints)}
-		for i := range cp.Tables {
-			cp.Tables[i].Columns = slices.Clone(cp.Tables[i].Columns)
-		}
+		cp := cloneSchema(s)
 		if err := cp.Normalize(); err != nil {
 			res.Verdict, res.NextAction = VerdictInvalidQuery, ActionFixQueryOrSchema
 			res.Summary = "Invalid schema: " + err.Error()
@@ -88,6 +88,17 @@ func Check(ctx context.Context, req Request) (res Result) {
 			return res
 		}
 		s = cp
+	}
+	if s != nil && s.Dialect != "" && s.Dialect != req.Dialect {
+		return translationFailure(req.Dialect, req.MaxBound, "schema", "DIALECT_MISMATCH", frontend.CategorySchema, "schema dialect does not match the request")
+	}
+	if req.MaxEncodingCost < 0 || req.ArrayBound < 0 || req.ArrayBound > smt.MaxArrayBound {
+		return translationFailure(req.Dialect, req.MaxBound, "pair", "INVALID_BOUNDS", frontend.CategorySemantics, "invalid max_encoding_cost or array_bound")
+	}
+	if s != nil {
+		if err := smt.ValidateTableBounds(s, req.TableBounds); err != nil {
+			return translationFailure(req.Dialect, req.MaxBound, "schema", "INVALID_BOUNDS", frontend.CategorySchema, err.Error())
+		}
 	}
 
 	for _, w := range ddlWarnings {
@@ -107,6 +118,8 @@ func Check(ctx context.Context, req Request) (res Result) {
 	pa := frontend.AnalyzePair(req.Dialect, req.Q1, req.Q2, s, frontend.AnalyzeOptions{
 		MaxBound:       req.MaxBound,
 		StrictOrderBy:  req.StrictOrderBy,
+		SymbolicNow:    req.SymbolicNow,
+		TimeZone:       req.TimeZone,
 		BindParameters: bindParameters(req, &params, &res),
 	})
 	res.RecommendedMinBound = pa.RecommendedMinBound
@@ -190,9 +203,18 @@ func Check(ctx context.Context, req Request) (res Result) {
 		res.TotalElapsedMS = time.Since(start).Milliseconds()
 		return res
 	}
+	verify := smt.VerifyRequest{
+		Dialect: req.Dialect, Schema: s, Q1: pa.Q1.IR, Q2: pa.Q2.IR,
+		Bound: effectiveBound, TableBounds: req.TableBounds, MaxEncodingCost: req.MaxEncodingCost,
+		Parameters: &params, ArrayBound: req.ArrayBound, UseListSemantics: pa.UseListSemantics,
+		StrictNumeric: req.StrictNumeric, CheckOverflow: req.CheckOverflow, Timeout: req.TimeoutPerN,
+	}
+	if res.Inspection != nil {
+		res.Inspection.EstimatedCost, _ = smt.EstimateEncodingCost(verify)
+	}
 
 	// 3. Canonical structural identity fast-path (unbounded equivalence without Z3).
-	if pa.StructurallyIdentical && (len(res.Caveats) == 0 || req.Q1 == req.Q2) {
+	if pa.StructurallyIdentical && (len(res.Caveats) == 0 || req.Q1 == req.Q2) && !(req.StaticOnly && (req.ParameterContract != nil || req.activation != nil)) {
 		res.Verdict = VerdictEquivalent
 		res.NextAction = ActionBenchmark
 		res.Method = "canonical_ir"
@@ -220,30 +242,31 @@ func Check(ctx context.Context, req Request) (res Result) {
 	// 5. Incremental bounded SMT verification: N = 1 .. effectiveBound.
 	res.Method = "bounded_smt"
 	eng := smt.NewEngine(req.Z3Binary)
+	if len(req.TableBounds) > 0 {
+		res.TableBounds = make(map[string]int)
+		for name, cap := range req.TableBounds {
+			res.TableBounds[strings.ToLower(name)] = min(cap, effectiveBound)
+		}
+	}
+	for name := range res.ArrayBounds {
+		if p, ok := params.Inputs[name]; !ok || p.MaxLength == nil {
+			res.require("BOUNDED_ARRAY_LENGTH")
+		}
+	}
 
 	for bound := 1; bound <= effectiveBound; bound++ {
 		var excluded []smt.ExcludedDB
 		cegarRounds := 0
 
 		for {
-			out := eng.VerifyAtBound(ctx, smt.VerifyRequest{
-				Dialect:          req.Dialect,
-				Schema:           s,
-				Q1:               pa.Q1.IR,
-				Q2:               pa.Q2.IR,
-				Bound:            bound,
-				Parameters:       &params,
-				ArrayBound:       req.ArrayBound,
-				UseListSemantics: pa.UseListSemantics,
-				StrictNumeric:    req.StrictNumeric,
-				CheckOverflow:    req.CheckOverflow,
-				ExcludedModels:   excluded,
-				Timeout:          req.TimeoutPerN,
-			})
+			verify.Bound, verify.ExcludedModels = bound, excluded
+			out := eng.VerifyAtBound(ctx, verify)
 			res.Bounds = append(res.Bounds, BoundTiming{
-				Bound:     bound,
-				Status:    string(out.Status),
-				ElapsedMS: out.Elapsed.Milliseconds(),
+				Bound:        bound,
+				Status:       string(out.Status),
+				ElapsedMS:    out.Elapsed.Milliseconds(),
+				EncodingCost: out.EncodingCost,
+				ProofScope:   out.ProofScope,
 			})
 
 			switch out.Status {
@@ -261,27 +284,35 @@ func Check(ctx context.Context, req Request) (res Result) {
 
 			case smt.StatusSat:
 				ce := out.Counterexample
+				if ce != nil {
+					ce.Bindings = req.Bindings
+				}
 				if liveVal != nil && ce != nil {
-					vOut, vErr := liveVal.Validate(ctx, req.Dialect, req.DDL, s, req.Q1, req.Q2, ce.Tables, pa.UseListSemantics)
-					if vErr != nil {
-						ce.LiveStatus = fmt.Sprintf("error: %v", vErr)
+					vOut, vErr := validator.ValidateCandidate(ctx, liveVal, req.Dialect, req.DDL, s, req.Q1, req.Q2, ce, pa.UseListSemantics)
+					if vErr != nil || vOut.Inconclusive {
+						ce.LiveStatus = "inconclusive"
+						res.Verdict, res.NextAction = VerdictUnknown, ActionDifferentialTest
+						res.Summary = "Live validation could not establish a difference."
+						if vErr != nil {
+							res.Summary += " " + vErr.Error()
+						}
 						res.Caveats = append(res.Caveats, frontend.Issue{
 							Code:     "LIVE_VALIDATION_ERROR",
 							Severity: frontend.SeverityCaveat,
 							Category: frontend.CategoryLimitation,
 							Query:    "pair",
 							Feature:  "LIVE_VALIDATOR",
-							Message:  fmt.Sprintf("live DB validation failed: %v (returning unverified SMT counterexample)", vErr),
+							Message:  res.Summary,
 						})
+						AttachExplanation(ce, req, s)
+						res.Counterexample = ce
+						return res
 					} else if vOut.Confirmed {
 						ce.LiveVerified = true
 						ce.LiveStatus = "confirmed"
-						if vOut.Q1Rows != nil || vOut.Q1Err != "" {
-							ce.Q1Result.Rows = vOut.Q1Rows
-						}
-						if vOut.Q2Rows != nil || vOut.Q2Err != "" {
-							ce.Q2Result.Rows = vOut.Q2Rows
-						}
+						ce.Q1Result.Rows, ce.Q2Result.Rows = vOut.Q1Rows, vOut.Q2Rows
+						ce.Q1Error, ce.Q2Error = vOut.Q1Err, vOut.Q2Err
+						ce.Q1Overflow, ce.Q2Overflow = false, false
 						if vOut.DiffReason != "" {
 							ce.DiffSummary = vOut.DiffReason
 						}
@@ -295,7 +326,7 @@ func Check(ctx context.Context, req Request) (res Result) {
 						res.CEGARFilteredCount++
 						cegarRounds++
 						if cegarRounds < req.MaxCEGARRounds {
-							excluded = append(excluded, smt.ExcludedDB{Tables: ce.Tables})
+							excluded = append(excluded, smt.ExcludedDB{Tables: ce.Tables, Params: ce.Params})
 							continue
 						}
 						res.Caveats = append(res.Caveats, frontend.Issue{
@@ -318,6 +349,7 @@ func Check(ctx context.Context, req Request) (res Result) {
 
 				res.Verdict = VerdictNotEquivalent
 				res.NextAction = ActionFixFromCounterex
+				AttachExplanation(ce, req, s)
 				res.Counterexample = ce
 				diff := "outputs differ"
 				if ce != nil && ce.DiffSummary != "" {
@@ -354,6 +386,9 @@ func Check(ctx context.Context, req Request) (res Result) {
 	res.NextAction = ActionBenchmark
 	res.Summary = fmt.Sprintf("No difference in the %s model with 0..%d rows per table under %s semantics.",
 		req.Dialect, effectiveBound, res.Semantics)
+	if len(res.TableBounds) > 0 {
+		res.Summary += fmt.Sprintf(" Table caps: %v.", res.TableBounds)
+	}
 	if res.CEGARFilteredCount > 0 {
 		res.Summary += fmt.Sprintf(" (%d spurious SMT model(s) filtered by live DB.)", res.CEGARFilteredCount)
 	}
@@ -362,6 +397,18 @@ func Check(ctx context.Context, req Request) (res Result) {
 	}
 	res.TotalElapsedMS = time.Since(start).Milliseconds()
 	return res
+}
+
+func cloneSchema(s *schema.Schema) *schema.Schema {
+	cp := &schema.Schema{Dialect: s.Dialect, Namespace: s.Namespace, Tables: slices.Clone(s.Tables), Constraints: slices.Clone(s.Constraints)}
+	for i := range cp.Tables {
+		cp.Tables[i].Columns = slices.Clone(cp.Tables[i].Columns)
+	}
+	for i := range cp.Constraints {
+		c := &cp.Constraints[i]
+		c.Columns, c.RefColumns = slices.Clone(c.Columns), slices.Clone(c.RefColumns)
+	}
+	return cp
 }
 
 func hasUnsupportedOnly(issues []frontend.Issue) bool {

@@ -71,6 +71,14 @@ func (r *Result) assess(scope string) {
 		r.Equivalence, r.Coverage = "proven", "unbounded"
 	case VerdictEquivalentBounded:
 		r.Equivalence, r.Coverage = "bounded", "bounded"
+		for _, cap := range r.TableBounds {
+			if cap < r.EffectiveBound {
+				r.require("REDUCED_TABLE_BOUND")
+			}
+			if cap < r.RecommendedMinBound {
+				r.Coverage = "insufficient"
+			}
+		}
 		if r.VerifiedBound < r.RecommendedMinBound {
 			r.Coverage = "insufficient"
 			r.require(string(frontend.CodeSmallScopeThreshold))

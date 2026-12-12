@@ -142,6 +142,8 @@ func Minimize(
 	}
 	outCE := *ce
 	outCE.Tables = cur
+	outCE.Q1Error, outCE.Q2Error = finalOut.Q1Err, finalOut.Q2Err
+	outCE.Q1Overflow, outCE.Q2Overflow = false, false
 	outCE.Q1Result = smt.QueryOutput{Columns: ce.Q1Result.Columns, Rows: finalOut.Q1Rows}
 	outCE.Q2Result = smt.QueryOutput{Columns: ce.Q2Result.Columns, Rows: finalOut.Q2Rows}
 	if finalOut.DiffReason != "" {

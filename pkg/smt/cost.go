@@ -14,6 +14,9 @@ const DefaultMaxEncodingCost int64 = 1_000_000
 
 // ValidateTableBounds checks caps even for tables outside the current query.
 func ValidateTableBounds(s *schema.Schema, bounds map[string]int) error {
+	if s == nil && len(bounds) != 0 {
+		return fmt.Errorf("table bounds require a schema")
+	}
 	seen := make(map[string]bool, len(bounds))
 	for name, bound := range bounds {
 		if _, ok := s.TableByName(name); !ok {
@@ -121,7 +124,10 @@ func planEncoding(req VerifyRequest) (encodingPlan, error) {
 	needed := (&encoder{req: p.req}).collectNeededTables()
 	rows := make(map[string]int64, len(needed))
 	for _, name := range needed {
-		t, _ := req.Schema.TableByName(name)
+		t, ok := p.req.Schema.TableByName(name)
+		if !ok {
+			return p, fmt.Errorf("missing table %q in schema", name)
+		}
 		rows[name] = int64(req.tableBound(name))
 		p.charge(rows[name], 1+int64(len(t.Columns)), 1+int64(len(req.ExcludedModels)))
 	}
@@ -359,10 +365,10 @@ func (p *encodingPlan) expr(ex ir.Expr, calls, groupSize int64) {
 		p.charge(calls, p.query(n.Subquery, calls))
 	case *ir.AggExpr:
 		p.charge(calls, groupSize)
+		p.expr(n.Filter, product(calls, groupSize), groupSize)
 		if ir.IsCollection(n.Type) {
 			p.closed = false
 			p.charge(calls, groupSize, groupSize, int64(1+len(n.OrderBy)))
-			p.expr(n.Filter, product(calls, groupSize), groupSize)
 			for _, key := range n.OrderBy {
 				p.expr(key.Expr, product(calls, groupSize), groupSize)
 			}

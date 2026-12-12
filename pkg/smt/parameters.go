@@ -38,6 +38,10 @@ func (eng *Engine) CheckParameters(ctx context.Context, req VerifyRequest, stati
 	if err := e.encodeParameters(); err != nil {
 		return VerifyOutcome{}, err
 	}
+	if e.literalErr != nil {
+		return VerifyOutcome{}, e.literalErr
+	}
+	e.emitStringAxioms()
 	if staticOnly {
 		return VerifyOutcome{Status: StatusUnknown}, nil
 	}

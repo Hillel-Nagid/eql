@@ -236,6 +236,7 @@ type encoder struct {
 	tableOrder []string
 	cteEnv     map[string]*SymRel
 	outerRows  []SymTuple
+	subqueries map[ir.Query]*subqueryMemo
 	trace      provenance
 
 	curQuery             int
@@ -289,6 +290,7 @@ func newEncoder(req VerifyRequest) *encoder {
 		sc:            NewScript(),
 		baseTables:    make(map[string]*SymRel),
 		cteEnv:        make(map[string]*SymRel),
+		subqueries:    make(map[ir.Query]*subqueryMemo),
 		strToID:       make(map[string]int64),
 		idToStr:       make(map[int64]string),
 		stringKeys:    make(map[string]stringCollation),
@@ -958,6 +960,51 @@ func (e *encoder) evalCheckExpr(chk *schema.CheckExpr, tbl *schema.Table, row Sy
 	default:
 		return SymVal{}, false
 	}
+}
+
+// An expression's IR node is shared by all its outer rows, but not across
+// encoders/bounds. A nil entry marks a plan that depends on the caller.
+type subqueryMemo struct {
+	rel      *SymRel
+	rejected []rejection
+}
+
+func (e *encoder) evalSubquery(q ir.Query, row SymTuple) (*SymRel, error) {
+	memo, known := e.subqueries[q]
+	if !known && !e.req.CheckOverflow && len(e.cteEnv) == 0 {
+		p := encodingPlan{req: e.req, closed: true}
+		p.query(q, 1)
+		if p.closed && !p.hasSort {
+			memo = &subqueryMemo{}
+		}
+		e.subqueries[q] = memo
+	}
+	if memo == nil || len(e.cteEnv) != 0 {
+		e.outerRows = append(e.outerRows, row)
+		sub, err := e.evalQuery(q)
+		e.outerRows = e.outerRows[:len(e.outerRows)-1]
+		return sub, err
+	}
+	if memo.rel == nil {
+		// Closed plans cannot raise guarded errors. Materialize lineage
+		// independently of the first outer row (which may be deleted).
+		outer, start := e.active, len(e.trace.rejected)
+		e.active = True
+		rel, err := e.evalQuery(q)
+		e.active = outer
+		if err != nil {
+			return nil, err
+		}
+		memo.rel = rel
+		memo.rejected = append([]rejection(nil), e.trace.rejected[start:]...)
+		e.trace.rejected = e.trace.rejected[:start]
+	}
+	for _, r := range memo.rejected {
+		r.query = e.curQuery
+		r.inputDel = e.observe(Or(Not(e.active), Var(r.inputDel, SortBool)))
+		e.trace.rejected = append(e.trace.rejected, r)
+	}
+	return memo.rel, nil
 }
 
 func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
@@ -1864,9 +1911,7 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		if proj, ok := input.(*ir.Project); ok {
 			input = proj.Input
 		}
-		e.outerRows = append(e.outerRows, row)
-		sub, err := e.evalQuery(input)
-		e.outerRows = e.outerRows[:len(e.outerRows)-1]
+		sub, err := e.evalSubquery(input, row)
 		if err != nil {
 			return SymVal{}, err
 		}
@@ -1884,9 +1929,7 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return SymVal{IsNull: False, Val: exVal, Type: schema.TypeBool}, nil
 
 	case *ir.ScalarSubqueryExpr:
-		e.outerRows = append(e.outerRows, row)
-		sub, err := e.evalQuery(n.Subquery)
-		e.outerRows = e.outerRows[:len(e.outerRows)-1]
+		sub, err := e.evalSubquery(n.Subquery, row)
 		if err != nil {
 			return SymVal{}, err
 		}

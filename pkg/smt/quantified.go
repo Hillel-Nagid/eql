@@ -25,9 +25,7 @@ func (e *encoder) evalSubqueryComparison(n *ir.InSubqueryExpr, row SymTuple, eva
 		}
 		lhs[i] = v
 	}
-	e.outerRows = append(e.outerRows, row)
-	sub, err := e.evalQuery(n.Subquery)
-	e.outerRows = e.outerRows[:len(e.outerRows)-1]
+	sub, err := e.evalSubquery(n.Subquery, row)
 	if err != nil {
 		return SymVal{}, err
 	}

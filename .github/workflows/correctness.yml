@@ -52,4 +52,7 @@ jobs:
         env:
           EQL_TEST_POSTGRES_DSN: postgres://postgres:postgres_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
           EQL_TEST_MYSQL_DSN: root:mysql_test@tcp(127.0.0.1:${{ job.services.mysql.ports[3306] }})/audit
-        run: go test -count=1 -v ./integration/...
+        run: |
+          export EQL_PLAN_POSTGRES_DSN="$EQL_TEST_POSTGRES_DSN"
+          export EQL_PLAN_MYSQL_DSN="$EQL_TEST_MYSQL_DSN"
+          go test -count=1 -v ./...

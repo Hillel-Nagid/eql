@@ -56,6 +56,8 @@ type encodingPlan struct {
 	// Only closed plans with deterministic operations can be lifted.
 	closed    bool
 	proofOnly bool
+	hasSort   bool
+	keyJoins  map[*ir.Join]bool
 }
 
 func product(a, b int64) int64 {
@@ -111,8 +113,18 @@ func planEncoding(req VerifyRequest) (encodingPlan, error) {
 			p.charge(n)
 		}
 	}
+	baseCost := p.cost
+	p.keyJoins = make(map[*ir.Join]bool)
 	a := p.query(req.Q1, 1)
 	b := p.query(req.Q2, 1)
+	// Removing DEL slots is not transparent to tie-breaking in the sorting
+	// network, scope-dependent expressions, or query-specific error guards.
+	if len(p.keyJoins) > 0 && (!p.closed || p.hasSort) {
+		p.keyJoins = nil
+		p.cost = baseCost
+		a = p.query(req.Q1, 1)
+		b = p.query(req.Q2, 1)
+	}
 	width := int64(max(len(req.Q1.OutputAttrs()), len(req.Q2.OutputAttrs()))) + 1
 	p.charge(sum(a, b), width) // model outputs
 	if req.UseListSemantics {
@@ -179,6 +191,10 @@ func (p *encodingPlan) query(q ir.Query, calls int64) int64 {
 		rows = product(a, b)
 		p.expr(n.On, product(rows, calls), rows)
 		p.charge(rows, calls, width)
+		if p.keyJoins != nil && b > 1 && uniqueRightKey(n, p.req.Schema) {
+			p.keyJoins[n] = true
+			rows = a
+		}
 		if n.Type == ir.JoinLeft || n.Type == ir.JoinFull {
 			rows = sum(rows, a)
 		}
@@ -212,6 +228,7 @@ func (p *encodingPlan) query(q ir.Query, calls int64) int64 {
 			p.charge(rows, rows, calls, width)
 		}
 	case *ir.Sort:
+		p.hasSort = true
 		rows = p.query(n.Input, calls)
 		for _, key := range n.Keys {
 			p.expr(key.Expr, product(rows, calls), rows)

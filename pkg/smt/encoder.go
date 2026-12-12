@@ -124,6 +124,7 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 		return VerifyOutcome{Bound: req.Bound, Status: StatusTimeout, ErrMsg: err.Error(), EncodingCost: plan.cost}
 	}
 	enc := newEncoder(req)
+	enc.keyJoins = plan.keyJoins
 	r1, r2, err := enc.encodeAll()
 	if err != nil {
 		return VerifyOutcome{
@@ -204,6 +205,7 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 type encoder struct {
 	req        VerifyRequest
 	sc         *Script
+	keyJoins   map[*ir.Join]bool
 	baseTables map[string]*SymRel
 	tableOrder []string
 	cteEnv     map[string]*SymRel
@@ -977,6 +979,11 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
 
 	case *ir.Project:
+		if j, ok := n.Input.(*ir.Join); ok {
+			if fields := directProjection(n, j); fields != nil {
+				return e.evalJoin(j, n.Attrs, fields)
+			}
+		}
 		in, err := e.evalQuery(n.Input)
 		if err != nil {
 			return nil, err
@@ -1010,7 +1017,7 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		return rel, nil
 
 	case *ir.Join:
-		return e.evalJoin(n)
+		return e.evalJoin(n, n.Attrs, nil)
 
 	case *ir.Aggregate:
 		return e.evalAggregate(n)
@@ -1029,7 +1036,7 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 	}
 }
 
-func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
+func (e *encoder) evalJoin(j *ir.Join, attrs []ir.Attr, fields []int) (*SymRel, error) {
 	left, err := e.evalQuery(j.Left)
 	if err != nil {
 		return nil, err
@@ -1049,6 +1056,17 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 	// Precompute match matrix: match[i][k] is true iff left[i] and right[k] are both active and satisfy ON.
 	match := make([][]Term, nL)
 	var rows []SymTuple
+	emit := func(row SymTuple) {
+		if fields != nil {
+			cols := make([]SymVal, len(fields))
+			for i, idx := range fields {
+				cols[i] = row.Cols[idx]
+			}
+			row.Cols = cols
+		}
+		rows = append(rows, row)
+	}
+	keyed := e.keyJoins[j]
 	for i := 0; i < nL; i++ {
 		match[i] = make([]Term, nR)
 		for k := 0; k < nR; k++ {
@@ -1067,7 +1085,12 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 			}
 			m := e.sc.Bind("jm", And(bothActive, onTrue))
 			match[i][k] = m
-			rows = append(rows, SymTuple{Del: Not(m), Cols: combined})
+			if !keyed {
+				emit(SymTuple{Del: Not(m), Cols: combined})
+			}
+		}
+		if keyed {
+			emit(e.keyedRow(left.Rows[i], right, match[i]))
 		}
 	}
 
@@ -1078,7 +1101,7 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 			combined := make([]SymVal, 0, len(left.Rows[i].Cols)+len(nullRightCols))
 			combined = append(combined, left.Rows[i].Cols...)
 			combined = append(combined, nullRightCols...)
-			rows = append(rows, SymTuple{Del: padDel, Cols: combined})
+			emit(SymTuple{Del: padDel, Cols: combined})
 		}
 	}
 
@@ -1093,11 +1116,11 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 			combined := make([]SymVal, 0, len(nullLeftCols)+len(right.Rows[k].Cols))
 			combined = append(combined, nullLeftCols...)
 			combined = append(combined, right.Rows[k].Cols...)
-			rows = append(rows, SymTuple{Del: padDel, Cols: combined})
+			emit(SymTuple{Del: padDel, Cols: combined})
 		}
 	}
 
-	return &SymRel{Attrs: j.Attrs, Rows: rows}, nil
+	return &SymRel{Attrs: attrs, Rows: rows}, nil
 }
 
 func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
@@ -1533,13 +1556,9 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 	}
 
 	rows := make([]SymTuple, len(in.Rows))
+	ranks, _ := e.activeRanks(in.Rows)
 	for i, r := range in.Rows {
-		// 0-based active index before row i.
-		rankTerms := make([]Term, i)
-		for k := 0; k < i; k++ {
-			rankTerms[k] = Ite(Not(in.Rows[k].Del), One, Zero)
-		}
-		rank := e.sc.Bind("rnk", Add(rankTerms...))
+		rank := ranks[i]
 		keep := And(Not(r.Del), Gte(rank, offsetTerm))
 		if hasCount {
 			keep = And(keep, Or(countIsNull, Lt(rank, Add(offsetTerm, countTerm))))
@@ -1835,6 +1854,14 @@ func (e *encoder) applyUnary(op ir.UnaryOp, a SymVal, outType schema.DataType) S
 }
 
 func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataType) SymVal {
+	// 3VL formulas duplicate their operands. Bound the inline size before
+	// combining them, especially for long IN lists, ANY and nested predicates.
+	if len(l.Val.Raw)+len(l.IsNull.Raw) > 128 {
+		l = e.bindVal("lhs", l)
+	}
+	if len(r.Val.Raw)+len(r.IsNull.Raw) > 128 {
+		r = e.bindVal("rhs", r)
+	}
 	switch op {
 	case ir.BinAnd:
 		// Kleene 3VL AND: FALSE AND NULL = FALSE; TRUE AND NULL = NULL.
@@ -1943,36 +1970,23 @@ func (e *encoder) encodeBagEquivalence(r1, r2 *SymRel) Term {
 	return And(checks...)
 }
 
+// Share each prefix sum with the next rank instead of rebuilding it from zero.
+func (e *encoder) activeRanks(rows []SymTuple) ([]Term, Term) {
+	ranks := make([]Term, len(rows))
+	total := Zero
+	for i, row := range rows {
+		ranks[i] = total
+		total = e.sc.Bind("rank", Add(total, Ite(Not(row.Del), One, Zero)))
+	}
+	return ranks, total
+}
+
 // List equivalence (VeriEQL OOPSLA'24 §4.4, Eq. 3–4):
 // Equal number of active rows, and active rows at equal 0-based rank are column-wise NULL-safe equal.
 func (e *encoder) encodeListEquivalence(r1, r2 *SymRel) Term {
-	ranks1 := make([]Term, len(r1.Rows))
-	for i := range r1.Rows {
-		terms := make([]Term, i)
-		for k := 0; k < i; k++ {
-			terms[k] = Ite(Not(r1.Rows[k].Del), One, Zero)
-		}
-		ranks1[i] = e.sc.Bind("rk1", Add(terms...))
-	}
-	ranks2 := make([]Term, len(r2.Rows))
-	for j := range r2.Rows {
-		terms := make([]Term, j)
-		for k := 0; k < j; k++ {
-			terms[k] = Ite(Not(r2.Rows[k].Del), One, Zero)
-		}
-		ranks2[j] = e.sc.Bind("rk2", Add(terms...))
-	}
-
-	tot1 := make([]Term, len(r1.Rows))
-	for i, r := range r1.Rows {
-		tot1[i] = Ite(Not(r.Del), One, Zero)
-	}
-	tot2 := make([]Term, len(r2.Rows))
-	for j, r := range r2.Rows {
-		tot2[j] = Ite(Not(r.Del), One, Zero)
-	}
-
-	checks := []Term{Eq(Add(tot1...), Add(tot2...))}
+	ranks1, tot1 := e.activeRanks(r1.Rows)
+	ranks2, tot2 := e.activeRanks(r2.Rows)
+	checks := []Term{Eq(tot1, tot2)}
 	for i, a := range r1.Rows {
 		for j, b := range r2.Rows {
 			samePos := And(Not(a.Del), Not(b.Del), Eq(ranks1[i], ranks2[j]))

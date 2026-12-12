@@ -375,6 +375,7 @@ type Script struct {
 	decls        []string
 	asserts      []string
 	declaredFuns map[string]bool
+	bindings     map[Term]Term
 	nextID       int
 }
 
@@ -414,16 +415,23 @@ func ApplyFun(name string, retSort Sort, args ...Term) Term {
 	return Term{Raw: "(" + name + " " + strings.Join(parts, " ") + ")", Sort: retSort}
 }
 
-// FreshLet binds a potentially large term to a named SMT constant so Z3 shares sub-DAGs
-// instead of duplicating expressions across nested relational operators.
+// Bind shares identical typed terms within one script. References to outer
+// rows, CTEs and base columns have already been resolved to SMT symbols here.
 func (s *Script) Bind(prefix string, t Term) Term {
 	if len(t.Raw) <= 24 && !strings.Contains(t.Raw, " ") {
 		return t
+	}
+	if v, ok := s.bindings[t]; ok {
+		return v
 	}
 	s.nextID++
 	name := fmt.Sprintf("%s_%d", prefix, s.nextID)
 	v := s.DeclareConst(name, t.Sort)
 	s.Assert(Eq(v, t))
+	if s.bindings == nil {
+		s.bindings = make(map[Term]Term)
+	}
+	s.bindings[t] = v
 	return v
 }
 

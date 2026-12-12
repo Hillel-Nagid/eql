@@ -57,7 +57,7 @@ func introspectPostgres(ctx context.Context, db *sql.Tx, schemaName string) (*Sc
 	if schemaName == "" {
 		schemaName = "public"
 	}
-	s := &Schema{}
+	s := &Schema{Dialect: dialect.Postgres, Namespace: schemaName}
 	var warnings []string
 
 	// 1. Tables & columns with formatted types, nullability, identity/serial, and collations.
@@ -305,7 +305,7 @@ func introspectMySQL(ctx context.Context, db *sql.Tx, schemaName string) (*Schem
 			return nil, nil, fmt.Errorf("could not determine active MySQL database (pass --db-schema)")
 		}
 	}
-	s := &Schema{}
+	s := &Schema{Dialect: dialect.MySQL, Namespace: schemaName}
 	var warnings []string
 
 	// 1. Columns (including COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME, EXTRA).

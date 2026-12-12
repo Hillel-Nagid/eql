@@ -160,8 +160,10 @@ type Constraint struct {
 
 // Schema holds the relational schema and integrity constraints for verification.
 type Schema struct {
-	Tables      []Table      `json:"tables"`
-	Constraints []Constraint `json:"constraints,omitempty"`
+	Dialect     dialect.Dialect `json:"dialect,omitempty"`
+	Namespace   string          `json:"namespace,omitempty"`
+	Tables      []Table         `json:"tables"`
+	Constraints []Constraint    `json:"constraints,omitempty"`
 }
 
 // TableByName looks up a table case-insensitively.
@@ -232,6 +234,9 @@ func (s *Schema) HasIntegrityConstraints() bool {
 func (s *Schema) Normalize() error {
 	if s == nil {
 		return nil
+	}
+	if s.Dialect != "" && !s.Dialect.Valid() {
+		return fmt.Errorf("invalid schema dialect %q", s.Dialect)
 	}
 	seenTables := make(map[string]bool, len(s.Tables))
 	for i := range s.Tables {

@@ -42,3 +42,19 @@ func TestGroupingSetsValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestSubtotalNullability(t *testing.T) {
+	for d, group := range map[dialect.Dialect]string{
+		dialect.Postgres: `ROLLUP(salary)`,
+		dialect.MySQL:    `salary WITH ROLLUP`,
+	} {
+		a := AnalyzeSingle(d, "q", `SELECT salary, COUNT(*), COALESCE(salary, 0) FROM users GROUP BY `+group, testSchema(t, d))
+		if a.HasBlocking() || a.IR == nil {
+			t.Fatalf("%s: %+v", d, a.Issues)
+		}
+		attrs := a.IR.OutputAttrs()
+		if !attrs[0].Nullable || attrs[1].Nullable || attrs[2].Nullable {
+			t.Errorf("%s: expected only the subtotal key to allow NULL: %+v", d, attrs)
+		}
+	}
+}

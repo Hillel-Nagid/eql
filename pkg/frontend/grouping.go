@@ -192,7 +192,10 @@ func (sc *Scope) groupedQuery(agg *ir.Aggregate, sets groupingSets) (ir.Query, e
 	}
 	attrs := make([]ir.Attr, len(leaves))
 	for i, leaf := range leaves {
-		attrs[i] = ir.Attr{Type: leaf.ExprType(), Nullable: true}
+		attrs[i] = ir.Attr{Type: leaf.ExprType(), Nullable: expressionNullable(leaf, agg.Input.OutputAttrs())}
+		if fn, ok := leaf.(*ir.FuncExpr); ok && fn.Name == groupingMarker {
+			attrs[i].Nullable = false
+		}
 	}
 	var input ir.Query
 	for _, set := range sets {
@@ -209,6 +212,7 @@ func (sc *Scope) groupedQuery(agg *ir.Aggregate, sets groupingSets) (ir.Query, e
 				leaf = &ir.Literal{Type: schema.TypeInt, IntVal: bits}
 			} else if matchesAnyGroupBy(leaf, agg.GroupBy) && !matchesAnyGroupBy(leaf, set) {
 				leaf = &ir.Literal{Type: leaf.ExprType(), IsNull: true}
+				attrs[i].Nullable = true
 			}
 			branch[i] = ir.ProjectItem{Expr: leaf, Type: leaf.ExprType()}
 		}
@@ -221,6 +225,11 @@ func (sc *Scope) groupedQuery(agg *ir.Aggregate, sets groupingSets) (ir.Query, e
 	}
 	if having != nil {
 		input = &ir.Filter{Input: input, Pred: having}
+	}
+	// Omitted keys become NULL even for NOT NULL source columns. Compute
+	// output nullability after rebasing, so COUNT and COALESCE stay precise.
+	for i, a := range projectAttrs(items, attrs) {
+		agg.Attrs[i].Nullable = a.Nullable
 	}
 	return &ir.Project{Input: input, Items: items, Attrs: agg.Attrs, Distinct: agg.Distinct}, nil
 }

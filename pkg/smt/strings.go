@@ -55,13 +55,20 @@ func (e *encoder) collation(a, b SymVal) stringCollation {
 // A symbolic sort key permits any total ordering consistent with equality,
 // without imposing an accidental order based on literal registration order.
 func (e *encoder) stringKey(c stringCollation, id Term) Term {
-	name := fmt.Sprintf("str_key_%x", c.name)
+	name := fmt.Sprintf("str_key_%x_%t_%t", c.name, c.identity, c.foldASCII)
+	if c.binary && !c.pad {
+		name = "str_key_binary"
+	}
 	e.stringKeys[name] = c
 	e.sc.DeclareFun(name, []Sort{SortInt}, SortInt)
 	key := ApplyFun(name, SortInt, ToInt(id))
 	if c.identity {
 		e.sc.DeclareFun(name+"_inv", []Sort{SortInt}, SortInt)
 		e.sc.Assert(Eq(ApplyFun(name+"_inv", SortInt, key), ToInt(id)))
+		if c.binary {
+			empty := IntLit(e.internString(""))
+			e.sc.Assert(Gte(key, ApplyFun(name, SortInt, empty)))
+		}
 	}
 	return key
 }
@@ -71,10 +78,28 @@ func (e *encoder) lessThan(a, b SymVal) Term {
 		return Lt(alignTemporalVals(a, b))
 	}
 	c := e.collation(a, b)
-	if c.binary && !c.pad {
-		return ApplyFun("str.<", SortBool, e.textBytes(a.Val), e.textBytes(b.Val))
-	}
 	return Lt(e.stringKey(c, a.Val), e.stringKey(c, b.Val))
+}
+
+var byteOrder = stringCollation{name: "bytes", identity: true, binary: true}
+
+// All strings with a fixed prefix form exactly one half-open interval in
+// byte order. The upper cut need not itself be a valid UTF-8 string.
+func (e *encoder) hasPrefix(id Term, prefix string) Term {
+	if prefix == "" {
+		return True
+	}
+	x := e.stringKey(byteOrder, id)
+	lo := e.stringKey(byteOrder, IntLit(e.internString(prefix)))
+	next := []byte(prefix)
+	for i := len(next) - 1; i >= 0; i-- {
+		if next[i] != 0xff {
+			next[i]++
+			hi := e.stringKey(byteOrder, IntLit(e.internString(string(next[:i+1]))))
+			return And(Gte(x, lo), Lt(x, hi))
+		}
+	}
+	return Gte(x, lo)
 }
 
 const textSort Sort = "String"
@@ -103,7 +128,33 @@ func (e *encoder) textBytes(id Term) Term {
 
 func (e *encoder) emitStringAxioms() {
 	for name, c := range e.stringKeys {
-		if !c.foldASCII && !c.pad {
+		if c.binary {
+			// Integer ranks leave arbitrary gaps for unseen values. Only
+			// constrain the order of observed constants, never their IDs.
+			words := make([]string, 0, len(e.strToID))
+			for s := range e.strToID {
+				words = append(words, s)
+			}
+			compare := strings.Compare
+			if c.pad {
+				compare = func(a, b string) int {
+					n := max(len(a), len(b))
+					return strings.Compare(a+strings.Repeat(" ", n-len(a)), b+strings.Repeat(" ", n-len(b)))
+				}
+			}
+			slices.SortFunc(words, compare)
+			for i := 1; i < len(words); i++ {
+				l, r := words[i-1], words[i]
+				lk := ApplyFun(name, SortInt, IntLit(e.strToID[l]))
+				rk := ApplyFun(name, SortInt, IntLit(e.strToID[r]))
+				if compare(l, r) == 0 {
+					e.sc.Assert(Eq(lk, rk))
+				} else {
+					e.sc.Assert(Lt(lk, rk))
+				}
+			}
+		}
+		if !c.foldASCII {
 			continue
 		}
 		// Do not infer inequality from different lowercase spellings: an
@@ -111,17 +162,12 @@ func (e *encoder) emitStringAxioms() {
 		groups := make(map[string]Term)
 		for id := int64(1); id < e.nextStr; id++ {
 			s := e.idToStr[id]
-			if c.pad {
-				s = strings.TrimRight(s, " ")
-			}
-			if c.foldASCII {
-				s = strings.Map(func(r rune) rune {
-					if 'A' <= r && r <= 'Z' {
-						return r + 'a' - 'A'
-					}
-					return r
-				}, s)
-			}
+			s = strings.Map(func(r rune) rune {
+				if 'A' <= r && r <= 'Z' {
+					return r + 'a' - 'A'
+				}
+				return r
+			}, s)
 			key := ApplyFun(name, SortInt, IntLit(id))
 			if old, ok := groups[s]; ok {
 				e.sc.Assert(Eq(key, old))
@@ -150,7 +196,11 @@ func (e *encoder) textFunction(fn *ir.FuncExpr, args []SymVal) (SymVal, bool) {
 	a, b := args[0], args[1]
 	out := SymVal{Type: schema.TypeBool, IsNull: Or(a.IsNull, b.IsNull)}
 	if fn.Name == "starts_with" && e.req.Dialect == dialect.Postgres {
-		out.Val = ApplyFun("str.prefixof", SortBool, e.textBytes(b.Val), e.textBytes(a.Val))
+		if lit, ok := fn.Args[1].(*ir.Literal); ok && lit.Type == schema.TypeString {
+			out.Val = e.hasPrefix(a.Val, lit.StrVal)
+		} else {
+			out.Val = ApplyFun("str.prefixof", SortBool, e.textBytes(b.Val), e.textBytes(a.Val))
+		}
 		return out, true
 	}
 	lit, ok := fn.Args[1].(*ir.Literal)
@@ -170,7 +220,7 @@ func (e *encoder) textFunction(fn *ir.FuncExpr, args []SymVal) (SymVal, bool) {
 		return SymVal{}, false
 	}
 	if wildcard {
-		out.Val = ApplyFun("str.prefixof", SortBool, textLiteral(prefix), e.textBytes(a.Val))
+		out.Val = e.hasPrefix(a.Val, prefix)
 	} else {
 		out.Val = Eq(a.Val, b.Val)
 	}

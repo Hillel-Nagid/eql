@@ -18,6 +18,7 @@ func TestStringOrderAndPrefix(t *testing.T) {
 		{`s = 'a' AND s < 'Z'`, `false`, smt.StatusUnsat},
 		{`s = 'a' AND s > 'Z'`, `s = 'a'`, smt.StatusUnsat},
 		{`s LIKE 'ab%'`, `starts_with(s, 'ab')`, smt.StatusUnsat},
+		{`s LIKE 'ab%'`, `s >= 'ab' AND s < 'ac'`, smt.StatusUnsat},
 		{`s LIKE 'ab%'`, `s ^@ 'a'`, smt.StatusSat},
 		{`s LIKE 'ab%' AND s LIKE 'a%'`, `s LIKE 'ab%'`, smt.StatusUnsat},
 		{`s LIKE 'a_%'`, `s LIKE 'a%'`, smt.StatusSat},

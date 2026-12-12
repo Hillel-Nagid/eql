@@ -17,6 +17,7 @@ func TestApplicationContract(t *testing.T) {
 			{"SELECT x AS total FROM t", "SELECT COALESCE(x,0) AS total FROM t"},
 			{"SELECT id FROM t ORDER BY id", "SELECT id FROM t"},
 			{"SELECT id FROM t WHERE id = :k", "SELECT id FROM t WHERE id = :other"},
+			{"SELECT id FROM t WHERE x = :k", "SELECT id FROM t WHERE y = :k"},
 		} {
 			req.Q1, req.Q2 = pair[0], pair[1]
 			r := Check(context.Background(), req)
@@ -33,6 +34,11 @@ func TestApplicationContract(t *testing.T) {
 		req.ApplicationContract.Cardinality = "one"
 		if r := Check(context.Background(), req); r.ApplicationStatus != "preserved_bounded" {
 			t.Fatalf("COUNT: %+v", r)
+		}
+		req.Q1 = "SELECT COUNT(*) AS n FROM t WHERE id=:id"
+		req.Q2, req.Bindings = req.Q1, map[string]string{"id": "id"}
+		if r := Check(t.Context(), req); r.ApplicationStatus != "preserved_bounded" {
+			t.Fatalf("COUNT with bindings: %+v", r)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"fmt"
+	"math"
 
 	"eql/pkg/dialect"
 	"eql/pkg/ir"
@@ -19,10 +20,17 @@ type AnalyzeOptions struct {
 
 // AnalyzeSingle parses, schema-checks, and lowers a single SQL query into IR.
 func AnalyzeSingle(d dialect.Dialect, queryID, sql string, s *schema.Schema) *SingleAnalysis {
-	return analyzeSingle(d, queryID, sql, s, AnalyzeOptions{})
+	return AnalyzeSingleWithOptions(d, queryID, sql, s, AnalyzeOptions{})
 }
 
-func analyzeSingle(d dialect.Dialect, queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
+// AnalyzeSingleWithOptions applies the same clock settings as pair analysis.
+func AnalyzeSingleWithOptions(d dialect.Dialect, queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
+	if opts.TimeZone != "" && !isUTCZone(opts.TimeZone) {
+		return &SingleAnalysis{QueryID: queryID, Issues: []Issue{{
+			Code: CodeUnsupportedExpr, Severity: SeverityBlocking, Category: CategoryUnsupported,
+			Query: queryID, Feature: "TIME ZONE", Message: "only UTC session time is supported",
+		}}}
+	}
 	switch d {
 	case dialect.MySQL:
 		return analyzeMySQL(queryID, sql, s, opts)
@@ -66,15 +74,8 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 		return pa
 	}
 
-	if opts.TimeZone != "" && !isUTCZone(opts.TimeZone) {
-		pa.Issues = append(pa.Issues, Issue{
-			Code: CodeUnsupportedExpr, Severity: SeverityBlocking, Category: CategoryUnsupported,
-			Query: "pair", Feature: "TIME ZONE", Message: "only UTC session time is supported",
-		})
-		return pa
-	}
-	pa.Q1 = analyzeSingle(d, "q1", q1, s, opts)
-	pa.Q2 = analyzeSingle(d, "q2", q2, s, opts)
+	pa.Q1 = AnalyzeSingleWithOptions(d, "q1", q1, s, opts)
+	pa.Q2 = AnalyzeSingleWithOptions(d, "q2", q2, s, opts)
 	pa.Issues = append(pa.Issues, pa.Q1.Issues...)
 	pa.Issues = append(pa.Issues, pa.Q2.Issues...)
 
@@ -83,7 +84,17 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 	}
 
 	// 0. Unify symbolic parameter types across Q1 and Q2 before structural/SMT checks.
-	if err := unifyParamTypes(pa.Q1.IR, pa.Q2.IR, opts.BindParameters); err != nil {
+	bind := func(source, rewrite map[string]*ParameterInput) error {
+		// Capture independent driver types before verification aligns names
+		// and substitutes the original parameter domain into the candidate.
+		pa.Q1.captureTypes(source)
+		pa.Q2.captureTypes(rewrite)
+		if opts.BindParameters != nil {
+			return opts.BindParameters(source, rewrite)
+		}
+		return nil
+	}
+	if err := unifyParamTypes(pa.Q1.IR, pa.Q2.IR, bind); err != nil {
 		pa.Issues = append(pa.Issues, Issue{
 			Code: "INVALID_PARAMETER_CONTRACT", Severity: SeverityBlocking, Category: CategorySemantics,
 			Query: "pair", Feature: "PARAMETERS", Message: err.Error(),
@@ -175,7 +186,7 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 		pa.Q2.Profile.MaxWindowThreshold,
 	)
 	if maxThresh > 0 {
-		rec := int(maxThresh) + 1
+		rec := int(min(maxThresh, int64(math.MaxInt-1))) + 1
 		if rec > pa.RecommendedMinBound {
 			pa.RecommendedMinBound = rec
 		}
@@ -270,6 +281,10 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 	}
 
 	return pa
+}
+
+func addThreshold(a, b int64) int64 {
+	return a + min(b, math.MaxInt64-a)
 }
 
 func mergeUniqueStrings(a, b []string) []string {

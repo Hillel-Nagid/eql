@@ -873,7 +873,7 @@ func (l *pgLowerer) lowerLimit(countNode, offsetNode *pg_query.Node, opt pg_quer
 	}
 	total := offset
 	if countPtr != nil {
-		total += *countPtr
+		total = addThreshold(total, *countPtr)
 	}
 	if total > l.profile.MaxLimitOffset {
 		l.profile.MaxLimitOffset = total
@@ -2476,9 +2476,7 @@ func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.No
 			return nil, false
 		}
 		startB = ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}
-		if v+1 > l.profile.MaxWindowThreshold {
-			l.profile.MaxWindowThreshold = v + 1
-		}
+		l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 	case opts&pgFrameStartOffsetFollowing != 0:
 		v, ok := pgExtractIntConst(startOff)
 		if !ok || v < 0 || mode == ir.FrameRange {
@@ -2487,9 +2485,7 @@ func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.No
 			return nil, false
 		}
 		startB = ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}
-		if v+1 > l.profile.MaxWindowThreshold {
-			l.profile.MaxWindowThreshold = v + 1
-		}
+		l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 	default:
 		startB = ir.WindowBound{Kind: ir.BoundUnboundedPreceding}
 	}
@@ -2509,9 +2505,7 @@ func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.No
 				return nil, false
 			}
 			endB = ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}
-			if v+1 > l.profile.MaxWindowThreshold {
-				l.profile.MaxWindowThreshold = v + 1
-			}
+			l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 		case opts&pgFrameEndOffsetFollowing != 0:
 			v, ok := pgExtractIntConst(endOff)
 			if !ok || v < 0 || mode == ir.FrameRange {
@@ -2520,9 +2514,7 @@ func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.No
 				return nil, false
 			}
 			endB = ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}
-			if v+1 > l.profile.MaxWindowThreshold {
-				l.profile.MaxWindowThreshold = v + 1
-			}
+			l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 		}
 	}
 

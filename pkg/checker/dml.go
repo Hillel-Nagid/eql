@@ -69,7 +69,7 @@ func CheckDML(ctx context.Context, req DMLRequest) (res Result) {
 			return unsupported("schema", err.Error())
 		}
 	} else {
-		s = &schema.Schema{Tables: slices.Clone(s.Tables), Constraints: slices.Clone(s.Constraints)}
+		s = &schema.Schema{Dialect: s.Dialect, Namespace: s.Namespace, Tables: slices.Clone(s.Tables), Constraints: slices.Clone(s.Constraints)}
 		for i := range s.Tables {
 			s.Tables[i].Columns = slices.Clone(s.Tables[i].Columns)
 		}

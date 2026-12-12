@@ -60,7 +60,7 @@ func TestIndependentArrayBounds(t *testing.T) {
 	skipIfNoZ3(t)
 	req := Request{DDL: familyDDL, MaxBound: 1, ArrayBound: 2,
 		Q1: "SELECT id FROM t WHERE cardinality(:ids::int[]) > 2", Q2: "SELECT id FROM t WHERE FALSE"}
-	if res := Check(context.Background(), req); res.Verdict != VerdictEquivalentBounded || res.ArrayBounds["ids"] != 2 {
+	if res := Check(context.Background(), req); res.Verdict != VerdictEquivalentBounded || res.ArrayBounds["ids"] != 2 || res.Coverage != "insufficient" {
 		t.Fatalf("%+v", res)
 	}
 	req.ParameterContract = &ParameterContract{Parameters: map[string]ParameterSpec{"ids": {

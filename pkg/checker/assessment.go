@@ -71,6 +71,9 @@ func (r *Result) assess(scope string) {
 		r.Equivalence, r.Coverage = "proven", "unbounded"
 	case VerdictEquivalentBounded:
 		r.Equivalence, r.Coverage = "bounded", "bounded"
+		if slices.Contains(r.BlockingAssumptions, "INSUFFICIENT_ARRAY_BOUND") {
+			r.Coverage = "insufficient"
+		}
 		for _, cap := range r.TableBounds {
 			if cap < r.EffectiveBound {
 				r.require("REDUCED_TABLE_BOUND")

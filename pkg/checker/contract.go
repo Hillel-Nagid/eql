@@ -29,6 +29,7 @@ type OutputColumn struct {
 	RawType   string          `json:"raw_type,omitempty"`
 	Nullable  bool            `json:"nullable"`
 	BitWidth  int             `json:"bit_width,omitempty"`
+	Unsigned  bool            `json:"unsigned,omitempty"`
 	Precision int             `json:"precision,omitempty"`
 	Scale     int             `json:"scale,omitempty"`
 	Collation string          `json:"collation,omitempty"`
@@ -44,7 +45,7 @@ func signature(q *frontend.SingleAnalysis) *Signature {
 		if name == "" {
 			name = a.Name
 		}
-		s.Columns = append(s.Columns, OutputColumn{name, a.Type, a.RawType, a.Nullable, a.BitWidth, a.Precision, a.Scale, a.Collation})
+		s.Columns = append(s.Columns, OutputColumn{name, a.Type, a.RawType, a.Nullable, a.BitWidth, a.Unsigned, a.Precision, a.Scale, a.Collation})
 	}
 	return s
 }
@@ -96,6 +97,7 @@ func checkCardinality(ctx context.Context, req Request, res *Result) {
 	req.ApplicationContract = nil
 	req.Q1 = "SELECT COUNT(*) FROM (\n" + strings.TrimSuffix(strings.TrimSpace(req.Q1), ";") + "\n) AS _eql_output HAVING COUNT(*) " + predicate
 	req.Q2 = "SELECT 0 WHERE 1=0"
+	req.Bindings = nil // the synthetic candidate has no placeholders
 	req.ValidateDSN, req.LiveValidator = "", nil
 	req.MaxBound, req.AutoBound = res.EffectiveBound, false
 	check := Check(ctx, req)

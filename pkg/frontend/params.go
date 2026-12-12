@@ -404,9 +404,10 @@ func isISOTimestamp(s string) bool {
 // ParameterInput describes the domain inferred from one query, before remapping.
 type ParameterInput struct {
 	ir.ParamRef
-	LimitOrOffset bool
-	incompatible  bool
-	usedAsScalar  bool
+	LimitOrOffset         bool
+	RecommendedArrayBound int64
+	incompatible          bool
+	usedAsScalar          bool
 }
 
 // InferParams infers types separately so a rewrite cannot narrow the original
@@ -473,6 +474,17 @@ func inferParams(q ir.Query) (map[string]*ParameterInput, error) {
 	var collectOutput func(ex ir.Expr)
 	var collectQuery func(q ir.Query)
 
+	arrayThreshold := func(left, right ir.Expr) {
+		array, ok := left.(*ir.ArrayCardinalityExpr)
+		literal, constant := right.(*ir.Literal)
+		if !ok || !constant || literal.Type != schema.TypeInt || literal.IsNull || literal.IntVal < 0 {
+			return
+		}
+		if p := info[strings.ToLower(array.ArrayParam)]; p != nil {
+			p.RecommendedArrayBound = max(p.RecommendedArrayBound, addThreshold(literal.IntVal, 1))
+		}
+	}
+
 	collectExpr = func(ex ir.Expr) {
 		if ex != nil && ir.IsCollection(ex.ExprType()) {
 			arrayErr = fmt.Errorf("ordered collection results support projection and NULL tests only")
@@ -502,6 +514,8 @@ func inferParams(q ir.Query) (map[string]*ParameterInput, error) {
 			}
 			collectExpr(n.Left)
 			collectExpr(n.Right)
+			arrayThreshold(n.Left, n.Right)
+			arrayThreshold(n.Right, n.Left)
 		case *ir.UnaryExpr:
 			if n.Op == ir.UnaryIsNull || n.Op == ir.UnaryIsNotNull {
 				collectOutput(n.Arg)

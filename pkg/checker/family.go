@@ -44,6 +44,8 @@ type DispatchCheck struct {
 
 type FamilyResult struct {
 	Verdict           Verdict            `json:"verdict"`
+	SafeToAutoAccept  bool               `json:"safe_to_auto_accept"`
+	Scope             string             `json:"scope"`
 	NextAction        NextAction         `json:"next_action"`
 	Summary           string             `json:"summary"`
 	Coverage          DispatchCheck      `json:"coverage"`
@@ -58,7 +60,7 @@ type FamilyResult struct {
 // verifies each alternative against the original under its own activation.
 func CheckFamily(ctx context.Context, req FamilyRequest) FamilyResult {
 	out := FamilyResult{
-		Verdict: VerdictInvalidQuery, NextAction: ActionFixQueryOrSchema,
+		Verdict: VerdictInvalidQuery, NextAction: ActionFixQueryOrSchema, Scope: "family",
 		ParameterContract: req.ParameterContract,
 		Coverage:          DispatchCheck{Status: smt.StatusUnknown}, Disjointness: DispatchCheck{Status: smt.StatusUnknown},
 	}
@@ -84,7 +86,9 @@ func CheckFamily(ctx context.Context, req FamilyRequest) FamilyResult {
 		out.Summary, out.BlockingIssues = issues[0].Message, issues
 		return out
 	}
-	source := frontend.AnalyzeSingle(req.Dialect, "q1", req.Q1, s)
+	source := frontend.AnalyzeSingleWithOptions(req.Dialect, "q1", req.Q1, s, frontend.AnalyzeOptions{
+		SymbolicNow: req.SymbolicNow, TimeZone: req.TimeZone,
+	})
 	if source.HasBlocking() || source.IR == nil {
 		out.Summary = "Cannot analyze original query."
 		for _, issue := range source.Issues {

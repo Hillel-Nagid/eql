@@ -844,7 +844,7 @@ func (l *mysqlLowerer) lowerLimit(lim *ast.Limit, input ir.Query) ir.Query {
 	}
 	total := offset
 	if countPtr != nil {
-		total += *countPtr
+		total = addThreshold(total, *countPtr)
 	}
 	if total > l.profile.MaxLimitOffset {
 		l.profile.MaxLimitOffset = total
@@ -1952,9 +1952,7 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 						"window frame offset must be a non-negative integer constant in ROWS mode", "")
 					return ir.WindowBound{}, false
 				}
-				if v+1 > l.profile.MaxWindowThreshold {
-					l.profile.MaxWindowThreshold = v + 1
-				}
+				l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 				return ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}, true
 			case ast.Following:
 				if fb.UnBounded {
@@ -1966,9 +1964,7 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 						"window frame offset must be a non-negative integer constant in ROWS mode", "")
 					return ir.WindowBound{}, false
 				}
-				if v+1 > l.profile.MaxWindowThreshold {
-					l.profile.MaxWindowThreshold = v + 1
-				}
+				l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 				return ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}, true
 			}
 			return ir.WindowBound{Kind: ir.BoundCurrentRow}, true

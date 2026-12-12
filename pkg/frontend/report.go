@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"slices"
+	"strings"
 
 	"eql/pkg/ir"
 	"eql/pkg/schema"
@@ -133,13 +134,24 @@ type DriverParameter struct {
 	BitWidth  int             `json:"bit_width,omitempty"`
 	Precision int             `json:"precision,omitempty"`
 	Scale     int             `json:"scale,omitempty"`
+	Unsigned  bool            `json:"unsigned,omitempty"`
+}
+
+func (a *SingleAnalysis) captureTypes(inputs map[string]*ParameterInput) {
+	for i := range a.Parameters {
+		p := &a.Parameters[i]
+		if v := inputs[strings.ToLower(p.Name)]; v != nil {
+			p.Type, p.BitWidth, p.Precision, p.Scale = v.Type, v.BitWidth, v.Precision, v.Scale
+			p.Unsigned, p.Nullable, p.Array = v.Unsigned, v.Nullable, v.IsArray
+		}
+	}
 }
 
 func parameters(refs []*ir.ParamRef) []DriverParameter {
 	var params []DriverParameter
 	seen := make(map[int]int)
 	for _, p := range refs {
-		item := DriverParameter{p.Index, p.Name, p.Nullable, p.IsArray, p.Type, p.BitWidth, p.Precision, p.Scale}
+		item := DriverParameter{p.Index, p.Name, p.Nullable, p.IsArray, p.Type, p.BitWidth, p.Precision, p.Scale, p.Unsigned}
 		if i, ok := seen[p.Index]; ok {
 			if params[i].Type == schema.TypeUnknown || item.Array {
 				params[i] = item

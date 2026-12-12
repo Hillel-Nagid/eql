@@ -68,7 +68,16 @@ func bindParameters(req Request, domain *smt.ParameterDomain, result *Result) fr
 			}
 			rewrite[name].Name = paramName(target)
 		}
+		checkLength := func(p *frontend.ParameterInput) {
+			if p.IsArray && domain.Inputs[p.Name].MaxLength == nil && p.RecommendedArrayBound > int64(bound) {
+				result.require("INSUFFICIENT_ARRAY_BOUND")
+			}
+		}
+		for _, p := range source {
+			checkLength(p)
+		}
 		for _, p := range rewrite {
+			checkLength(p)
 			original := source[p.Name]
 			if original == nil {
 				if req.activation != nil || req.ParameterContract != nil || len(req.Bindings) > 0 {
@@ -119,6 +128,7 @@ func buildDomain(req Request, source map[string]*frontend.ParameterInput, d *smt
 			}
 			p.Type = t
 			p.BitWidth, p.Precision, p.Scale = schema.ParseNumericSpec(raw)
+			p.Unsigned = strings.HasSuffix(strings.ToUpper(raw), " UNSIGNED")
 		}
 		if p.Type == schema.TypeUnknown {
 			p.Type = schema.TypeInt

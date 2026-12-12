@@ -179,6 +179,9 @@ func parameterLiteral(tp schema.DataType, value any) (*ir.Literal, error) {
 			} else if n, err := strconv.ParseInt(fmt.Sprint(v), 10, 64); err == nil {
 				lit.IntVal = n
 				return lit, nil
+			} else if n, err := strconv.ParseUint(fmt.Sprint(v), 10, 64); err == nil {
+				lit.Exact = strconv.FormatUint(n, 10)
+				return lit, nil
 			}
 		}
 		if tp == schema.TypeFloat {

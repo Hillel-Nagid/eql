@@ -25,6 +25,8 @@ func temporalType(t schema.DataType) bool {
 	return t == schema.TypeDate || t == schema.TypeTimestamp
 }
 
+// A DATE first branch must not truncate later TIMESTAMP branches to midnight.
+// Otherwise preserve the existing first-known-type rule for scalar branches.
 func temporalInt(v int64) ir.Expr {
 	return &ir.Literal{Type: schema.TypeInt, IntVal: v}
 }

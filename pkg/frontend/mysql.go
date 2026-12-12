@@ -1754,7 +1754,7 @@ func extractMySQLColNames(cols []*ast.ColumnName) []string {
 }
 
 func commonResultType(a, b schema.DataType) schema.DataType {
-	if a == schema.TypeUnknown || (a == schema.TypeInt && b == schema.TypeFloat) {
+	if a == schema.TypeUnknown || (a == schema.TypeDate && b == schema.TypeTimestamp) || (a == schema.TypeInt && b == schema.TypeFloat) {
 		return b
 	}
 	return a

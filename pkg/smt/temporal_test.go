@@ -22,6 +22,8 @@ func TestTemporalTransforms(t *testing.T) {
 	}{
 		{"floor before epoch", dialect.Postgres, `DATE(TIMESTAMP '1969-12-31 23:59:59.999999')`, `DATE '1969-12-31'`, smt.StatusUnsat},
 		{"cast truncation", dialect.Postgres, `DATE_TRUNC('day', ts)`, `ts::date::timestamp`, smt.StatusUnsat},
+		{"case promotion", dialect.Postgres, `CASE WHEN d IS NOT NULL THEN d ELSE ts END`, `COALESCE(d::timestamp, ts)`, smt.StatusUnsat},
+		{"coalesce promotion", dialect.Postgres, `COALESCE(d, ts)`, `COALESCE(d::timestamp, ts)`, smt.StatusUnsat},
 		{"explicit UTC", dialect.Postgres, `DATE_TRUNC('day', ts AT TIME ZONE 'UTC', 'UTC')`, `ts::date::timestamp`, smt.StatusUnsat},
 		{"instant offset", dialect.Postgres, `TIMESTAMPTZ '2024-03-01 01:30:00+02:00'::date`, `DATE '2024-02-29'`, smt.StatusUnsat},
 		{"wall clock", dialect.Postgres, `TIMESTAMP '2024-03-01 01:30:00+02:00'::date`, `DATE '2024-03-01'`, smt.StatusUnsat},
@@ -36,6 +38,7 @@ func TestTemporalTransforms(t *testing.T) {
 		{"aggregate", dialect.Postgres, `DATE_TRUNC('day', MAX(ts))`, `MAX(ts)::date::timestamp`, smt.StatusUnsat},
 		{"different durations", dialect.Postgres, `ts - INTERVAL '1 hour'`, `ts - INTERVAL '1 minute'`, smt.StatusSat},
 		{"MySQL datetime", dialect.MySQL, `DATE(ts)`, `CAST(ts AS DATE)`, smt.StatusUnsat},
+		{"MySQL IF promotion", dialect.MySQL, `IF(d IS NOT NULL, d, ts)`, `COALESCE(CAST(d AS DATETIME), ts)`, smt.StatusUnsat},
 		{"MySQL crossing midnight", dialect.MySQL, `DATEDIFF('1970-01-01 00:00:00', '1969-12-31 23:59:59')`, `1`, smt.StatusUnsat},
 		{"MySQL shift", dialect.MySQL, `DATE_SUB(ts, INTERVAL 1 DAY)`, `TIMESTAMPADD(HOUR, -24, ts)`, smt.StatusUnsat},
 		{"MySQL overflow", dialect.MySQL, `DATE '9999-12-31' + INTERVAL 1 DAY IS NULL`, `1 = 1`, smt.StatusUnsat},

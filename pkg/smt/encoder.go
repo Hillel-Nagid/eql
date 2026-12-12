@@ -2403,46 +2403,29 @@ func (e *encoder) applyFuncExprVals(fn *ir.FuncExpr, args []SymVal) SymVal {
 	}
 	retSort := dataTypeToSort(retType)
 
-	if fn.StrictNull {
-		argSorts := make([]Sort, len(args))
-		argTerms := make([]Term, len(args))
-		nullTerms := make([]Term, len(args))
-		var sigParts []string
-		for i, a := range args {
-			argSorts[i] = a.Val.Sort
-			// Canonicalize NULL args so SMT congruence holds cleanly.
-			argTerms[i] = Ite(a.IsNull, defaultZeroForSort(a.Val.Sort), a.Val)
-			nullTerms[i] = a.IsNull
-			sigParts = append(sigParts, string(a.Val.Sort))
-		}
-		ufName := fmt.Sprintf("uf_%s_%s_%s", sanitizeSMT(fn.Name), strings.Join(sigParts, "_"), string(retSort))
-		e.sc.DeclareFun(ufName, argSorts, retSort)
-		isNull := Or(nullTerms...)
-		val := e.sc.Bind("uf", ApplyFun(ufName, retSort, argTerms...))
-		return SymVal{
-			IsNull: isNull,
-			Val:    val,
-			Type:   retType,
-		}
-	}
-
-	// Non-strict total deterministic function (e.g. PostgreSQL CONCAT, which skips NULLs and never returns NULL).
+	// Canonicalize the hidden value behind NULL, but pass the NULL bit too:
+	// non-strict calls must distinguish NULL from a real zero/false. Include
+	// SQL types and collation, since dates, strings and integers all use Int.
 	argSorts := make([]Sort, 0, len(args)*2)
 	argTerms := make([]Term, 0, len(args)*2)
-	var sigParts []string
-	for _, a := range args {
+	nulls := make([]Term, len(args))
+	var sig strings.Builder
+	fmt.Fprintf(&sig, "uf_%x_%x", fn.Name, retType)
+	for i, a := range args {
 		argSorts = append(argSorts, SortBool, a.Val.Sort)
 		argTerms = append(argTerms, a.IsNull, Ite(a.IsNull, defaultZeroForSort(a.Val.Sort), a.Val))
-		sigParts = append(sigParts, string(a.Val.Sort))
+		nulls[i] = a.IsNull
+		fmt.Fprintf(&sig, "_%s_%x_%x_%t", a.Val.Sort, a.Type, a.Collation, a.CaseSensitive)
 	}
-	ufName := fmt.Sprintf("ufns_%s_%s_%s", sanitizeSMT(fn.Name), strings.Join(sigParts, "_"), string(retSort))
+	ufName := sig.String()
 	e.sc.DeclareFun(ufName, argSorts, retSort)
-	val := e.sc.Bind("ufns", ApplyFun(ufName, retSort, argTerms...))
-	return SymVal{
-		IsNull: False,
-		Val:    val,
-		Type:   retType,
+	isNull, nullable := e.functionNulls(fn, args, nulls)
+	if nullable {
+		e.sc.DeclareFun(ufName+"_null", argSorts, SortBool)
+		isNull = Or(isNull, ApplyFun(ufName+"_null", SortBool, argTerms...))
 	}
+	val := e.sc.Bind("uf", ApplyFun(ufName, retSort, argTerms...))
+	return SymVal{IsNull: isNull, Val: val, Type: retType}
 }
 
 func makeNullCols(attrs []ir.Attr) []SymVal {

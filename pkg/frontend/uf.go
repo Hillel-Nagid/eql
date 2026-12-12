@@ -13,7 +13,7 @@ import (
 type UFSpec struct {
 	CanonicalName string
 	ReturnType    schema.DataType
-	StrictNull    bool // true => returns NULL iff any argument is NULL
+	StrictNull    bool // NULL inputs force NULL; some functions can also return NULL on non-NULL inputs
 }
 
 // isVolatileFunc reports whether fnUpper is a known non-deterministic,
@@ -68,8 +68,11 @@ func lookupDeterministicUF(d dialect.Dialect, fnUpper string) (UFSpec, bool) {
 	case "LPAD", "RPAD", "REPEAT", "SPLIT_PART", "SUBSTRING_INDEX",
 		"MD5", "SHA1", "SHA2", "ENCODE", "DECODE", "HEX", "UNHEX",
 		"REGEXP_REPLACE", "REGEXP_SUBSTR", "TO_CHAR", "DATE_FORMAT",
-		"QUOTE_LITERAL", "QUOTE_IDENT", "CHR", "CHAR", "SPACE", "FORMAT":
+		"QUOTE_LITERAL", "QUOTE_IDENT", "CHR", "SPACE":
 		return UFSpec{CanonicalName: strings.ToLower(fnUpper), ReturnType: schema.TypeString, StrictNull: true}, true
+	case "CHAR", "FORMAT":
+		// MySQL CHAR skips NULLs; PG FORMAT only propagates the format string.
+		return UFSpec{CanonicalName: strings.ToLower(fnUpper), ReturnType: schema.TypeString, StrictNull: d == dialect.MySQL && fnUpper == "FORMAT"}, true
 
 	case "CONCAT":
 		// PostgreSQL CONCAT ignores NULLs and never returns NULL;
@@ -81,7 +84,7 @@ func lookupDeterministicUF(d dialect.Dialect, fnUpper string) (UFSpec, bool) {
 		}, true
 
 	case "CONCAT_WS":
-		// Separator NULL returns NULL, other NULL args are skipped; model conservatively via non-strict UF.
+		// Separator NULL returns NULL, other NULL args are skipped.
 		return UFSpec{CanonicalName: "concat_ws", ReturnType: schema.TypeString, StrictNull: false}, true
 
 	// String functions returning INT
@@ -115,9 +118,12 @@ func lookupDeterministicUF(d dialect.Dialect, fnUpper string) (UFSpec, bool) {
 		return UFSpec{CanonicalName: "age", ReturnType: schema.TypeString, StrictNull: true}, true
 
 	// JSON / JSONB deterministic functions
+	case "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT", "JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY",
+		"JSON_OBJECT", "JSON_ARRAY":
+		// Constructors include SQL NULL values as JSON nulls. PG json_object
+		// accepts text arrays and is not MySQL's variadic key/value function.
+		return UFSpec{CanonicalName: strings.ToLower(fnUpper), ReturnType: schema.TypeString, StrictNull: d == dialect.Postgres && fnUpper == "JSON_OBJECT"}, true
 	case "TO_JSON", "TO_JSONB",
-		"JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT", "JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY",
-		"JSON_OBJECT", "JSON_ARRAY",
 		"JSON_EXTRACT", "JSON_EXTRACT_PATH", "JSON_EXTRACT_PATH_TEXT",
 		"JSONB_EXTRACT_PATH", "JSONB_EXTRACT_PATH_TEXT",
 		"JSON_UNQUOTE", "JSON_VALUE", "JSON_TYPE", "JSON_TYPEOF", "JSONB_TYPEOF",

@@ -54,7 +54,8 @@ func (l *pgLowerer) lowerPGCollection(fn string, fc *pg_query.FuncCall, sc *Scop
 	if arg == nil {
 		return nil
 	}
-	if arg.ExprType() == schema.TypeUnknown || ir.IsCollection(arg.ExprType()) {
+	p, _ := arg.(*ir.ParamRef)
+	if arg.ExprType() == schema.TypeUnknown || ir.IsCollection(arg.ExprType()) || p != nil && p.IsArray {
 		return reject("ordered aggregates need a typed scalar argument")
 	}
 	agg := &ir.AggExpr{Func: ir.AggFunc(fn), Arg: arg, Type: collectionType(fn)}

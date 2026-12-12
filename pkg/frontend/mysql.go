@@ -1642,6 +1642,10 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 				retType = args[0].ExprType()
 			}
 			recordUF(&l.profile, spec.CanonicalName)
+			if fn == "JSON_OBJECT" && invalidJSONKeys(args) {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, fn, "JSON object keys must be non-NULL and paired with values", "")
+				return nil
+			}
 			if ex := normalizeMySQLJSONCall(spec.CanonicalName, args); ex != nil {
 				return ex
 			}

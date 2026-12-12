@@ -1847,8 +1847,14 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		})
 
 	case *ir.ExistsExpr:
+		// EXISTS observes presence only. A plain projection such as SELECT
+		// 1/x is not evaluated; do not report errors in its target list.
+		input := n.Subquery
+		if proj, ok := input.(*ir.Project); ok {
+			input = proj.Input
+		}
 		e.outerRows = append(e.outerRows, row)
-		sub, err := e.evalQuery(n.Subquery)
+		sub, err := e.evalQuery(input)
 		e.outerRows = e.outerRows[:len(e.outerRows)-1]
 		if err != nil {
 			return SymVal{}, err
@@ -2254,7 +2260,13 @@ func (e *encoder) symValEqVal(a, b SymVal) Term {
 	if a.Type == schema.TypeString || b.Type == schema.TypeString {
 		c := e.collation(a, b)
 		if !e.parameterPredicate && !c.identity {
-			return Eq(e.stringKey(c, a.Val), e.stringKey(c, b.Val))
+			equal := Eq(e.stringKey(c, a.Val), e.stringKey(c, b.Val))
+			if a.json != nil || b.json != nil {
+				// No non-null JSON value can compare equal to JSON null,
+				// even if the abstract comparison keys coincide.
+				equal = And(equal, Eq(Eq(a.Val, e.jsonNull()), Eq(b.Val, e.jsonNull())))
+			}
+			return equal
 		}
 		return Eq(a.Val, b.Val)
 	}

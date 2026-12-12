@@ -19,6 +19,11 @@ type stringCollation struct {
 }
 
 func (e *encoder) collation(a, b SymVal) stringCollation {
+	if a.json != nil || b.json != nil {
+		// JSON comparisons do not inherit the session's text collation.
+		// JSONB numbers may compare equal despite different text encodings.
+		return stringCollation{name: "json"}
+	}
 	if b.ExplicitCollate && !a.ExplicitCollate || !a.ExplicitCase && b.ExplicitCase {
 		a, b = b, a
 	}

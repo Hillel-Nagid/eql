@@ -9,6 +9,10 @@ import (
 	"eql/pkg/schema"
 )
 
+func isPGArrayConstructor(node *pg_query.Node) bool {
+	return node.GetAArrayExpr() != nil || node.GetTypeCast().GetArg().GetAArrayExpr() != nil
+}
+
 func (l *pgLowerer) lowerPGUnnest(rf *pg_query.RangeFunction, sc *Scope) ir.Query {
 	reject := func(reason string) ir.Query {
 		l.addBlocking(CodeSetReturningFunc, CategoryUnsupported, "FROM FUNCTION", reason,
@@ -90,6 +94,9 @@ func (l *pgLowerer) lowerPGArrayInput(arg *pg_query.Node, sc *Scope) (ir.ArrayIn
 		return input, attr, false
 	}
 	for _, node := range arr.GetElements() {
+		if len(node.GetTypeCast().GetTypeName().GetArrayBounds()) != 0 {
+			return input, attr, false
+		}
 		el := l.lowerExpr(node, sc, false)
 		if el == nil {
 			return input, attr, false

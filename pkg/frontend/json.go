@@ -57,12 +57,27 @@ func jsonObject(args []ir.Expr) ir.Expr {
 func (l *pgLowerer) isJSONB(expr ir.Expr, sc *Scope) bool {
 	switch x := expr.(type) {
 	case *ir.FuncExpr:
-		return x.Name == "to_jsonb" || strings.HasPrefix(x.Name, "jsonb_") ||
-			x.Name == "json_get" || x.Name == "json_path"
+		switch x.Name {
+		case "to_jsonb", "jsonb_cast", "json_scalar", "jsonb_delete", "jsonb_build_object", "jsonb_build_array",
+			"jsonb_set", "jsonb_extract_path", "jsonb_strip_nulls", "json_get", "json_path", "json_path_step":
+			return true
+		}
 	case *ir.ColRef:
 		t := l.rowTables[sc]
 		return t != nil && x.OuterDepth == 0 && x.Index < len(t.Columns) &&
 			strings.EqualFold(t.Columns[x.Index].RawType, "jsonb")
+	}
+	return false
+}
+
+func invalidJSONKeys(args []ir.Expr) bool {
+	if len(args)%2 != 0 {
+		return true
+	}
+	for i := 0; i < len(args); i += 2 {
+		if k, ok := args[i].(*ir.Literal); ok && k.IsNull {
+			return true
+		}
 	}
 	return false
 }
@@ -170,22 +185,52 @@ func normalizeMySQLJSONCall(name string, args []ir.Expr) ir.Expr {
 	if name == "json_object" {
 		return jsonObject(args)
 	}
+	if name == "json_contains_path" && len(args) == 3 {
+		mode, ok := jsonKey(args[1])
+		if !ok || !strings.EqualFold(mode, "one") && !strings.EqualFold(mode, "all") {
+			return nil
+		}
+		if path := normalizeMySQLJSONCall("json_extract", []ir.Expr{args[0], args[2]}); path != nil {
+			return &ir.FuncExpr{Name: "mysql_has_path", Type: schema.TypeBool, Args: []ir.Expr{args[0], path}}
+		}
+		return nil
+	}
 	if name != "json_extract" || len(args) != 2 {
 		return nil
 	}
 	s, ok := jsonKey(args[1])
-	if !ok || !strings.HasPrefix(s, "$.") {
+	if !ok || !strings.HasPrefix(s, "$") || len(s) == 1 {
 		return nil
 	}
 	doc := args[0]
 	if literal := jsonLiteral(doc); literal != nil {
 		doc = literal
 	}
-	for _, key := range strings.Split(s[2:], ".") {
-		if key == "" || strings.ContainsAny(key, "*[]\"\\ \t\r\n") {
+	for rest := s[1:]; rest != ""; {
+		switch rest[0] {
+		case '.':
+			rest = rest[1:]
+			end := strings.IndexAny(rest, ".[")
+			if end < 0 {
+				end = len(rest)
+			}
+			key := rest[:end]
+			if key == "" || strings.ContainsAny(key, "*]\"\\ \t\r\n") {
+				return nil
+			}
+			doc = jsonCall("json_get", doc, jsonString(key))
+			rest = rest[end:]
+		case '[':
+			idx, tail, found := strings.Cut(rest[1:], "]")
+			n, err := strconv.ParseUint(idx, 10, 32)
+			if !found || err != nil {
+				return nil
+			}
+			doc = jsonCall("mysql_json_index", doc, &ir.Literal{Type: schema.TypeInt, IntVal: int64(n)})
+			rest = tail
+		default:
 			return nil
 		}
-		doc = jsonCall("json_get", doc, jsonString(key))
 	}
 	return doc
 }

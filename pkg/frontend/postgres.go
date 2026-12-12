@@ -1611,7 +1611,19 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 					Exprs: left, Subquery: l.lowerSelect(sl.GetSubselect().GetSelectStmt(), sc), Op: op, Single: true,
 				})
 			}
-			return compareRows(l, op, left, l.operands(ae.GetRexpr(), sc, allowAgg))
+			right := l.operands(ae.GetRexpr(), sc, allowAgg)
+			if len(left) == 1 && len(right) == 1 && (op == ir.BinEq || op == ir.BinNeq) {
+				if l.isJSONB(left[0], sc) {
+					if doc := jsonLiteral(right[0]); doc != nil {
+						right[0] = doc
+					}
+				} else if l.isJSONB(right[0], sc) {
+					if doc := jsonLiteral(left[0]); doc != nil {
+						left[0] = doc
+					}
+				}
+			}
+			return compareRows(l, op, left, right)
 		}
 
 		// Regex, string concat, and JSON/JSONB operators -> sound Uninterpreted Functions.
@@ -1668,6 +1680,9 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
 			if left == nil || right == nil {
 				return nil
+			}
+			if s := ae.GetRexpr().GetAConst().GetSval(); s != nil {
+				right = jsonString(s.GetSval())
 			}
 			var ufName string
 			retType := schema.TypeString
@@ -1939,8 +1954,13 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 			l.addBlocking(CodeSyntaxError, CategorySyntax, "CARDINALITY", "CARDINALITY requires 1 argument", "")
 			return nil
 		}
-		if arr := fc.GetArgs()[0].GetArrayExpr(); arr != nil {
-			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.GetElements()))}
+		if isPGArrayConstructor(fc.GetArgs()[0]) {
+			arr, _, ok := l.lowerPGArrayInput(fc.GetArgs()[0], sc)
+			if !ok {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, fn, "expected a one-dimensional array", "")
+				return nil
+			}
+			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.Elements))}
 		}
 		if p := l.extractPGParam(fc.GetArgs()[0]); p != nil {
 			return &ir.ArrayCardinalityExpr{
@@ -1966,11 +1986,16 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 				"ARRAY_LENGTH only supports dimension 1", "")
 			return nil
 		}
-		if arr := fc.GetArgs()[0].GetArrayExpr(); arr != nil {
-			if len(arr.GetElements()) == 0 {
+		if isPGArrayConstructor(fc.GetArgs()[0]) {
+			arr, _, ok := l.lowerPGArrayInput(fc.GetArgs()[0], sc)
+			if !ok {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, fn, "expected a one-dimensional array", "")
+				return nil
+			}
+			if len(arr.Elements) == 0 {
 				return &ir.Literal{IsNull: true, Type: schema.TypeInt}
 			}
-			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.GetElements()))}
+			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.Elements))}
 		}
 		if p := l.extractPGParam(fc.GetArgs()[0]); p != nil {
 			return &ir.ArrayCardinalityExpr{
@@ -2008,7 +2033,14 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 				if ex == nil {
 					return nil
 				}
+				if s := a.GetAConst().GetSval(); s != nil && strings.HasPrefix(fn, "JSON") {
+					ex = jsonString(s.GetSval())
+				}
 				args = append(args, ex)
+			}
+			if (fn == "JSONB_BUILD_OBJECT" || fn == "JSON_BUILD_OBJECT") && invalidJSONKeys(args) {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, fn, "JSON object keys must be non-NULL and paired with values", "")
+				return nil
 			}
 			if expr, handled := lowerTemporalFunc(dialect.Postgres, fn, args); handled {
 				if expr == nil {

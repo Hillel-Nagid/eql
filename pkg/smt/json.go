@@ -35,7 +35,7 @@ func (e *encoder) jsonField(v SymVal) SymVal {
 		v.IsNull, v.Type = False, schema.TypeString
 		return v
 	}
-	value := e.jsonTerm("json_scalar_"+string(v.Type), SortInt, v.Val)
+	value := e.jsonTerm("json_scalar_"+sanitizeSMT(string(v.Type)), SortInt, v.Val)
 	if v.Type != schema.TypeUnknown {
 		e.sc.Assert(Neq(value, e.jsonNull()))
 	}
@@ -111,7 +111,7 @@ func (e *encoder) jsonLookup(doc, key SymVal, lit *ir.Literal, path bool) SymVal
 		args := doc.json.args
 		switch doc.json.kind {
 		case "object":
-			for i := 0; i < len(args); i += 2 {
+			for i := len(args) - 2; i >= 0; i -= 2 {
 				if lit.Type == schema.TypeString && args[i].Val == key.Val {
 					return e.jsonField(args[i+1])
 				}
@@ -165,6 +165,27 @@ func (e *encoder) jsonLookup(doc, key SymVal, lit *ir.Literal, path bool) SymVal
 
 func (e *encoder) jsonFunction(fn *ir.FuncExpr, args []SymVal) (SymVal, bool) {
 	switch fn.Name {
+	case "jsonb_cast", "jsonb_delete", "jsonb_set", "jsonb_strip_nulls",
+		"json_set", "json_remove", "json_extract", "json_path", "json_keys", "to_json":
+		v := e.opaqueFunction(fn, args)
+		v.json = &jsonShape{}
+		return v, true
+	case "mysql_has_path":
+		if len(args) == 2 {
+			return SymVal{Type: schema.TypeBool, IsNull: args[0].IsNull, Val: Not(args[1].IsNull)}, true
+		}
+	case "mysql_json_index":
+		if len(args) == 2 && len(fn.Args) == 2 {
+			lit, _ := fn.Args[1].(*ir.Literal)
+			// MySQL treats a non-array as a single-element array for [0].
+			if lit != nil && lit.IntVal == 0 && args[0].json != nil {
+				switch args[0].json.kind {
+				case "object", "scalar":
+					return args[0], true
+				}
+			}
+			return e.jsonLookup(args[0], args[1], lit, false), true
+		}
 	case "json_scalar", "to_jsonb":
 		if len(args) == 1 {
 			v := e.jsonField(args[0])

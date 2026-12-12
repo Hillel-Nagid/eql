@@ -16,6 +16,30 @@ type comparisonLowerer interface {
 	checkStringEq(ir.Expr, ir.Expr)
 }
 
+func extremaType(args []ir.Expr) schema.DataType {
+	t := schema.TypeUnknown
+	for _, arg := range args {
+		next, ok := commonColumnType(t, arg.ExprType())
+		if !ok {
+			return schema.TypeUnknown
+		}
+		t = next
+	}
+	switch t {
+	case schema.TypeDate, schema.TypeTimestamp, schema.TypeInt, schema.TypeFloat:
+		return t
+	}
+	return schema.TypeUnknown
+}
+
+func comparableTypes(a, b schema.DataType, mysql bool) bool {
+	if mysql && (a == schema.TypeBool && b == schema.TypeInt || b == schema.TypeBool && a == schema.TypeInt) {
+		return true
+	}
+	_, compatible := commonColumnType(a, b)
+	return compatible
+}
+
 func mysqlComparison(op opcode.Op) ir.BinaryOp {
 	switch op {
 	case opcode.EQ:
@@ -101,6 +125,11 @@ func compareRows(l comparisonLowerer, op ir.BinaryOp, lhs, rhs []ir.Expr) ir.Exp
 		return nil
 	}
 	for i := range lhs {
+		if _, mysql := l.(*mysqlLowerer); !comparableTypes(lhs[i].ExprType(), rhs[i].ExprType(), mysql) {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COMPARISON",
+				fmt.Sprintf("implicit comparison between %s and %s is not modeled", lhs[i].ExprType(), rhs[i].ExprType()), "cast both operands to a common type")
+			return nil
+		}
 		l.checkStringEq(lhs[i], rhs[i])
 	}
 	return ir.CompareRows(op, lhs, rhs, boolBinary)

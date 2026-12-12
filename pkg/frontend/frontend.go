@@ -108,11 +108,14 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 
 	for i, a := range pa.Q1.IR.OutputAttrs() {
 		b := pa.Q2.IR.OutputAttrs()[i]
-		if (ir.IsCollection(a.Type) || ir.IsCollection(b.Type)) && a.Type != b.Type {
+		// Interned strings, calendar days and integers all use SMT Int, but
+		// accidental equality of those representations is not SQL equality.
+		if !comparableTypes(a.Type, b.Type, d == dialect.MySQL) ||
+			(ir.IsCollection(a.Type) || ir.IsCollection(b.Type)) && a.Type != b.Type {
 			pa.Issues = append(pa.Issues, Issue{
 				Code: CodeUnsupportedExpr, Severity: SeverityBlocking, Category: CategoryUnsupported,
-				Query: "pair", Feature: "COLLECTION",
-				Message: fmt.Sprintf("cannot compare unlike collection result types %s and %s", a.Type, b.Type),
+				Query: "pair", Feature: "PROJECTION",
+				Message: fmt.Sprintf("cannot compare output %d of type %s with %s", i+1, a.Type, b.Type),
 			})
 			return pa
 		}

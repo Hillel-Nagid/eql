@@ -1198,7 +1198,11 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		if mm.GetOp() == pg_query.MinMaxOp_IS_LEAST {
 			ufName = "least"
 		}
-		recordUF(&l.profile, ufName)
+		if exact := extremaType(args); exact != schema.TypeUnknown {
+			tp = exact
+		} else {
+			recordUF(&l.profile, ufName)
+		}
 		return &ir.FuncExpr{
 			Name:       ufName,
 			Args:       args,

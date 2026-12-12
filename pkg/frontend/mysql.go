@@ -1638,6 +1638,15 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 				return expr
 			}
 			retType := spec.ReturnType
+			if fn == "GREATEST" || fn == "LEAST" {
+				if len(args) < 2 {
+					l.addBlocking(CodeSyntaxError, CategorySyntax, fn, "expected at least two arguments", "")
+					return nil
+				}
+				if exact := extremaType(args); exact != schema.TypeUnknown {
+					return &ir.FuncExpr{Name: spec.CanonicalName, Args: args, Type: exact, StrictNull: true}
+				}
+			}
 			if (fn == "GREATEST" || fn == "LEAST") && len(args) > 0 && args[0].ExprType() != schema.TypeUnknown {
 				retType = args[0].ExprType()
 			}

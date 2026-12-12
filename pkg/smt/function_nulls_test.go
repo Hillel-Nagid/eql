@@ -13,6 +13,10 @@ func TestFunctionNullability(t *testing.T) {
 		first, second string
 		want          smt.Status
 	}{
+		{dialect.Postgres, `greatest(n,0)`, `CASE WHEN n>0 THEN n ELSE 0 END`, smt.StatusUnsat},
+		{dialect.Postgres, `least(n,5)`, `CASE WHEN n<5 THEN n ELSE 5 END`, smt.StatusUnsat},
+		{dialect.MySQL, `greatest(n,0)`, `IF(n<0,0,n)`, smt.StatusUnsat},
+		{dialect.MySQL, `least(n,5)`, `CASE WHEN n<5 THEN n ELSE 5 END`, smt.StatusSat},
 		{dialect.Postgres, `greatest(a,b) IS NULL`, `a IS NULL AND b IS NULL`, smt.StatusUnsat},
 		{dialect.Postgres, `least(a,b) IS NULL`, `false`, smt.StatusSat},
 		{dialect.MySQL, `least(a,b) IS NULL`, `a IS NULL OR b IS NULL`, smt.StatusUnsat},

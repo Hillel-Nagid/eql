@@ -65,3 +65,14 @@ func TestNoTableOnlyReplayOfParameters(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestSeparateSQLTypesWithTheSameSMTSort(t *testing.T) {
+	for _, d := range []dialect.Dialect{dialect.Postgres, dialect.MySQL} {
+		for _, a := range []string{"SELECT 'abc'", "SELECT DATE '1970-01-02'"} {
+			r := Check(t.Context(), Request{Dialect: d, DDL: "CREATE TABLE t(id int PRIMARY KEY)", Q1: a, Q2: "SELECT 1"})
+			if r.Verdict != VerdictUnsupported {
+				t.Fatalf("%s %s: %+v", d, a, r)
+			}
+		}
+	}
+}

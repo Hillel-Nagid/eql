@@ -2486,6 +2486,29 @@ func (e *encoder) evalFuncExpr(fn *ir.FuncExpr, row SymTuple) (SymVal, error) {
 }
 
 func (e *encoder) applyFuncExprVals(fn *ir.FuncExpr, args []SymVal) SymVal {
+	if (fn.Name == "greatest" || fn.Name == "least") && len(args) > 0 {
+		ordered := func(t schema.DataType) bool {
+			return t == schema.TypeInt || t == schema.TypeFloat || t == schema.TypeDate || t == schema.TypeTimestamp
+		}
+		result := nullValOfType(fn.Type)
+		for _, arg := range args {
+			if !ordered(fn.Type) || !ordered(arg.Type) && arg.IsNull != True {
+				return e.opaqueFunction(fn, args)
+			}
+			x := e.coerceType(arg, fn.Type)
+			take := e.lessThan(result, x)
+			if fn.Name == "least" {
+				take = e.lessThan(x, result)
+			}
+			result = e.bindVal("extreme", iteSymVal(And(Not(x.IsNull), Or(result.IsNull, take)), x, result))
+		}
+		if fn.StrictNull {
+			for _, arg := range args {
+				result.IsNull = Or(result.IsNull, arg.IsNull)
+			}
+		}
+		return result
+	}
 	if v, ok := e.textFunction(fn, args); ok {
 		return v
 	}

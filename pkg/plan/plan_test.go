@@ -108,6 +108,22 @@ func TestRequestValidation(t *testing.T) {
 	}
 }
 
+func TestScope(t *testing.T) {
+	for _, d := range []dialect.Dialect{dialect.Postgres, dialect.MySQL} {
+		if err := checkScope(d, "SELECT lower(v) FROM active.items", "active"); err != nil {
+			t.Fatalf("%s: %v", d, err)
+		}
+		for _, q := range []string{
+			"SELECT x FROM otherdb.items",
+			"SELECT x FROM (SELECT otherdb.lower(v) AS x FROM items) a",
+		} {
+			if err := checkScope(d, q, "active"); err == nil {
+				t.Errorf("%s accepted out-of-scope query %s", d, q)
+			}
+		}
+	}
+}
+
 func TestErrorsDoNotExposeValues(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

@@ -1,7 +1,6 @@
 package plan
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -100,6 +99,21 @@ func TestLive(t *testing.T) {
 					t.Errorf("expected q2 validation error for %s, got %v", invalid, err)
 				}
 			}
+			if tc.d == dialect.MySQL {
+				other := table + "_nontransactional"
+				if _, err := db.Exec("CREATE TABLE " + other + " (v INT) ENGINE=MEMORY"); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if _, err := db.Exec("DROP TABLE " + other); err != nil {
+						t.Error(err)
+					}
+				}()
+				r.Q2 = "SELECT v FROM " + other
+				if _, err := Run(t.Context(), r); err == nil || !strings.Contains(err.Error(), "InnoDB") {
+					t.Fatalf("expected snapshot guard, got %v", err)
+				}
+			}
 			tx, _, err := begin(t.Context(), db, r)
 			if err != nil {
 				t.Fatal(err)
@@ -116,7 +130,7 @@ func TestLive(t *testing.T) {
 			if err := tx.QueryRow(count).Scan(&n); err != nil || n != 256 {
 				t.Fatalf("snapshot changed: %d, %v", n, err)
 			}
-			if _, err := tx.ExecContext(context.Background(), "INSERT INTO "+table+" VALUES (258,0)"); err == nil {
+			if _, err := tx.ExecContext(t.Context(), "INSERT INTO "+table+" VALUES (258,0)"); err == nil {
 				t.Fatal("plan transaction permitted writes")
 			}
 		})

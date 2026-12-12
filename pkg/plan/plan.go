@@ -166,10 +166,19 @@ func Run(ctx context.Context, r Request) (Result, error) {
 		return Result{}, err
 	}
 	defer db.Close()
-	s, _, err := schema.IntrospectSQLDB(ctx, db, r.Dialect, "")
+	schemaSQL := "SELECT current_schema()"
+	if r.Dialect == dialect.MySQL {
+		schemaSQL = "SELECT DATABASE()"
+	}
+	var namespace string
+	if err := db.QueryRowContext(ctx, schemaSQL).Scan(&namespace); err != nil {
+		return Result{}, dbError(ctx, "determine active schema", err)
+	}
+	s, _, err := schema.IntrospectSQLDB(ctx, db, r.Dialect, namespace)
 	if err != nil {
 		return Result{}, dbError(ctx, "introspect schema", err)
 	}
+	tables := make(map[string]bool)
 	for i, input := range []string{r.Q1, r.Q2} {
 		id := fmt.Sprintf("q%d", i+1)
 		a := frontend.AnalyzeSingle(r.Dialect, id, input, s)
@@ -181,12 +190,21 @@ func Run(ctx context.Context, r Request) (Result, error) {
 		if a.IR == nil {
 			return Result{}, fmt.Errorf("%s: expected a supported read-only SELECT", id)
 		}
+		if err := checkScope(r.Dialect, qs[i].sql, namespace); err != nil {
+			return Result{}, fmt.Errorf("%s: %w", id, err)
+		}
+		for _, table := range a.Profile.TablesReferenced {
+			tables[table] = true
+		}
 	}
 	tx, version, err := begin(ctx, db, r)
 	if err != nil {
 		return Result{}, err
 	}
 	defer tx.Rollback()
+	if err := checkSnapshot(ctx, tx, r.Dialect, namespace, tables); err != nil {
+		return Result{}, err
+	}
 	res := Result{
 		Dialect: r.Dialect, ServerVersion: version, Analyze: r.Analyze,
 		Snapshot: "read_only_repeatable_read", Thresholds: r.Thresholds,

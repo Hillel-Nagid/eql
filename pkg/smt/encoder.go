@@ -95,7 +95,8 @@ type VerifyOutcome struct {
 
 // Engine executes VeriEQL bounded equivalence verification using Z3.
 type Engine struct {
-	Solver *Solver
+	Solver   *Solver
+	sessions map[int]*session
 }
 
 func NewEngine(z3Binary string) *Engine {
@@ -152,7 +153,7 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 				}
 			}
 		}
-		res := eng.Solver.Solve(ctx, enc.sc.Render(nil), req.Timeout)
+		res := eng.solve(ctx, enc.sc, nil, req.Bound, req.Timeout)
 		return VerifyOutcome{Bound: req.Bound, Status: res.Status, Elapsed: res.Elapsed, EncodingCost: plan.cost}
 	}
 
@@ -193,8 +194,7 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 	}
 	evalVars = append(evalVars, enc.trace.vars...)
 
-	scriptStr := enc.sc.Render(evalVars)
-	res := eng.Solver.Solve(ctx, scriptStr, req.Timeout)
+	res := eng.solve(ctx, enc.sc, evalVars, req.Bound, req.Timeout)
 	if res.Status == StatusSat && enc.tieVar != "" && res.Values[enc.tieVar].BoolVal {
 		// An ordering tie with unequal payloads is not a counterexample.
 		// Try to find a deterministic witness before returning inconclusive.
@@ -206,7 +206,7 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 				return VerifyOutcome{Bound: req.Bound, Status: StatusTimeout, Elapsed: res.Elapsed}
 			}
 		}
-		again := eng.Solver.Solve(ctx, enc.sc.Render(evalVars), remaining)
+		again := eng.solve(ctx, enc.sc, evalVars, req.Bound, remaining)
 		again.Elapsed += res.Elapsed
 		res = again
 		if res.Status == StatusUnsat {

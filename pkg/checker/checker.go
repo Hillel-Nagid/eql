@@ -241,7 +241,10 @@ func Check(ctx context.Context, req Request) (res Result) {
 
 	// 5. Incremental bounded SMT verification: N = 1 .. effectiveBound.
 	res.Method = "bounded_smt"
-	eng := smt.NewEngine(req.Z3Binary)
+	eng := req.engine
+	if eng == nil {
+		eng = smt.NewEngine(req.Z3Binary)
+	}
 	if len(req.TableBounds) > 0 {
 		res.TableBounds = make(map[string]int)
 		for name, cap := range req.TableBounds {

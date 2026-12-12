@@ -68,6 +68,7 @@ type Request struct {
 	SymbolicNow            bool                 `json:"symbolic_now,omitempty"`
 	TimeZone               string               `json:"time_zone,omitempty"`
 	activation             *Condition
+	engine                 *smt.Engine
 }
 
 // BoundTiming records solver performance at a single cardinality bound.

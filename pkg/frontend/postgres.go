@@ -23,6 +23,7 @@ type pgLowerer struct {
 	namedWindows map[string]*pg_query.WindowDef
 	paramMeta    map[int]ParamMeta
 	params       []*ir.ParamRef
+	rowTables    map[*Scope]*schema.Table
 }
 
 func analyzePostgres(queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
@@ -289,6 +290,14 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 	sc.Attrs = fromQ.OutputAttrs()
+	if scan, ok := fromQ.(*ir.Scan); ok {
+		if _, cte := sc.CTEs[scan.Table]; !cte {
+			if l.rowTables == nil {
+				l.rowTables = make(map[*Scope]*schema.Table)
+			}
+			l.rowTables[sc], _ = sc.Schema.TableByName(scan.Table)
+		}
+	}
 	for _, a := range sc.Attrs {
 		if a.Type == schema.TypeTimestamp {
 			l.profile.HasTimestampColumn = true
@@ -1262,6 +1271,13 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		if arg == nil {
 			return nil
 		}
+		if strings.EqualFold(rawType, "jsonb") && len(tc.GetTypeName().GetArrayBounds()) == 0 {
+			if doc := jsonLiteral(arg); doc != nil {
+				return doc
+			}
+			recordUF(&l.profile, "jsonb_cast")
+			return jsonCall("jsonb_cast", arg)
+		}
 		if lit, ok := arg.(*ir.Literal); ok && lit.Type == schema.TypeString && !lit.IsNull &&
 			(targetType == schema.TypeFloat || targetType == schema.TypeInt) {
 			text := strings.TrimSpace(lit.StrVal)
@@ -1631,6 +1647,12 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			}
 		case "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&":
 			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+			if left != nil && (opName == "#>" || opName == "#>>") {
+				if path, ok := pgJSONPath(ae.GetRexpr()); ok {
+					recordUF(&l.profile, "json_path")
+					return jsonPath(left, path, opName == "#>>")
+				}
+			}
 			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
 			if left == nil || right == nil {
 				return nil
@@ -1693,6 +1715,10 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 		case "+":
 			return &ir.BinaryExpr{Op: ir.BinAdd, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
 		case "-":
+			if l.isJSONB(left, sc) {
+				recordUF(&l.profile, "jsonb_delete")
+				return jsonDelete(left, right)
+			}
 			return &ir.BinaryExpr{Op: ir.BinSub, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
 		case "*":
 			return &ir.BinaryExpr{Op: ir.BinMul, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
@@ -1955,6 +1981,12 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 			return nil
 		}
 		if spec, ok := lookupDeterministicUF(dialect.Postgres, fn); ok {
+			if fn == "TO_JSONB" && len(fc.GetArgs()) == 1 {
+				if obj := l.jsonRow(fc.GetArgs()[0], sc); obj != nil {
+					recordUF(&l.profile, "to_jsonb")
+					return obj
+				}
+			}
 			var args []ir.Expr
 			for _, a := range fc.GetArgs() {
 				ex := l.lowerExpr(a, sc, allowAgg)
@@ -1975,6 +2007,9 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 				retType = args[0].ExprType()
 			}
 			recordUF(&l.profile, spec.CanonicalName)
+			if ex := normalizeJSONCall(spec.CanonicalName, args); ex != nil {
+				return ex
+			}
 			return &ir.FuncExpr{
 				Name:       spec.CanonicalName,
 				Args:       args,

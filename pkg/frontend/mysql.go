@@ -1642,6 +1642,9 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 				retType = args[0].ExprType()
 			}
 			recordUF(&l.profile, spec.CanonicalName)
+			if ex := normalizeMySQLJSONCall(spec.CanonicalName, args); ex != nil {
+				return ex
+			}
 			return &ir.FuncExpr{
 				Name:       spec.CanonicalName,
 				Args:       args,

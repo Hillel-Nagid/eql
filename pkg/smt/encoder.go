@@ -29,6 +29,7 @@ type SymVal struct {
 	CaseSensitive   bool   // effective case sensitivity for TypeString
 	ExplicitCase    bool   // true when CaseSensitive comes from a schema column/collation rather than a bare literal
 	ExplicitCollate bool   // expression-level COLLATE takes precedence over column defaults
+	json            *jsonShape
 }
 
 // SymArray models a bounded symbolic SQL array parameter (e.g. $1::uuid[] or sqlc.slice).
@@ -594,6 +595,9 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 				Collation:     c.Collation,
 				CaseSensitive: c.IsCaseSensitive(e.req.Dialect),
 				ExplicitCase:  c.Type == schema.TypeString,
+			}
+			if strings.EqualFold(c.RawType, "jsonb") || strings.EqualFold(c.RawType, "json") {
+				cols[j].json = &jsonShape{}
 			}
 
 			// Canonicalize deleted rows and NULL values to eliminate redundant Z3 search states.
@@ -2389,6 +2393,13 @@ func (e *encoder) applyFuncExprVals(fn *ir.FuncExpr, args []SymVal) SymVal {
 	if v, ok := e.applyTemporalFunc(fn, args); ok {
 		return v
 	}
+	if v, ok := e.jsonFunction(fn, args); ok {
+		return v
+	}
+	return e.opaqueFunction(fn, args)
+}
+
+func (e *encoder) opaqueFunction(fn *ir.FuncExpr, args []SymVal) SymVal {
 	retType := fn.Type
 	if retType == schema.TypeUnknown {
 		retType = schema.TypeString
@@ -2407,7 +2418,7 @@ func (e *encoder) applyFuncExprVals(fn *ir.FuncExpr, args []SymVal) SymVal {
 		argSorts = append(argSorts, SortBool, a.Val.Sort)
 		argTerms = append(argTerms, a.IsNull, Ite(a.IsNull, defaultZeroForSort(a.Val.Sort), a.Val))
 		nulls[i] = a.IsNull
-		fmt.Fprintf(&sig, "_%s_%x_%x_%t", a.Val.Sort, a.Type, a.Collation, a.CaseSensitive)
+		fmt.Fprintf(&sig, "_%s_%x_%x_%t_%t", a.Val.Sort, a.Type, a.Collation, a.CaseSensitive, a.json != nil)
 	}
 	ufName := sig.String()
 	e.sc.DeclareFun(ufName, argSorts, retSort)

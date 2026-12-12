@@ -359,6 +359,14 @@ func (p *encodingPlan) expr(ex ir.Expr, calls, groupSize int64) {
 		p.charge(calls, p.query(n.Subquery, calls))
 	case *ir.AggExpr:
 		p.charge(calls, groupSize)
+		if ir.IsCollection(n.Type) {
+			p.closed = false
+			p.charge(calls, groupSize, groupSize, int64(1+len(n.OrderBy)))
+			p.expr(n.Filter, product(calls, groupSize), groupSize)
+			for _, key := range n.OrderBy {
+				p.expr(key.Expr, product(calls, groupSize), groupSize)
+			}
+		}
 		if n.Distinct {
 			p.charge(calls, groupSize, groupSize)
 		}
@@ -367,7 +375,7 @@ func (p *encodingPlan) expr(ex ir.Expr, calls, groupSize int64) {
 		p.closed = false
 		child(n.Default)
 		p.charge(calls, groupSize, int64(1+len(n.PartitionBy)+len(n.OrderBy)))
-		if n.Func == ir.WinDenseRank || n.Distinct {
+		if n.Func == ir.WinDenseRank || n.Distinct || ir.IsCollection(n.Type) {
 			p.charge(calls, groupSize, groupSize)
 		}
 		for _, k := range n.PartitionBy {

@@ -27,7 +27,7 @@ func TestRefinementMatchesParameters(t *testing.T) {
 			t.Fatal(pa.Issues)
 		}
 		eng := smt.NewEngine("")
-		req := smt.VerifyRequest{Dialect: dialect.Postgres, Schema: s, Q1: pa.Q1.IR, Q2: pa.Q2.IR, Bound: 1, Timeout: 5 * time.Second}
+		req := smt.VerifyRequest{Dialect: dialect.Postgres, Schema: s, Q1: pa.Q1.IR, Q2: pa.Q2.IR, Bound: 1, ArrayBound: 1, Timeout: 5 * time.Second}
 		var prev *smt.Counterexample
 		for range 2 {
 			out := eng.VerifyAtBound(context.Background(), req)

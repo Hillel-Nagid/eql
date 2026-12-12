@@ -412,6 +412,12 @@ type ParameterInput struct {
 // InferParams infers types separately so a rewrite cannot narrow the original
 // parameter domain (including nullability, integer width, or collation).
 func InferParams(q ir.Query) map[string]*ParameterInput {
+	info, _ := inferParams(q)
+	return info
+}
+
+func inferParams(q ir.Query) (map[string]*ParameterInput, error) {
+	var arrayErr error
 	info := make(map[string]*ParameterInput)
 	record := func(name string, tp schema.DataType, bw, prec, scale int, coll string, unsigned bool) {
 		key := strings.ToLower(name)
@@ -422,6 +428,8 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 		}
 		if pi.Type == schema.TypeUnknown && tp != schema.TypeUnknown {
 			pi.Type = tp
+		} else if tp != schema.TypeUnknown && pi.Type != tp && pi.IsArray {
+			pi.incompatible = true
 		}
 		if pi.BitWidth == 0 && bw > 0 {
 			pi.BitWidth, pi.Unsigned = bw, unsigned
@@ -671,7 +679,7 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 	}
 
 	collectQuery(q)
-	return info
+	return info, arrayErr
 }
 
 // applyParams binds local placeholders to the supplied source parameters. It
@@ -840,7 +848,14 @@ func applyParams(q ir.Query, info map[string]*ParameterInput) {
 type ParameterBinder func(source, rewrite map[string]*ParameterInput) error
 
 func unifyParamTypes(q1, q2 ir.Query, bind ParameterBinder) error {
-	source, rewrite := InferParams(q1), InferParams(q2)
+	source, err := inferParams(q1)
+	if err != nil {
+		return err
+	}
+	rewrite, err := inferParams(q2)
+	if err != nil {
+		return err
+	}
 	for _, params := range []map[string]*ParameterInput{source, rewrite} {
 		for name, p := range params {
 			if p.incompatible || p.IsArray && p.usedAsScalar {

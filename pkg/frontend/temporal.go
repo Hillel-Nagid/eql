@@ -139,6 +139,11 @@ func mysqlShift(fn string, args []ir.Expr) ir.Expr {
 	}
 	u, unitOK := unit.(*ir.Literal)
 	amount, amountOK := args[1].(*ir.Literal)
+	if neg, ok := args[1].(*ir.UnaryExpr); ok && neg.Op == ir.UnaryNeg {
+		if lit, ok := neg.Arg.(*ir.Literal); ok && !lit.IsNull && lit.Type == schema.TypeInt && lit.Exact == "" && lit.IntVal >= 0 {
+			amount, amountOK = &ir.Literal{Type: schema.TypeInt, IntVal: -lit.IntVal}, true
+		}
+	}
 	if !unitOK || !amountOK || amount.Type != schema.TypeInt || amount.IsNull {
 		return nil
 	}

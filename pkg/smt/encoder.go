@@ -1724,39 +1724,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return acc, nil
 
 	case *ir.InSubqueryExpr:
-		lhs := make([]SymVal, len(n.Exprs))
-		for i, ex := range n.Exprs {
-			v, err := e.evalExpr(ex, row)
-			if err != nil {
-				return SymVal{}, err
-			}
-			lhs[i] = v
-		}
-		e.outerRows = append(e.outerRows, row)
-		sub, err := e.evalQuery(n.Subquery)
-		e.outerRows = e.outerRows[:len(e.outerRows)-1]
-		if err != nil {
-			return SymVal{}, err
-		}
-		// Exact SQL 3VL IN (SELECT ...) semantics:
-		// TRUE if some active subquery row equals lhs (all cols non-null & equal);
-		// UNKNOWN if no active row equals lhs, and at least one active row yields UNKNOWN comparison;
-		// FALSE otherwise (including when subquery is empty!).
-		acc := SymVal{IsNull: False, Val: False, Type: schema.TypeBool}
-		for _, srow := range sub.Rows {
-			rowMatch := SymVal{IsNull: False, Val: True, Type: schema.TypeBool}
-			for c := range lhs {
-				cmp := e.applyBinary(ir.BinEq, lhs[c], srow.Cols[c], schema.TypeBool)
-				rowMatch = e.applyBinary(ir.BinAnd, rowMatch, cmp, schema.TypeBool)
-			}
-			// If srow is deleted, it contributes FALSE (no match, no UNKNOWN).
-			activeMatch := iteSymVal(Not(srow.Del), rowMatch, SymVal{IsNull: False, Val: False, Type: schema.TypeBool})
-			acc = e.applyBinary(ir.BinOr, acc, activeMatch, schema.TypeBool)
-		}
-		if n.Not {
-			acc = e.applyUnary(ir.UnaryNot, acc, schema.TypeBool)
-		}
-		return acc, nil
+		return e.evalSubqueryComparison(n, row, func(arg ir.Expr) (SymVal, error) {
+			return e.evalExpr(arg, row)
+		})
 
 	case *ir.ExistsExpr:
 		e.outerRows = append(e.outerRows, row)

@@ -468,10 +468,14 @@ type InListExpr struct {
 func (*InListExpr) isExpr()                 {}
 func (*InListExpr) ExprType() schema.DataType { return schema.TypeBool }
 
-// InSubqueryExpr represents `Exprs [NOT] IN (Subquery)` (uncorrelated).
+// InSubqueryExpr represents a scalar or row comparison against a subquery.
+// IN is equality ANY, NOT IN negates the complete three-valued result.
 type InSubqueryExpr struct {
 	Exprs    []Expr // supports single column or row-value tuple (a, b) IN (SELECT x, y ...)
 	Subquery Query
+	Op       BinaryOp // defaults to equality for IN
+	All      bool     // ALL, rather than ANY/SOME
+	Single   bool     // single-row comparison: empty RHS yields UNKNOWN
 	Not      bool
 }
 
@@ -840,11 +844,7 @@ func writeExpr(b *strings.Builder, e Expr) {
 		}
 		b.WriteString("])")
 	case *InSubqueryExpr:
-		if n.Not {
-			b.WriteString("NOT_IN_Q(")
-		} else {
-			b.WriteString("IN_Q(")
-		}
+		fmt.Fprintf(b, "SUBCMP(%q,all=%t,single=%t,not=%t,", n.Op, n.All, n.Single, n.Not)
 		for i, ex := range n.Exprs {
 			if i > 0 {
 				b.WriteString(",")

@@ -986,6 +986,16 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return &ir.UnaryExpr{Op: op, Arg: arg, Type: schema.TypeBool}
 
 	case *ast.BinaryOperationExpr:
+		if op := mysqlComparison(n.Op); op != "" {
+			left := l.operands(n.L, sc, allowAgg)
+			if sub, ok := unwrapMySQL(n.R).(*ast.SubqueryExpr); ok && len(left) > 1 {
+				l.profile.HasSubqueries = true
+				return compareSubquery(l, &ir.InSubqueryExpr{
+					Exprs: left, Subquery: l.lowerSubquery(sub, sc), Op: op, Single: true,
+				})
+			}
+			return compareRows(l, op, left, l.operands(n.R, sc, allowAgg))
+		}
 		left := l.lowerExpr(n.L, sc, allowAgg)
 		right := l.lowerExpr(n.R, sc, allowAgg)
 		if left == nil || right == nil {
@@ -1009,6 +1019,10 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return and
 
 	case *ast.PatternInExpr:
+		args := l.operands(n.Expr, sc, allowAgg)
+		if len(args) == 0 {
+			return nil
+		}
 		if n.Sel != nil {
 			l.profile.HasSubqueries = true
 			subNode, ok := n.Sel.(*ast.SubqueryExpr)
@@ -1016,37 +1030,14 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "IN", "unsupported IN subquery", "")
 				return nil
 			}
-			var lhsExprs []ir.Expr
-			if row, ok := n.Expr.(*ast.RowExpr); ok {
-				for _, re := range row.Values {
-					ex := l.lowerExpr(re, sc, allowAgg)
-					if ex == nil {
-						return nil
-					}
-					lhsExprs = append(lhsExprs, ex)
-				}
-			} else {
-				ex := l.lowerExpr(n.Expr, sc, allowAgg)
-				if ex == nil {
-					return nil
-				}
-				lhsExprs = []ir.Expr{ex}
-			}
-			subQ := l.lowerSubquery(subNode, sc)
-			if subQ == nil {
-				return nil
-			}
-			if len(subQ.OutputAttrs()) != len(lhsExprs) {
-				l.addBlocking(CodeSubqueryMultiColumn, CategorySchema, "IN",
-					fmt.Sprintf("IN subquery returns %d columns, expected %d", len(subQ.OutputAttrs()), len(lhsExprs)), "")
-				return nil
-			}
-			return &ir.InSubqueryExpr{Exprs: lhsExprs, Subquery: subQ, Not: n.Not}
+			return compareSubquery(l, &ir.InSubqueryExpr{
+				Exprs: args, Subquery: l.lowerSubquery(subNode, sc), Op: ir.BinEq, Not: n.Not,
+			})
 		}
-		lhs := l.lowerExpr(n.Expr, sc, allowAgg)
-		if lhs == nil {
-			return nil
+		if len(args) > 1 {
+			return rowInList(l, args, n.List, n.Not, sc, allowAgg, l.operands)
 		}
+		lhs := args[0]
 		var list []ir.Expr
 		for _, item := range n.List {
 			ex := l.lowerExpr(item, sc, allowAgg)
@@ -1111,10 +1102,16 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return &ir.ScalarSubqueryExpr{Subquery: subQ, Type: subQ.OutputAttrs()[0].Type}
 
 	case *ast.CompareSubqueryExpr:
-		l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, "ANY/ALL/SOME",
-			"quantified subquery comparisons (ANY/ALL/SOME) are not supported",
-			"rewrite `x = ANY (SELECT ...)` to `x IN (SELECT ...)`, or use MIN/MAX aggregation")
-		return nil
+		l.profile.HasSubqueries = true
+		sub, ok := unwrapMySQL(n.R).(*ast.SubqueryExpr)
+		if !ok {
+			l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, "ANY/ALL/SOME", "expected a subquery", "")
+			return nil
+		}
+		return compareSubquery(l, &ir.InSubqueryExpr{
+			Exprs: l.operands(n.L, sc, allowAgg), Subquery: l.lowerSubquery(sub, sc),
+			Op: mysqlComparison(n.Op), All: n.All,
+		})
 
 	case *ast.PatternLikeOrIlikeExpr:
 		lhs := l.lowerExpr(n.Expr, sc, allowAgg)
@@ -1282,23 +1279,6 @@ func (l *mysqlLowerer) lowerMySQLBinaryOp(op opcode.Op, left, right ir.Expr) ir.
 		return &ir.BinaryExpr{Op: ir.BinIntDiv, Left: left, Right: right, Type: schema.TypeInt}
 	case opcode.Mod:
 		return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: schema.TypeInt}
-	case opcode.EQ:
-		l.checkStringEq(left, right)
-		return &ir.BinaryExpr{Op: ir.BinEq, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.NE:
-		l.checkStringEq(left, right)
-		return &ir.BinaryExpr{Op: ir.BinNeq, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.NullEQ:
-		l.checkStringEq(left, right)
-		return &ir.BinaryExpr{Op: ir.BinNullSafeEq, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.LT:
-		return &ir.BinaryExpr{Op: ir.BinLt, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.LE:
-		return &ir.BinaryExpr{Op: ir.BinLte, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.GT:
-		return &ir.BinaryExpr{Op: ir.BinGt, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.GE:
-		return &ir.BinaryExpr{Op: ir.BinGte, Left: left, Right: right, Type: schema.TypeBool}
 	case opcode.LogicAnd:
 		return &ir.BinaryExpr{Op: ir.BinAnd, Left: left, Right: right, Type: schema.TypeBool}
 	case opcode.LogicOr:

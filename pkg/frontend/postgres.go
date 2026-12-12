@@ -1321,27 +1321,14 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			return nil
 		}
 		isAll := ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_OP_ALL
-		var binOp ir.BinaryOp
-		switch opName {
-		case "=":
-			binOp = ir.BinEq
-		case "<>", "!=":
-			binOp = ir.BinNeq
-		case "<":
-			binOp = ir.BinLt
-		case "<=":
-			binOp = ir.BinLte
-		case ">":
-			binOp = ir.BinGt
-		case ">=":
-			binOp = ir.BinGte
-		default:
+		binOp := pgComparison(opName)
+		if binOp == "" {
 			l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, opName+" ANY/ALL",
 				fmt.Sprintf("quantified array operator %q is not supported", opName), "")
 			return nil
 		}
 		// Literal ARRAY[a, b, c]
-		if arr := ae.GetRexpr().GetArrayExpr(); arr != nil {
+		if arr := ae.GetRexpr().GetAArrayExpr(); arr != nil {
 			var elems []ir.Expr
 			for _, el := range arr.GetElements() {
 				ex := l.lowerExpr(el, sc, allowAgg)
@@ -1407,26 +1394,24 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 		return &ir.NullIfExpr{Left: left, Right: right, Type: left.ExprType()}
 
 	case pg_query.A_Expr_Kind_AEXPR_DISTINCT, pg_query.A_Expr_Kind_AEXPR_NOT_DISTINCT:
-		left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
-		right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
-		if left == nil || right == nil {
-			return nil
-		}
-		l.checkStringEq(left, right)
 		op := ir.BinIsDistinctFrom
 		if ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_NOT_DISTINCT {
 			op = ir.BinNullSafeEq
 		}
-		return &ir.BinaryExpr{Op: op, Left: left, Right: right, Type: schema.TypeBool}
+		return compareRows(l, op, l.operands(ae.GetLexpr(), sc, allowAgg), l.operands(ae.GetRexpr(), sc, allowAgg))
 
 	case pg_query.A_Expr_Kind_AEXPR_IN:
-		lhs := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
-		if lhs == nil {
-			return nil
-		}
 		lst := ae.GetRexpr().GetList()
 		if lst == nil {
 			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "IN", "unsupported IN list expression", "")
+			return nil
+		}
+		if ae.GetLexpr().GetRowExpr() != nil {
+			args := l.operands(ae.GetLexpr(), sc, allowAgg)
+			return rowInList(l, args, lst.GetItems(), opName == "<>", sc, allowAgg, l.operands)
+		}
+		lhs := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+		if lhs == nil {
 			return nil
 		}
 		var items []ir.Expr
@@ -1512,6 +1497,17 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 					fmt.Sprintf("unsupported PostgreSQL unary operator %q", opName), "")
 				return nil
 			}
+		}
+
+		if op := pgComparison(opName); op != "" {
+			left := l.operands(ae.GetLexpr(), sc, allowAgg)
+			if sl := ae.GetRexpr().GetSubLink(); len(left) > 1 && sl.GetSubLinkType() == pg_query.SubLinkType_EXPR_SUBLINK && sl.GetSubselect().GetSelectStmt() != nil {
+				l.profile.HasSubqueries = true
+				return compareSubquery(l, &ir.InSubqueryExpr{
+					Exprs: left, Subquery: l.lowerSelect(sl.GetSubselect().GetSelectStmt(), sc), Op: op, Single: true,
+				})
+			}
+			return compareRows(l, op, left, l.operands(ae.GetRexpr(), sc, allowAgg))
 		}
 
 		// Regex, string concat, and JSON/JSONB operators -> sound Uninterpreted Functions.
@@ -1612,20 +1608,6 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			return &ir.BinaryExpr{Op: ir.BinDiv, Left: left, Right: right, Type: tp}
 		case "%":
 			return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: schema.TypeInt}
-		case "=":
-			l.checkStringEq(left, right)
-			return &ir.BinaryExpr{Op: ir.BinEq, Left: left, Right: right, Type: schema.TypeBool}
-		case "<>", "!=":
-			l.checkStringEq(left, right)
-			return &ir.BinaryExpr{Op: ir.BinNeq, Left: left, Right: right, Type: schema.TypeBool}
-		case "<":
-			return &ir.BinaryExpr{Op: ir.BinLt, Left: left, Right: right, Type: schema.TypeBool}
-		case "<=":
-			return &ir.BinaryExpr{Op: ir.BinLte, Left: left, Right: right, Type: schema.TypeBool}
-		case ">":
-			return &ir.BinaryExpr{Op: ir.BinGt, Left: left, Right: right, Type: schema.TypeBool}
-		case ">=":
-			return &ir.BinaryExpr{Op: ir.BinGte, Left: left, Right: right, Type: schema.TypeBool}
 		default:
 			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, opName,
 				fmt.Sprintf("unsupported PostgreSQL binary operator %q", opName), "")
@@ -1913,42 +1895,16 @@ func (l *pgLowerer) lowerPGSubLink(sl *pg_query.SubLink, sc *Scope, allowAgg boo
 	case pg_query.SubLinkType_EXISTS_SUBLINK:
 		return &ir.ExistsExpr{Subquery: subQ, Not: false}
 
-	case pg_query.SubLinkType_ANY_SUBLINK:
+	case pg_query.SubLinkType_ANY_SUBLINK, pg_query.SubLinkType_ALL_SUBLINK, pg_query.SubLinkType_ROWCOMPARE_SUBLINK:
 		opName := strings.Join(pgExtractStrings(sl.GetOperName()), "")
-		if opName != "" && opName != "=" {
-			l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, opName+" ANY",
-				fmt.Sprintf("quantified comparison `%s ANY (SELECT ...)` is not supported", opName),
-				"rewrite using MIN/MAX scalar subquery or IN")
-			return nil
+		if opName == "" && sl.GetSubLinkType() == pg_query.SubLinkType_ANY_SUBLINK {
+			opName = "=" // IN
 		}
-		var lhsExprs []ir.Expr
-		if row := sl.GetTestexpr().GetRowExpr(); row != nil {
-			for _, re := range row.GetArgs() {
-				ex := l.lowerExpr(re, sc, allowAgg)
-				if ex == nil {
-					return nil
-				}
-				lhsExprs = append(lhsExprs, ex)
-			}
-		} else {
-			ex := l.lowerExpr(sl.GetTestexpr(), sc, allowAgg)
-			if ex == nil {
-				return nil
-			}
-			lhsExprs = []ir.Expr{ex}
-		}
-		if len(subQ.OutputAttrs()) != len(lhsExprs) {
-			l.addBlocking(CodeSubqueryMultiColumn, CategorySchema, "IN",
-				fmt.Sprintf("IN subquery returns %d columns, expected %d", len(subQ.OutputAttrs()), len(lhsExprs)), "")
-			return nil
-		}
-		return &ir.InSubqueryExpr{Exprs: lhsExprs, Subquery: subQ, Not: false}
-
-	case pg_query.SubLinkType_ALL_SUBLINK:
-		l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, "ALL (subquery)",
-			"quantified `ALL (SELECT ...)` subqueries are not supported",
-			"rewrite `x <> ALL (SELECT ...)` to `x NOT IN (SELECT ...)` or use MIN/MAX")
-		return nil
+		return compareSubquery(l, &ir.InSubqueryExpr{
+			Exprs: l.operands(sl.GetTestexpr(), sc, allowAgg), Subquery: subQ, Op: pgComparison(opName),
+			All:    sl.GetSubLinkType() == pg_query.SubLinkType_ALL_SUBLINK,
+			Single: sl.GetSubLinkType() == pg_query.SubLinkType_ROWCOMPARE_SUBLINK,
+		})
 
 	case pg_query.SubLinkType_EXPR_SUBLINK:
 		if len(subQ.OutputAttrs()) != 1 {

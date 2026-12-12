@@ -26,14 +26,15 @@ func TestPaginationMultiPage(t *testing.T) {
 	skipIfNoZ3(t)
 	req := samplePagination()
 	res := CheckPagination(context.Background(), req)
-	if res.Verdict != VerdictEquivalentBounded || len(res.Pages) != 3 || res.VerifiedBound != 3 || res.Semantics != "list" {
+	if res.Verdict != VerdictEquivalentBounded || res.NextAction == ActionAcceptRewrite ||
+		len(res.Pages) != 3 || res.VerifiedBound != 3 || res.Semantics != "list" {
 		t.Fatalf("expected three verified pages, got %+v", res)
 	}
 	// A first-row cursor cannot have any predecessor; only page three can
 	// expose this erroneous predicate returning an already-emitted row.
 	req.QKeyset = `SELECT id, score FROM posts WHERE id <> $1 ORDER BY id`
 	res = CheckPagination(context.Background(), req)
-	if res.Verdict != VerdictNotEquivalent || res.FailingPage != 3 || !res.Duplicate || len(res.PreviousRows) != 2 {
+	if res.Verdict != VerdictNotEquivalent || res.FailingPage != 3 || !res.Duplicate || !res.CursorRegressed || len(res.PreviousRows) != 2 {
 		t.Fatalf("expected an earlier duplicate only on page 3, got %+v", res)
 	}
 	if res.Cursor[0] != res.PreviousRows[1][0] || !slices.Equal(res.Counterexample.Q2Result.Rows[0], res.PreviousRows[0]) {
@@ -90,8 +91,13 @@ func TestPaginationOrdering(t *testing.T) {
 	req.MaxBound = 4
 	req.QKeyset = `SELECT id, score FROM posts WHERE id > $1 ORDER BY id DESC`
 	res = CheckPagination(context.Background(), req)
-	if res.Verdict != VerdictNotEquivalent || res.FailingPage != 2 || res.Gap || res.Duplicate {
+	if res.Verdict != VerdictNotEquivalent || res.FailingPage != 2 || res.Gap || res.Duplicate || !res.OrderMismatch {
 		t.Fatalf("expected pure ordering mismatch, got %+v", res)
+	}
+	req.QKeyset = `SELECT id, score+1 AS score FROM posts WHERE id > $1 ORDER BY id`
+	res = CheckPagination(context.Background(), req)
+	if res.Verdict != VerdictNotEquivalent || res.Gap || res.Duplicate || res.OrderMismatch {
+		t.Fatalf("wrong payload, not a gap or a duplicate: %+v", res)
 	}
 }
 
@@ -158,6 +164,7 @@ func TestPaginationRejectsUnsoundInputs(t *testing.T) {
 		{"missing tie-breaker", func(r *PaginationRequest) { r.QOffset = `SELECT id, score FROM posts ORDER BY score` }, frontend.CodeOrderByTiesCaveat},
 		{"nullable unique", func(r *PaginationRequest) { r.DDL = `CREATE TABLE posts (id INT UNIQUE, score INT);` }, frontend.CodeOrderByTiesCaveat},
 		{"missing cursor column", func(r *PaginationRequest) { r.CursorColumns = []string{"unknown"} }, "INVALID_CURSOR"},
+		{"misspelled cursor", func(r *PaginationRequest) { r.CursorParams = []string{":other"} }, "INVALID_CURSOR"},
 		{"reused param", func(r *PaginationRequest) {
 			r.QOffset = `SELECT id, score FROM posts WHERE score = $1 ORDER BY id`
 		}, "INVALID_CURSOR"},

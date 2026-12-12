@@ -14,7 +14,7 @@ import (
 type pageQuery struct {
 	rows   ir.Query
 	order  []int
-	params map[string]bool
+	params map[string]*ir.ParamRef
 }
 
 func pageIssue(query string, code frontend.DiagnosticCode, category frontend.Category, message string) *frontend.Issue {
@@ -60,7 +60,7 @@ func parsePageQuery(id string, q ir.Query, s *schema.Schema, size int) (pageQuer
 		trim.Input = sort
 		page.rows = &trim
 	}
-	page.params = make(map[string]bool)
+	page.params = make(map[string]*ir.ParamRef)
 	input := project.Input
 	if filter, ok := input.(*ir.Filter); ok {
 		if !pageParams(filter.Pred, page.params) {
@@ -81,7 +81,7 @@ func parsePageQuery(id string, q ir.Query, s *schema.Schema, size int) (pageQuer
 		seen := make(map[string]bool)
 		for _, expr := range []ir.Expr{limit.CountExpr, limit.OffsetExpr} {
 			if p, ok := expr.(*ir.ParamRef); ok {
-				if seen[p.Name] || page.params[p.Name] {
+				if seen[p.Name] || page.params[p.Name] != nil {
 					return unsupported("LIMIT and OFFSET parameters must be dedicated to slicing")
 				}
 				seen[p.Name] = true
@@ -136,12 +136,12 @@ func parsePageQuery(id string, q ir.Query, s *schema.Schema, size int) (pageQuer
 
 // Check all parameter uses before replacing a LIMIT/OFFSET with a page slice.
 // Fail closed on expressions whose parameters or ordering we cannot track.
-func pageParams(e ir.Expr, params map[string]bool) bool {
+func pageParams(e ir.Expr, params map[string]*ir.ParamRef) bool {
 	switch n := e.(type) {
 	case *ir.Literal, *ir.ColRef:
 		return true
 	case *ir.ParamRef:
-		params[n.Name] = true
+		params[n.Name] = n
 		return !n.IsArray
 	case *ir.UnaryExpr:
 		return pageParams(n.Arg, params)
@@ -177,17 +177,18 @@ func bindPageCursor(req PaginationRequest, base, first, next pageQuery) ([]pageC
 	seen := make(map[string]bool)
 	var cursor []pageCursor
 	for i, name := range req.CursorColumns {
+		name = strings.TrimSpace(name)
 		param := fmt.Sprintf("$%d", i+1)
 		if len(req.CursorParams) != 0 {
 			param = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.CursorParams[i])), ":")
 		}
-		if param == "" || seen[param] || base.params[param] || first.params[param] {
+		if param == "" || seen[param] || base.params[param] != nil || first.params[param] != nil {
 			return invalid("cursor parameters must be distinct from each other and shared filters")
 		}
 		seen[param] = true
 		index := -1
 		for j, attr := range base.rows.OutputAttrs() {
-			if strings.EqualFold(attr.Name, strings.TrimSpace(name)) {
+			if strings.EqualFold(attr.Name, name) {
 				if index != -1 {
 					return invalid(fmt.Sprintf("ambiguous cursor column %q", name))
 				}
@@ -202,6 +203,19 @@ func bindPageCursor(req PaginationRequest, base, first, next pageQuery) ([]pageC
 			return invalid("cursor_columns must follow the reference ORDER BY")
 		}
 		cursor = append(cursor, pageCursor{index: index, param: param})
+	}
+	// Keep filter values fixed across pages. In particular, a typo in a
+	// cursor name must not accidentally turn it into a free SMT variable.
+	for _, q := range []pageQuery{first, next} {
+		for name, p := range q.params {
+			if seen[name] {
+				continue
+			}
+			shared := base.params[name]
+			if shared == nil || shared.Type != p.Type || shared.Nullable != p.Nullable {
+				return invalid(fmt.Sprintf("parameter %q must be a cursor or match a reference filter", name))
+			}
+		}
 	}
 	return cursor, nil
 }

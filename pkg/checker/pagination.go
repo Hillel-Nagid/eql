@@ -48,16 +48,18 @@ type PaginationPage struct {
 // contain just that page, while PreviousRows holds its already-verified prefix.
 type PaginationResult struct {
 	Result
-	PageSize      int              `json:"page_size"`
-	MaxPages      int              `json:"max_pages"`
-	Pages         []PaginationPage `json:"pages,omitempty"`
-	FailingPage   int              `json:"failing_page,omitempty"`
-	PreviousRows  [][]any          `json:"previous_rows,omitempty"`
-	Cursor        []any            `json:"cursor,omitempty"`
-	NextCursor    []any            `json:"next_cursor,omitempty"`
-	Gap           bool             `json:"gap,omitempty"`
-	Duplicate     bool             `json:"duplicate,omitempty"`
-	CursorStalled bool             `json:"cursor_stalled,omitempty"`
+	PageSize        int              `json:"page_size"`
+	MaxPages        int              `json:"max_pages"`
+	Pages           []PaginationPage `json:"pages,omitempty"`
+	FailingPage     int              `json:"failing_page,omitempty"`
+	PreviousRows    [][]any          `json:"previous_rows,omitempty"`
+	Cursor          []any            `json:"cursor,omitempty"`
+	NextCursor      []any            `json:"next_cursor,omitempty"`
+	Gap             bool             `json:"gap,omitempty"`
+	Duplicate       bool             `json:"duplicate,omitempty"`
+	CursorStalled   bool             `json:"cursor_stalled,omitempty"`
+	CursorRegressed bool             `json:"cursor_regressed,omitempty"`
+	OrderMismatch   bool             `json:"order_mismatch,omitempty"`
 }
 
 func (r *PaginationResult) block(issue *frontend.Issue) {
@@ -106,14 +108,27 @@ func CheckPagination(ctx context.Context, req PaginationRequest) (res Pagination
 		res.EffectiveBound = max(req.MaxBound, min(req.AutoBoundCap, res.RecommendedMinBound))
 		res.AutoBumpedBound = res.EffectiveBound > req.MaxBound
 	}
-	s, issues := resolveSchema(d, req.Schema, req.DDL)
-	if len(issues) > 0 {
-		res.block(&issues[0])
-		return
-	}
-	if err := s.Normalize(); err != nil {
-		res.block(pageIssue("schema", frontend.CodeMissingSchema, frontend.CategorySchema, err.Error()))
-		return
+	var s *schema.Schema
+	if req.Schema != nil {
+		s = &schema.Schema{Tables: slices.Clone(req.Schema.Tables), Constraints: slices.Clone(req.Schema.Constraints)}
+		for i := range s.Tables {
+			s.Tables[i].Columns = slices.Clone(s.Tables[i].Columns)
+		}
+		if err := s.Normalize(); err != nil {
+			res.block(pageIssue("schema", frontend.CodeMissingSchema, frontend.CategorySchema, err.Error()))
+			return
+		}
+	} else {
+		var warnings []string
+		s, warnings, err = schema.ParseDDL(d, req.DDL)
+		if err != nil {
+			res.block(pageIssue("schema", frontend.CodeSyntaxError, frontend.CategorySchema, err.Error()))
+			return
+		}
+		for _, w := range warnings {
+			res.Caveats = append(res.Caveats, frontend.Issue{Code: frontend.CodeMissingConstraints,
+				Query: "schema", Severity: frontend.SeverityCaveat, Category: frontend.CategoryLimitation, Message: w})
+		}
 	}
 	var queries []pageQuery
 	for _, q := range []struct{ id, sql string }{{"q_offset", req.QOffset}, {"q_keyset", req.QKeyset}, {"q_first", req.QFirst}} {
@@ -124,10 +139,14 @@ func CheckPagination(ctx context.Context, req PaginationRequest) (res Pagination
 		// Infer parameter types separately: $1 in the offset template may
 		// be a LIMIT, while $1 in the keyset template may be a timestamp.
 		pair := frontend.AnalyzePair(d, q.sql, q.sql, s, frontend.AnalyzeOptions{MaxBound: res.EffectiveBound})
-		if !pair.CanVerify() {
-			issue := pair.BlockingIssues()[0]
+		if issues := pair.BlockingIssues(); len(issues) > 0 {
+			issue := issues[0]
 			issue.Query = q.id
 			res.block(&issue)
+			return
+		}
+		if !pair.CanVerify() {
+			res.block(pageIssue(q.id, frontend.CodeUnsupportedExpr, frontend.CategoryUnsupported, "could not lower pagination query"))
 			return
 		}
 		for _, issue := range pair.Caveats() {
@@ -203,7 +222,7 @@ func CheckPagination(ctx context.Context, req PaginationRequest) (res Pagination
 			res.Pages = append(res.Pages, record)
 			res.Verdict, res.NextAction = VerdictNotEquivalent, ActionFixFromCounterex
 			res.FailingPage, res.Counterexample = page, out.Counterexample
-			res.describeDifference(cursor, offset)
+			res.describeDifference(cursor, base.order, offset)
 			return
 		default:
 			record.Verdict = VerdictUnknown
@@ -224,14 +243,14 @@ func CheckPagination(ctx context.Context, req PaginationRequest) (res Pagination
 			"include all ORDER BY tie-breakers in cursor_columns to guarantee advancement"))
 		return
 	}
-	res.Verdict, res.NextAction = VerdictEquivalentBounded, ActionAcceptRewrite
+	res.Verdict, res.NextAction = VerdictEquivalentBounded, "differential_test"
 	res.VerifiedBound = res.EffectiveBound
 	res.Summary = fmt.Sprintf("Ordered offset and cursor pages agree through page %d (size %d, fixed snapshot, up to %d rows per table).",
 		req.MaxPages, req.PageSize, res.EffectiveBound)
 	return
 }
 
-func (r *PaginationResult) describeDifference(cursor []pageCursor, offset int) {
+func (r *PaginationResult) describeDifference(cursor []pageCursor, order []int, offset int) {
 	ce := r.Counterexample
 	r.PreviousRows = ce.Q1Result.Rows[:offset]
 	ce.Q1Result.Rows = ce.Q1Result.Rows[offset:]
@@ -251,16 +270,36 @@ func (r *PaginationResult) describeDifference(cursor []pageCursor, offset int) {
 		r.NextCursor = key(actual[len(actual)-1])
 		r.CursorStalled = slices.Equal(r.Cursor, r.NextCursor)
 	}
-	contains := func(rows [][]any, want []any) bool {
-		return slices.ContainsFunc(rows, func(row []any) bool { return slices.Equal(row, want) })
+	// Identify a row by the total reference order, not by mutable payload
+	// fields: a projection error is neither a gap nor a duplicate.
+	index := func(rows [][]any, want []any) int {
+		return slices.IndexFunc(rows, func(row []any) bool {
+			for _, col := range order {
+				if row[col] != want[col] {
+					return false
+				}
+			}
+			return true
+		})
 	}
+	last := -1
 	for i, row := range actual {
-		if contains(r.PreviousRows, row) || contains(actual[:i], row) {
+		previous := index(r.PreviousRows, row)
+		if previous >= 0 || index(actual[:i], row) >= 0 {
 			r.Duplicate = true
+		}
+		if i == len(actual)-1 && previous >= 0 && previous < offset-1 {
+			r.CursorRegressed = true
+		}
+		if pos := index(expected, row); pos >= 0 {
+			if pos < last {
+				r.OrderMismatch = true
+			}
+			last = pos
 		}
 	}
 	for _, row := range expected {
-		if !contains(actual, row) {
+		if index(actual, row) < 0 {
 			r.Gap = true
 		}
 	}
@@ -272,6 +311,8 @@ func (r *PaginationResult) describeDifference(cursor []pageCursor, offset int) {
 	}
 	if r.CursorStalled {
 		reason += "; cursor did not advance"
+	} else if r.CursorRegressed {
+		reason += "; cursor moved backwards"
 	}
 	ce.DiffSummary = fmt.Sprintf("Page %d: %s (offset returned %d rows, cursor returned %d).", r.FailingPage, reason, len(expected), len(actual))
 	r.Summary = ce.DiffSummary

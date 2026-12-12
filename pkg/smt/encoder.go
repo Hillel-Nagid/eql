@@ -733,24 +733,9 @@ func (e *encoder) encodeIntegrityConstraints() error {
 			}
 
 		case schema.ConstraintAutoInc:
-			if len(c.Columns) != 1 {
-				continue
-			}
-			idx := colIdx(c.Columns[0])
-			if idx < 0 || rel.Rows[0].Cols[idx].Val.Sort != SortInt {
-				continue
-			}
-			startVal := c.StartValue
-			if startVal <= 0 {
-				startVal = 1
-			}
-			for i := 0; i < len(rel.Rows); i++ {
-				e.sc.Assert(Implies(Not(rel.Rows[i].Del), And(Not(rel.Rows[i].Cols[idx].IsNull), Gte(rel.Rows[i].Cols[idx].Val, IntLit(startVal)))))
-				if i > 0 {
-					e.sc.Assert(Implies(And(Not(rel.Rows[i-1].Del), Not(rel.Rows[i].Del)),
-						Lt(rel.Rows[i-1].Cols[idx].Val, rel.Rows[i].Cols[idx].Val)))
-				}
-			}
+			// A generator is not a constraint on stored values or row order.
+			// Actual NOT NULL and key constraints are modeled separately.
+			continue
 
 		case schema.ConstraintCheck:
 			if c.Check == nil {

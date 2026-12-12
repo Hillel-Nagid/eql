@@ -8,6 +8,7 @@ import (
 	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
@@ -159,6 +160,9 @@ func parseMySQLColumnDef(col *ast.ColumnDef, tableName, defaultCollate string, s
 	colCollate := ""
 	if col.Tp != nil {
 		rawType = col.Tp.CompactStr()
+		if mysql.HasUnsignedFlag(col.Tp.GetFlag()) {
+			rawType += " unsigned"
+		}
 		colCollate = col.Tp.GetCollate()
 	}
 	c := Column{
@@ -166,6 +170,7 @@ func parseMySQLColumnDef(col *ast.ColumnDef, tableName, defaultCollate string, s
 		Type:      NormalizeSQLType(rawType),
 		RawType:   rawType,
 		Nullable:  true,
+		Unsigned:  col.Tp != nil && mysql.HasUnsignedFlag(col.Tp.GetFlag()),
 		Collation: colCollate,
 	}
 	c.BitWidth, c.Precision, c.Scale = ParseNumericSpec(rawType)
@@ -201,6 +206,7 @@ func parseMySQLColumnDef(col *ast.ColumnDef, tableName, defaultCollate string, s
 				Columns: []string{c.Name},
 			})
 		case ast.ColumnOptionAutoIncrement:
+			c.Nullable = false
 			s.Constraints = append(s.Constraints, Constraint{
 				Kind:       ConstraintAutoInc,
 				Table:      tableName,
@@ -671,7 +677,8 @@ func parsePostgresColumnDef(col *pg_query.ColumnDef, tableName string, s *Schema
 	c.BitWidth, c.Precision, c.Scale = ParseNumericSpec(rawType)
 	applyPGNumericTypmods(col.GetTypeName(), rawType, &c)
 	upperRaw := strings.ToUpper(rawType)
-	if upperRaw == "SERIAL" || upperRaw == "BIGSERIAL" || upperRaw == "SMALLSERIAL" {
+	switch upperRaw {
+	case "SERIAL", "BIGSERIAL", "SMALLSERIAL", "SERIAL2", "SERIAL4", "SERIAL8":
 		c.Nullable = false
 		s.Constraints = append(s.Constraints, Constraint{
 			Kind:       ConstraintAutoInc,

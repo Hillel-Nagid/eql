@@ -26,10 +26,11 @@ type Column struct {
 	Type      DataType `json:"type"`
 	RawType   string   `json:"raw_type,omitempty"`
 	Nullable  bool     `json:"nullable"`
-	BitWidth  int      `json:"bit_width,omitempty"`  // e.g. 16 (SMALLINT), 32 (INT/INT4), 64 (BIGINT/INT8)
-	Precision int      `json:"precision,omitempty"`  // e.g. 10 for NUMERIC(10, 2)
-	Scale     int      `json:"scale,omitempty"`      // e.g. 2 for NUMERIC(10, 2)
-	Collation string   `json:"collation,omitempty"`  // e.g. utf8mb4_bin, utf8mb4_0900_ai_ci, C, en_US.utf8
+	Unsigned  bool     `json:"unsigned,omitempty"`  // MySQL numeric UNSIGNED (also implied by ZEROFILL)
+	BitWidth  int      `json:"bit_width,omitempty"` // e.g. 16 (SMALLINT), 32 (INT/INT4), 64 (BIGINT/INT8)
+	Precision int      `json:"precision,omitempty"` // e.g. 10 for NUMERIC(10, 2)
+	Scale     int      `json:"scale,omitempty"`     // e.g. 2 for NUMERIC(10, 2)
+	Collation string   `json:"collation,omitempty"` // e.g. utf8mb4_bin, utf8mb4_0900_ai_ci, C, en_US.utf8
 }
 
 // IsCaseSensitive reports whether string equality on this column is case-sensitive
@@ -211,8 +212,10 @@ func (s *Schema) HasIntegrityConstraints() bool {
 	if s == nil {
 		return false
 	}
-	if len(s.Constraints) > 0 {
-		return true
+	for _, con := range s.Constraints {
+		if con.Kind != ConstraintAutoInc {
+			return true
+		}
 	}
 	for _, t := range s.Tables {
 		for _, c := range t.Columns {
@@ -327,12 +330,13 @@ func NormalizeSQLType(raw string) DataType {
 	if dot := strings.LastIndexByte(u, '.'); dot != -1 {
 		u = u[dot+1:]
 	}
+	u = strings.TrimSuffix(u, " ZEROFILL")
 	u = strings.TrimSuffix(u, " UNSIGNED")
 	u = strings.TrimSuffix(u, " SIGNED")
 
 	switch u {
 	case "INT", "INTEGER", "INT2", "INT4", "INT8", "SMALLINT", "TINYINT", "MEDIUMINT", "BIGINT",
-		"SERIAL", "SMALLSERIAL", "BIGSERIAL":
+		"SERIAL", "SMALLSERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8":
 		return TypeInt
 	case "FLOAT", "FLOAT4", "FLOAT8", "DOUBLE", "DOUBLE PRECISION", "REAL", "DECIMAL", "NUMERIC", "DEC", "FIXED":
 		return TypeFloat
@@ -365,19 +369,20 @@ func ParseNumericSpec(raw string) (bitWidth, precision, scale int) {
 	if dot := strings.LastIndexByte(base, '.'); dot != -1 {
 		base = base[dot+1:]
 	}
+	base = strings.TrimSuffix(base, " ZEROFILL")
 	base = strings.TrimSuffix(base, " UNSIGNED")
 	base = strings.TrimSuffix(base, " SIGNED")
 
 	switch base {
 	case "TINYINT":
 		bitWidth = 8
-	case "SMALLINT", "INT2", "SMALLSERIAL":
+	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
 		bitWidth = 16
 	case "MEDIUMINT":
 		bitWidth = 24
-	case "INT", "INTEGER", "INT4", "SERIAL":
+	case "INT", "INTEGER", "INT4", "SERIAL", "SERIAL4":
 		bitWidth = 32
-	case "BIGINT", "INT8", "BIGSERIAL":
+	case "BIGINT", "INT8", "BIGSERIAL", "SERIAL8":
 		bitWidth = 64
 	case "NUMERIC", "DECIMAL", "DEC", "FIXED":
 		if args != "" {

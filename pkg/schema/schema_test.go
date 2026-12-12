@@ -130,3 +130,30 @@ CREATE TABLE events (
 		t.Fatalf("expected exactly 1 enforced CHECK constraint, got %d", checkCount)
 	}
 }
+
+func TestGeneratorAndUnsignedMetadata(t *testing.T) {
+	s, warnings, err := ParseDDL(dialect.MySQL, `CREATE TABLE ids (
+		id bigint unsigned auto_increment, key(id),
+		amount decimal(12,2) unsigned, code tinyint zerofill, delta int);`)
+	if err != nil || len(warnings) > 0 {
+		t.Fatalf("parse: %v %v", err, warnings)
+	}
+	cols := s.Tables[0].Columns
+	if cols[0].Nullable || !cols[0].Unsigned || cols[0].BitWidth != 64 ||
+		!cols[1].Unsigned || cols[1].Precision != 12 || cols[1].Scale != 2 ||
+		!cols[2].Unsigned || cols[2].BitWidth != 8 || cols[3].Unsigned {
+		t.Fatalf("bad MySQL columns: %+v", cols)
+	}
+	if countConstraints(s, "ids", ConstraintUnique) != 0 {
+		t.Fatal("a nonunique auto_increment index is not a unique key")
+	}
+	s, _, err = ParseDDL(dialect.Postgres, `CREATE TABLE ids (id serial8, code smallserial);`)
+	if err != nil || countConstraints(s, "ids", ConstraintAutoInc) != 2 ||
+		s.Tables[0].Columns[0].BitWidth != 64 || !s.IsNotNull("ids", "id") {
+		t.Fatalf("serial metadata: %+v, %v", s, err)
+	}
+	meta := &Schema{Constraints: []Constraint{{Kind: ConstraintAutoInc}}}
+	if meta.HasIntegrityConstraints() {
+		t.Fatal("a generator alone is not an integrity constraint")
+	}
+}

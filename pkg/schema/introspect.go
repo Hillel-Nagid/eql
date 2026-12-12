@@ -309,6 +309,10 @@ func introspectMySQL(ctx context.Context, db *sql.DB, schemaName string) (*Schem
 			Nullable:  strings.EqualFold(isNullStr, "YES"),
 			Collation: collName,
 		}
+		if c.Type == TypeInt || c.Type == TypeFloat {
+			u := strings.ToUpper(rawType)
+			c.Unsigned = strings.HasSuffix(u, " UNSIGNED") || strings.HasSuffix(u, " ZEROFILL")
+		}
 		c.BitWidth, c.Precision, c.Scale = ParseNumericSpec(rawType)
 		s.Tables[idx].Columns = append(s.Tables[idx].Columns, c)
 

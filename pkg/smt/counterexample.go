@@ -1,6 +1,7 @@
 package smt
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -167,8 +168,18 @@ func (e *encoder) decodeScalar(mv ModelVal, tp schema.DataType) any {
 	switch tp {
 	case schema.TypeBool:
 		return mv.BoolVal
-	case schema.TypeFloat:
-		return formatFloatCompact(mv.FloatVal)
+	case schema.TypeFloat, schema.TypeInt:
+		if mv.exact == nil {
+			return nil
+		}
+		if mv.exact.IsInt() && mv.exact.Num().IsInt64() {
+			return mv.IntVal
+		}
+		if digits, exact := mv.exact.FloatPrec(); exact {
+			return json.Number(mv.exact.FloatString(digits))
+		}
+		// A non-terminating rational cannot be represented by a JSON number.
+		return mv.exact.RatString()
 	case schema.TypeString:
 		if s, ok := e.idToStr[mv.IntVal]; ok {
 			return s

@@ -1,6 +1,7 @@
 package smt
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"strings"
@@ -715,15 +716,20 @@ func (e *encoder) anyToTerm(v any, tp schema.DataType) (Term, bool) {
 		return IntLit(int64(val)), true
 	case int64:
 		if tp == schema.TypeFloat {
-			return RealLit(float64(val)), true
+			return ToReal(IntLit(val)), true
 		}
 		return IntLit(val), true
+	case json.Number:
+		return exactNumber(val.String(), dataTypeToSort(tp))
 	case float64:
 		if tp == schema.TypeInt {
 			return IntLit(int64(val)), true
 		}
 		return RealLit(val), true
 	case string:
+		if tp == schema.TypeFloat || tp == schema.TypeInt {
+			return exactNumber(val, dataTypeToSort(tp))
+		}
 		if tp == schema.TypeDate {
 			return IntLit(e.internDate(val)), true
 		}

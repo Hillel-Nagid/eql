@@ -59,6 +59,22 @@ func BigIntLit(v *big.Int) Term {
 	return Term{Raw: v.String(), Sort: SortInt}
 }
 
+// exactNumber parses before rendering: never splice SQL or a decoded model into SMT.
+func exactNumber(text string, sort Sort) (Term, bool) {
+	if sort == SortInt {
+		v, ok := new(big.Int).SetString(text, 10)
+		return BigIntLit(v), ok
+	}
+	v, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return Term{}, false
+	}
+	if v.IsInt() {
+		return ToReal(BigIntLit(v.Num())), true
+	}
+	return Term{Raw: "(/ " + BigIntLit(v.Num()).Raw + " " + v.Denom().String() + ")", Sort: SortReal}, true
+}
+
 func Pow10BigInt(n int) *big.Int {
 	if n <= 0 {
 		return big.NewInt(1)

@@ -422,7 +422,7 @@ func writeExprKey(b *strings.Builder, e ir.Expr) {
 		if n.IsNull {
 			b.WriteString("NULL")
 		} else {
-			fmt.Fprintf(b, "L(%s:%d:%g:%v:%s)", n.Type, n.IntVal, n.FloatVal, n.BoolVal, n.StrVal)
+			fmt.Fprintf(b, "L(%s:%d:%g:%q:%v:%q)", n.Type, n.IntVal, n.FloatVal, n.Exact, n.BoolVal, n.StrVal)
 		}
 	case *ir.UnaryExpr:
 		fmt.Fprintf(b, "%s(", n.Op)

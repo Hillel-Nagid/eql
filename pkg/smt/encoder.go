@@ -3,7 +3,6 @@ package smt
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -21,6 +20,7 @@ type SymVal struct {
 	Val           Term
 	Type          schema.DataType
 	BitWidth      int
+	Unsigned      bool
 	Precision     int
 	Scale         int
 	HasFixedScale bool
@@ -1633,11 +1633,25 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		if n.IsNull {
 			return nullValOfType(n.Type), nil
 		}
+		if n.Exact != "" {
+			v, ok := exactNumber(n.Exact, dataTypeToSort(n.Type))
+			if !ok {
+				return SymVal{}, fmt.Errorf("invalid numeric literal %q", n.Exact)
+			}
+			if n.Type == schema.TypeInt {
+				return SymVal{IsNull: False, Val: v, Type: n.Type, BitWidth: 64, Unsigned: true}, nil
+			}
+			return SymVal{IsNull: False, Val: v, Type: n.Type}, nil
+		}
 		switch n.Type {
 		case schema.TypeBool:
 			return SymVal{IsNull: False, Val: BoolLit(n.BoolVal), Type: schema.TypeBool}, nil
 		case schema.TypeInt:
-			return SymVal{IsNull: False, Val: IntLit(n.IntVal), Type: schema.TypeInt}, nil
+			width := 32
+			if n.IntVal < -1<<31 || n.IntVal >= 1<<31 {
+				width = 64
+			}
+			return SymVal{IsNull: False, Val: IntLit(n.IntVal), Type: schema.TypeInt, BitWidth: width}, nil
 		case schema.TypeFloat:
 			return SymVal{IsNull: False, Val: RealLit(n.FloatVal), Type: schema.TypeFloat}, nil
 		case schema.TypeString:
@@ -2512,13 +2526,6 @@ func sanitizeSMT(s string) string {
 		}
 	}
 	return b.String()
-}
-
-func formatFloatCompact(f float64) any {
-	if math.Abs(f-math.Round(f)) < 1e-9 {
-		return int64(math.Round(f))
-	}
-	return math.Round(f*1e6) / 1e6
 }
 
 func slicesEqualAny(a, b []any) bool {

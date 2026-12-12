@@ -938,13 +938,11 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		case opcode.Plus:
 			return arg
 		case opcode.Minus:
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull {
-				if lit.Type == schema.TypeInt {
-					return &ir.Literal{Type: schema.TypeInt, IntVal: -lit.IntVal}
+			if lit, ok := arg.(*ir.Literal); ok && lit.Type == schema.TypeInt && lit.Exact != "" {
+				if i, err := strconv.ParseInt("-"+lit.Exact, 10, 64); err == nil {
+					return &ir.Literal{Type: schema.TypeInt, IntVal: i}
 				}
-				if lit.Type == schema.TypeFloat {
-					return &ir.Literal{Type: schema.TypeFloat, FloatVal: -lit.FloatVal}
-				}
+				return &ir.Literal{Type: schema.TypeFloat, Exact: "-" + lit.Exact}
 			}
 			return &ir.UnaryExpr{Op: ir.UnaryNeg, Arg: arg, Type: arg.ExprType()}
 		case opcode.Not, opcode.Not2:
@@ -1235,6 +1233,14 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		}
 		if targetType == schema.TypeFloat {
 			l.profile.HasFloatOrAvg = true
+			if lit, ok := arg.(*ir.Literal); ok && lit.Type == schema.TypeString && !lit.IsNull {
+				text := strings.TrimSpace(lit.StrVal)
+				if text == "" {
+					l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CAST", "empty numeric literal", "")
+					return nil
+				}
+				arg = &ir.Literal{Type: schema.TypeFloat, Exact: text}
+			}
 		}
 		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Precision: prec, Scale: scale}
 
@@ -1609,12 +1615,11 @@ func lowerMySQLValue(v *test_driver.ValueExpr) ir.Expr {
 	case test_driver.KindInt64:
 		return &ir.Literal{Type: schema.TypeInt, IntVal: v.Datum.GetInt64()}
 	case test_driver.KindUint64:
-		return &ir.Literal{Type: schema.TypeInt, IntVal: int64(v.Datum.GetUint64())}
+		return &ir.Literal{Type: schema.TypeInt, Exact: strconv.FormatUint(v.Datum.GetUint64(), 10)}
 	case test_driver.KindFloat32, test_driver.KindFloat64:
 		return &ir.Literal{Type: schema.TypeFloat, FloatVal: v.Datum.GetFloat64()}
 	case test_driver.KindMysqlDecimal:
-		f, _ := strconv.ParseFloat(v.Datum.GetMysqlDecimal().String(), 64)
-		return &ir.Literal{Type: schema.TypeFloat, FloatVal: f}
+		return &ir.Literal{Type: schema.TypeFloat, Exact: v.Datum.GetMysqlDecimal().String()}
 	case test_driver.KindString:
 		s := v.Datum.GetString()
 		if isISOTimestamp(s) {

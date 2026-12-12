@@ -996,9 +996,13 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(iv.GetIval())}
 		}
 		if fv := ac.GetFval(); fv != nil {
-			f, _ := strconv.ParseFloat(fv.GetFval(), 64)
+			// PostgreSQL's parser also stores integers outside int4 as Fval.
+			text := fv.GetFval()
+			if i, err := strconv.ParseInt(text, 10, 64); err == nil {
+				return &ir.Literal{Type: schema.TypeInt, IntVal: i}
+			}
 			l.profile.HasFloatOrAvg = true
-			return &ir.Literal{Type: schema.TypeFloat, FloatVal: f}
+			return &ir.Literal{Type: schema.TypeFloat, Exact: text}
 		}
 		if bv := ac.GetBoolval(); bv != nil {
 			return &ir.Literal{Type: schema.TypeBool, BoolVal: bv.GetBoolval()}
@@ -1224,6 +1228,15 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		arg := l.lowerExpr(tc.GetArg(), sc, allowAgg)
 		if arg == nil {
 			return nil
+		}
+		if lit, ok := arg.(*ir.Literal); ok && lit.Type == schema.TypeString && !lit.IsNull &&
+			(targetType == schema.TypeFloat || targetType == schema.TypeInt) {
+			text := strings.TrimSpace(lit.StrVal)
+			if text == "" {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CAST", "empty numeric literal", "")
+				return nil
+			}
+			arg = &ir.Literal{Type: schema.TypeFloat, Exact: text}
 		}
 		// Handle `DATE '2024-01-01'` and `TIMESTAMP '2024-01-01 00:00:00'` literal casts.
 		if targetType == schema.TypeDate {
@@ -1493,14 +1506,6 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			case "+":
 				return arg
 			case "-":
-				if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull {
-					if lit.Type == schema.TypeInt {
-						return &ir.Literal{Type: schema.TypeInt, IntVal: -lit.IntVal}
-					}
-					if lit.Type == schema.TypeFloat {
-						return &ir.Literal{Type: schema.TypeFloat, FloatVal: -lit.FloatVal}
-					}
-				}
 				return &ir.UnaryExpr{Op: ir.UnaryNeg, Arg: arg, Type: arg.ExprType()}
 			default:
 				l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, opName,

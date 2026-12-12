@@ -335,6 +335,7 @@ type Literal struct {
 	Type     schema.DataType
 	IntVal   int64
 	FloatVal float64
+	Exact    string // decimal spelling, or unsigned integer outside int64; takes precedence
 	BoolVal  bool
 	StrVal   string
 }
@@ -736,20 +737,24 @@ func writeExpr(b *strings.Builder, e Expr) {
 		}
 		fmt.Fprintf(b, ":%s:%v)", n.Type, n.StrictNull)
 	case *Literal:
+		fmt.Fprintf(b, "L(%s:", n.Type)
 		if n.IsNull {
-			b.WriteString("NULL")
+			b.WriteString("NULL)")
 			return
 		}
-		switch n.Type {
-		case schema.TypeInt:
+		switch {
+		case n.Exact != "":
+			fmt.Fprintf(b, "exact=%q", n.Exact)
+		case n.Type == schema.TypeInt:
 			fmt.Fprintf(b, "%d", n.IntVal)
-		case schema.TypeFloat:
+		case n.Type == schema.TypeFloat:
 			fmt.Fprintf(b, "%g", n.FloatVal)
-		case schema.TypeBool:
+		case n.Type == schema.TypeBool:
 			fmt.Fprintf(b, "%v", n.BoolVal)
 		default:
 			fmt.Fprintf(b, "%q", n.StrVal)
 		}
+		b.WriteByte(')')
 	case *UnaryExpr:
 		fmt.Fprintf(b, "%s(", n.Op)
 		writeExpr(b, n.Arg)

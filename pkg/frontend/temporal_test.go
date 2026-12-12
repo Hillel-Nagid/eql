@@ -24,6 +24,8 @@ func TestTemporalUnsupported(t *testing.T) {
 		{dialect.MySQL, `DATE_SUB(ts, INTERVAL 1 YEAR)`},
 		{dialect.MySQL, `DATE_ADD(ts, INTERVAL ? DAY)`},
 		{dialect.MySQL, `SYSDATE()`},
+		{dialect.MySQL, `CONVERT_TZ(ts, '+00:00', 'Asia/Jerusalem')`},
+		{dialect.MySQL, `CONVERT_TZ(ts, '+00:00', '+04:60')`},
 	} {
 		s, _, err := schema.ParseDDL(tc.d, "CREATE TABLE t(ts TIMESTAMP)")
 		if err != nil {

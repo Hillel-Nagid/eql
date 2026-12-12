@@ -45,6 +45,18 @@ func (e *encoder) applyTemporalFunc(fn *ir.FuncExpr, args []SymVal) (SymVal, boo
 		v := ApplyFun("eql_current_timestamp", SortInt)
 		e.applyTemporalColumnBounds(schema.Column{Type: schema.TypeTimestamp}, False, False, v)
 		return SymVal{Type: schema.TypeTimestamp, Val: v, IsNull: False}, true
+	case ir.TemporalConvertTZ:
+		ts := e.coerceType(args[0], schema.TypeTimestamp)
+		utc := Sub(ts.Val, args[1].Val)
+		// MySQL leaves out-of-range inputs unchanged. The supported
+		// upper endpoint depends on the 8.0 patch level and platform.
+		// Quantify over both server behaviors, shared by the two queries.
+		e.sc.DeclareFun("eql_wide_convert_tz", nil, SortBool)
+		end := Ite(ApplyFun("eql_wide_convert_tz", SortBool),
+			IntLit(32_536_771_200_000_000), IntLit(2_147_483_648_000_000))
+		valid := And(Gte(utc, IntLit(1_000_000)), Lt(utc, end))
+		ts.Val = Ite(valid, Add(utc, args[2].Val), ts.Val)
+		return ts, true
 	case ir.TemporalShift:
 		ts := e.coerceType(args[0], schema.TypeTimestamp)
 		ts.Val = Add(ts.Val, args[1].Val)

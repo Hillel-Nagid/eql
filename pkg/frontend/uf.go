@@ -99,8 +99,8 @@ func lookupDeterministicUF(d dialect.Dialect, fnUpper string) (UFSpec, bool) {
 	// Date / time deterministic functions
 	case "DATE_TRUNC":
 		return UFSpec{CanonicalName: "date_trunc", ReturnType: schema.TypeTimestamp, StrictNull: true}, true
-	case "TIMEZONE":
-		return UFSpec{CanonicalName: "timezone", ReturnType: schema.TypeTimestamp, StrictNull: true}, true
+	case "TIMEZONE", "CONVERT_TZ":
+		return UFSpec{CanonicalName: strings.ToLower(fnUpper), ReturnType: schema.TypeTimestamp, StrictNull: true}, true
 	case "DATE":
 		return UFSpec{CanonicalName: "to_date_part", ReturnType: schema.TypeDate, StrictNull: true}, true
 	case "TO_DATE", "MAKE_DATE", "LAST_DAY":

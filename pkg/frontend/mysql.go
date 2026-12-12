@@ -1634,6 +1634,10 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 			if expr, handled := lowerTemporalFunc(dialect.MySQL, fn, args); handled {
 				if expr == nil {
 					l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn, "unsupported temporal function arguments or interval unit", "")
+				} else if fn == "CONVERT_TZ" {
+					l.addCaveat("MYSQL_TIME_ZONE_RANGE", CategoryLimitation, fn,
+						"checking both the narrow and extended MySQL 8.0 CONVERT_TZ ranges",
+						"confirm range-sensitive differences on the target server")
 				}
 				return expr
 			}

@@ -25,8 +25,6 @@ func temporalType(t schema.DataType) bool {
 	return t == schema.TypeDate || t == schema.TypeTimestamp
 }
 
-// A DATE first branch must not truncate later TIMESTAMP branches to midnight.
-// Otherwise preserve the existing first-known-type rule for scalar branches.
 func temporalInt(v int64) ir.Expr {
 	return &ir.Literal{Type: schema.TypeInt, IntVal: v}
 }
@@ -144,10 +142,34 @@ func mysqlShift(fn string, args []ir.Expr) ir.Expr {
 			amount, amountOK = &ir.Literal{Type: schema.TypeInt, IntVal: -lit.IntVal}, true
 		}
 	}
-	if !unitOK || !amountOK || amount.Type != schema.TypeInt || amount.IsNull {
+	if !unitOK || !amountOK || amount.Type != schema.TypeInt || amount.IsNull || amount.Exact != "" {
 		return nil
 	}
 	return fixedShift(base, amount.IntVal, u.StrVal, fn == "DATE_SUB" || fn == "SUBDATE", dialect.MySQL)
+}
+
+// Named zones depend on the server's time-zone tables. Accept only explicit
+// offsets in the portable MySQL 8.0 range, in microseconds east of UTC.
+func mysqlOffset(arg ir.Expr) (int64, bool) {
+	lit, ok := arg.(*ir.Literal)
+	if !ok || lit.IsNull || lit.Type != schema.TypeString {
+		return 0, false
+	}
+	s := lit.StrVal
+	if len(s) != 6 || s[0] != '+' && s[0] != '-' || s[3] != ':' ||
+		!isDigit(s[1]) || !isDigit(s[2]) || !isDigit(s[4]) || !isDigit(s[5]) {
+		return 0, false
+	}
+	h, _ := strconv.Atoi(s[1:3])
+	m, _ := strconv.Atoi(s[4:])
+	if h > 12 || m >= 60 {
+		return 0, false
+	}
+	offset := int64(h*60+m) * 60_000_000
+	if s[0] == '-' {
+		offset = -offset
+	}
+	return offset, true
 }
 
 // Exact temporal functions are lowered before the UF registry. Unknown
@@ -187,6 +209,15 @@ func lowerTemporalFunc(d dialect.Dialect, fn string, args []ir.Expr) (ir.Expr, b
 		if d == dialect.Postgres && len(args) == 2 && temporalType(args[1].ExprType()) {
 			if zone, ok := args[0].(*ir.Literal); ok && isUTCZone(zone.StrVal) {
 				return temporalCast(args[1], schema.TypeTimestamp), true
+			}
+		}
+	case "CONVERT_TZ":
+		if d == dialect.MySQL && len(args) == 3 && temporalType(args[0].ExprType()) {
+			from, fromOK := mysqlOffset(args[1])
+			to, toOK := mysqlOffset(args[2])
+			if fromOK && toOK {
+				return &ir.FuncExpr{Name: ir.TemporalConvertTZ, Type: schema.TypeTimestamp, StrictNull: true,
+					Args: []ir.Expr{args[0], temporalInt(from), temporalInt(to)}}, true
 			}
 		}
 	case "DATE_ADD", "DATE_SUB", "ADDDATE", "SUBDATE", "TIMESTAMPADD":

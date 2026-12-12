@@ -123,7 +123,6 @@ func (l *pgLowerer) lowerWithClause(wc *pg_query.WithClause, sc *Scope) ([]ir.CT
 		return nil, sc
 	}
 	nextScope := sc.Child()
-	nextScope.Outer = sc.Outer
 
 	var ctes []ir.CTE
 	for _, cn := range wc.GetCtes() {
@@ -219,13 +218,6 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		if leftQ == nil || rightQ == nil {
 			return nil
 		}
-		if len(leftQ.OutputAttrs()) != len(rightQ.OutputAttrs()) {
-			l.addBlocking(CodeColumnCountMismatch, CategorySchema, "SET_OP",
-				fmt.Sprintf("set operation branch column count mismatch (%d vs %d)",
-					len(leftQ.OutputAttrs()), len(rightQ.OutputAttrs())),
-				"ensure both branches of UNION/INTERSECT/EXCEPT project the same number of columns")
-			return nil
-		}
 		var op ir.SetOpType
 		switch st.GetOp() {
 		case pg_query.SetOperation_SETOP_UNION:
@@ -246,37 +238,18 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			} else {
 				op = ir.SetExcept
 			}
+		default:
+			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "SET_OP", "unknown set operator", "")
+			return nil
 		}
-		cur := ir.Query(&ir.SetOp{
-			Op:    op,
-			Left:  leftQ,
-			Right: rightQ,
-			Attrs: leftQ.OutputAttrs(),
-		})
-		if len(st.GetSortClause()) > 0 {
-			outScope := baseScope.Child()
-			outScope.Outer = baseScope.Outer
-			outScope.Attrs = cur.OutputAttrs()
-			cur = l.lowerSortClause(st.GetSortClause(), cur, outScope, nil)
-			if cur == nil {
-				return nil
-			}
-		}
-		if st.GetLimitCount() != nil || st.GetLimitOffset() != nil {
-			cur = l.lowerLimit(st.GetLimitCount(), st.GetLimitOffset(), st.GetLimitOption(), cur)
-			if cur == nil {
-				return nil
-			}
-		}
-		if len(ctes) > 0 {
-			return &ir.With{CTEs: ctes, Main: cur}
-		}
-		return cur
+		return l.finishCompound(st, baseScope, ctes, makeSetOp(l, op, leftQ, rightQ))
 	}
 
 	// Handle inline VALUES (...).
 	if len(st.GetValuesLists()) > 0 {
-		return l.lowerValues(st.GetValuesLists(), "", nil, baseScope)
+		sc := baseScope.Child()
+		sc.Attrs = []ir.Attr{} // VALUES expressions evaluate over a zero-column tuple.
+		return l.finishCompound(st, baseScope, ctes, l.lowerValues(st.GetValuesLists(), sc))
 	}
 
 	// Plain DISTINCT has one empty node; DISTINCT ON lists its key expressions.
@@ -702,9 +675,6 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			alias = strings.ToLower(rs.GetAlias().GetAliasname())
 			colAliases = pgExtractStrings(rs.GetAlias().GetColnames())
 		}
-		if len(subSel.GetValuesLists()) > 0 {
-			return l.lowerValues(subSel.GetValuesLists(), alias, colAliases, sc)
-		}
 		subQ := l.lowerSelect(subSel, sc)
 		if subQ == nil {
 			return nil
@@ -726,7 +696,33 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 	return nil
 }
 
-func (l *pgLowerer) lowerValues(lists []*pg_query.Node, alias string, colAliases []string, sc *Scope) ir.Query {
+// VALUES and set operations have the same statement-level modifiers. Apply
+// them inside the query block, before an enclosing FROM alias renames it.
+func (l *pgLowerer) finishCompound(st *pg_query.SelectStmt, sc *Scope, ctes []ir.CTE, q ir.Query) ir.Query {
+	if q == nil {
+		return nil
+	}
+	if len(st.GetSortClause()) > 0 {
+		out := sc.Child()
+		out.Attrs = q.OutputAttrs()
+		q = l.lowerSortClause(st.GetSortClause(), q, out, wildcardItems(out.Attrs, ""))
+		if q == nil {
+			return nil
+		}
+	}
+	if st.GetLimitCount() != nil || st.GetLimitOffset() != nil {
+		q = l.lowerLimit(st.GetLimitCount(), st.GetLimitOffset(), st.GetLimitOption(), q)
+		if q == nil {
+			return nil
+		}
+	}
+	if len(ctes) != 0 {
+		return &ir.With{CTEs: ctes, Main: q}
+	}
+	return q
+}
+
+func (l *pgLowerer) lowerValues(lists []*pg_query.Node, sc *Scope) ir.Query {
 	var rows [][]ir.Expr
 	var colCount int
 	var colTypes []schema.DataType
@@ -744,8 +740,14 @@ func (l *pgLowerer) lowerValues(lists []*pg_query.Node, alias string, colAliases
 			row = append(row, ex)
 			if len(colTypes) <= i {
 				colTypes = append(colTypes, ex.ExprType())
-			} else if colTypes[i] == schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown {
-				colTypes[i] = ex.ExprType()
+			} else {
+				tp, ok := commonColumnType(colTypes[i], ex.ExprType())
+				if !ok {
+					l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "VALUES",
+						fmt.Sprintf("cannot model VALUES coercion in column %d", i+1), "cast to a common type")
+					return nil
+				}
+				colTypes[i] = tp
 			}
 		}
 		if colCount == 0 {
@@ -760,16 +762,13 @@ func (l *pgLowerer) lowerValues(lists []*pg_query.Node, alias string, colAliases
 	attrs := make([]ir.Attr, colCount)
 	for i := 0; i < colCount; i++ {
 		name := fmt.Sprintf("column%d", i+1)
-		if i < len(colAliases) {
-			name = strings.ToLower(colAliases[i])
-		}
 		tp := colTypes[i]
 		if tp == schema.TypeUnknown {
 			tp = schema.TypeInt
 		}
-		attrs[i] = ir.Attr{Table: alias, Name: name, Type: tp, Nullable: true}
+		attrs[i] = ir.Attr{Name: name, Type: tp, Nullable: true}
 	}
-	return &ir.Values{Alias: alias, Rows: rows, Attrs: attrs}
+	return &ir.Values{Rows: rows, Attrs: attrs}
 }
 
 func (l *pgLowerer) lowerSortClause(sortNodes []*pg_query.Node, input ir.Query, outScope *Scope, projItems []ir.ProjectItem) ir.Query {
@@ -816,6 +815,16 @@ func (l *pgLowerer) lowerLimit(countNode, offsetNode *pg_query.Node, opt pg_quer
 	var countExpr ir.Expr
 	var offset int64
 	var offsetExpr ir.Expr
+	// LIMIT ALL is parsed as a NULL constant, and OFFSET NULL means zero.
+	if countNode.GetAConst().GetIsnull() {
+		countNode = nil
+	}
+	if offsetNode.GetAConst().GetIsnull() {
+		offsetNode = nil
+	}
+	if countNode == nil && offsetNode == nil {
+		return input
+	}
 	if countNode != nil {
 		if v, ok := pgExtractIntConst(countNode); ok {
 			if v < 0 {

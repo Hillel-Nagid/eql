@@ -153,7 +153,6 @@ func (l *mysqlLowerer) lowerWithClause(wc *ast.WithClause, sc *Scope) ([]ir.CTE,
 	}
 	nextScope := sc.Child()
 	// Copy current scope attrs only if needed; CTEs do not see outer FROM attrs.
-	nextScope.Outer = sc.Outer
 
 	var ctes []ir.CTE
 	for _, cte := range wc.CTEs {
@@ -213,7 +212,10 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 		return nil
 	}
 
-	var cur ir.Query
+	// The parser stores one flat list per parenthesis level. Finish each
+	// INTERSECT chain before reducing UNION / EXCEPT left-to-right.
+	var prefix, cur ir.Query
+	var pending ir.SetOpType
 	for i, node := range st.SelectList.Selects {
 		var branch ir.Query
 		var setOp *ast.SetOprType
@@ -223,7 +225,9 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 			branch = l.lowerSelect(bn, sc)
 		case *ast.SetOprSelectList:
 			setOp = bn.AfterSetOperator
-			branch = l.lowerSetOpr(&ast.SetOprStmt{SelectList: bn}, sc)
+			branch = l.lowerSetOpr(&ast.SetOprStmt{
+				SelectList: bn, With: bn.With, OrderBy: bn.OrderBy, Limit: bn.Limit,
+			}, sc)
 		default:
 			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "SET_OP",
 				fmt.Sprintf("unsupported set operation branch %T", node), "")
@@ -236,19 +240,30 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 			cur = branch
 			continue
 		}
-		if len(cur.OutputAttrs()) != len(branch.OutputAttrs()) {
-			l.addBlocking(CodeColumnCountMismatch, CategorySchema, "SET_OP",
-				fmt.Sprintf("set operation branch column count mismatch (%d vs %d)",
-					len(cur.OutputAttrs()), len(branch.OutputAttrs())),
-				"ensure all UNION/INTERSECT/EXCEPT branches project the same number of columns")
+		op := mapMySQLSetOp(setOp)
+		if op == "" {
+			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "SET_OP", "unknown set operator", "")
 			return nil
 		}
-		op := mapMySQLSetOp(setOp)
-		cur = &ir.SetOp{
-			Op:    op,
-			Left:  cur,
-			Right: branch,
-			Attrs: cur.OutputAttrs(),
+		if op == ir.SetIntersect || op == ir.SetIntersectAll {
+			cur = makeSetOp(l, op, cur, branch)
+			if cur == nil {
+				return nil
+			}
+			continue
+		}
+		if prefix != nil {
+			cur = makeSetOp(l, pending, prefix, cur)
+			if cur == nil {
+				return nil
+			}
+		}
+		prefix, pending, cur = cur, op, branch
+	}
+	if prefix != nil {
+		cur = makeSetOp(l, pending, prefix, cur)
+		if cur == nil {
+			return nil
 		}
 	}
 
@@ -256,7 +271,7 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 	if st.OrderBy != nil {
 		outScope := sc.Child()
 		outScope.Attrs = cur.OutputAttrs()
-		cur = l.lowerOrderBy(st.OrderBy, cur, outScope, nil)
+		cur = l.lowerOrderBy(st.OrderBy, cur, outScope, wildcardItems(outScope.Attrs, ""))
 		if cur == nil {
 			return nil
 		}
@@ -275,7 +290,7 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 
 func mapMySQLSetOp(op *ast.SetOprType) ir.SetOpType {
 	if op == nil {
-		return ir.SetUnion
+		return ""
 	}
 	switch *op {
 	case ast.Union:
@@ -291,7 +306,7 @@ func mapMySQLSetOp(op *ast.SetOprType) ir.SetOpType {
 	case ast.ExceptAll:
 		return ir.SetExceptAll
 	default:
-		return ir.SetUnion
+		return ""
 	}
 }
 
@@ -870,7 +885,11 @@ func assignMySQLParamOrders(stmt ast.StmtNode) {
 
 func (l *mysqlLowerer) lowerGroupOrOrderExpr(e ast.ExprNode, sc *Scope, projItems []ir.ProjectItem, isOrderBy bool) ir.Expr {
 	// Handle ordinal positional reference (`GROUP BY 1` or `ORDER BY 2 DESC`).
-	if pos, ok := extractMySQLIntLit(e); ok {
+	pos, ordinal := extractMySQLIntLit(e)
+	if p, ok := e.(*ast.PositionExpr); ok {
+		pos, ordinal = int64(p.N), true
+	}
+	if ordinal {
 		if pos >= 1 && int(pos) <= len(projItems) {
 			if isOrderBy {
 				a := sc.Attrs[pos-1]

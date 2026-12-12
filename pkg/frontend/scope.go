@@ -3,8 +3,10 @@ package frontend
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
+	"eql/pkg/dialect"
 	"eql/pkg/ir"
 	"eql/pkg/schema"
 )
@@ -12,11 +14,11 @@ import (
 // Scope manages visible columns, aliases, CTEs, and outer scopes for static
 // resolution and correlated-subquery detection.
 type Scope struct {
-	Schema *schema.Schema
-	Outer  *Scope
-	CTEs   map[string][]ir.Attr // lowercased CTE name -> output attrs
-	Attrs  []ir.Attr            // visible columns in current FROM clause
-	inWindow bool               // reject nested calls within the same SELECT block
+	Schema   *schema.Schema
+	Outer    *Scope
+	CTEs     map[string][]ir.Attr // lowercased CTE name -> output attrs
+	Attrs    []ir.Attr            // visible columns in current FROM clause
+	inWindow bool                 // reject nested calls within the same SELECT block
 }
 
 func NewRootScope(s *schema.Schema) *Scope {
@@ -291,6 +293,53 @@ func ContainsAgg(e ir.Expr) bool {
 		}
 	}
 	return false
+}
+
+// groupDependencies returns validation-only columns; never add these to the
+// actual group key. A complete PK determines a base row in either dialect;
+// MySQL also recognizes UNIQUE keys whose columns are all NOT NULL. Trace
+// scans by position (not alias), stopping at derived tables and CTEs.
+func (sc *Scope) groupDependencies(from ir.Query, keys []ir.Expr, d dialect.Dialect) []ir.Expr {
+	if len(keys) == 0 || sc.Schema == nil {
+		return nil
+	}
+	var deps []ir.Expr
+	var visit func(ir.Query, int)
+	visit = func(q ir.Query, start int) {
+		switch n := q.(type) {
+		case *ir.Join:
+			visit(n.Left, start)
+			visit(n.Right, start+len(n.Left.OutputAttrs()))
+		case *ir.Scan:
+			if _, cte := sc.CTEs[n.Table]; cte {
+				return
+			}
+			tbl, ok := sc.Schema.TableByName(n.Table)
+			if !ok || len(tbl.Columns) != len(n.Attrs) {
+				return
+			}
+			for _, c := range sc.Schema.Constraints {
+				if !strings.EqualFold(c.Table, n.Table) || len(c.Columns) == 0 {
+					continue
+				}
+				if c.Kind != schema.ConstraintPrimaryKey && !(d == dialect.MySQL && c.Kind == schema.ConstraintUnique) {
+					continue
+				}
+				missing := slices.ContainsFunc(c.Columns, func(name string) bool {
+					_, idx, found := tbl.ColumnByName(name)
+					return !found || !sc.Schema.IsNotNull(n.Table, name) || !matchesAnyGroupBy(&ir.ColRef{Index: start + idx}, keys)
+				})
+				if !missing {
+					for i, a := range n.Attrs {
+						deps = append(deps, &ir.ColRef{Index: start + i, Type: a.Type})
+					}
+					return
+				}
+			}
+		}
+	}
+	visit(from, 0)
+	return deps
 }
 
 // ValidateGroupByExpr verifies standard SQL / VeriEQL Paper §3.2 GROUP BY rules:

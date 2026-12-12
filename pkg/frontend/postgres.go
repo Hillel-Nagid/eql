@@ -395,7 +395,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 	isAggQuery := hasGroupBy || hasAgg || hasHaving
 	origProjCount := len(items)
 
-	var groupExprs []ir.Expr
+	var groupExprs, allowed []ir.Expr
 	var havingExpr ir.Expr
 	if isAggQuery {
 		l.profile.HasAggregates = true
@@ -420,8 +420,9 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			}
 		}
 
+		allowed = append(slices.Clone(groupExprs), sc.groupDependencies(fromQ, groupExprs, dialect.Postgres)...)
 		for _, it := range items {
-			if bad, ok := ValidateGroupByExpr(it.Expr, groupExprs); !ok {
+			if bad, ok := ValidateGroupByExpr(it.Expr, allowed); !ok {
 				l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
 					fmt.Sprintf("non-aggregated column %q in SELECT must appear in GROUP BY or be used in an aggregate function", bad),
 					"add the column to GROUP BY or wrap it in an aggregate function")
@@ -434,7 +435,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			if havingExpr == nil {
 				return nil
 			}
-			if bad, ok := ValidateGroupByExpr(havingExpr, groupExprs); !ok {
+			if bad, ok := ValidateGroupByExpr(havingExpr, allowed); !ok {
 				l.addBlocking(CodeInvalidGroupBy, CategorySchema, "HAVING",
 					fmt.Sprintf("non-aggregated column %q in HAVING must appear in GROUP BY or be aggregated", bad), "")
 				return nil
@@ -445,7 +446,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 
 	var distinctKeys []ir.Expr
 	if len(distinct) > 0 && !isDistinct {
-		distinctKeys = l.distinctKeys(distinct, sc, &items, isAggQuery, groupExprs)
+		distinctKeys = l.distinctKeys(distinct, sc, &items, isAggQuery, allowed)
 		if distinctKeys == nil {
 			return nil
 		}
@@ -510,7 +511,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 						return nil
 					}
 					if isAggQuery {
-						if bad, ok := ValidateGroupByExpr(expr, groupExprs); !ok {
+						if bad, ok := ValidateGroupByExpr(expr, allowed); !ok {
 							l.addBlocking(CodeInvalidGroupBy, CategorySchema, "ORDER BY",
 								fmt.Sprintf("non-aggregated column %q in ORDER BY must appear in GROUP BY", bad), "")
 							return nil

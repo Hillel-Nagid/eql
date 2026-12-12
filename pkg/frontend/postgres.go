@@ -16,6 +16,7 @@ import (
 type pgLowerer struct {
 	queryID      string
 	schema       *schema.Schema
+	symbolicNow  bool
 	profile      QueryProfile
 	issues       []Issue
 	inAgg        bool
@@ -24,10 +25,11 @@ type pgLowerer struct {
 	params       []*ir.ParamRef
 }
 
-func analyzePostgres(queryID, sql string, s *schema.Schema) *SingleAnalysis {
+func analyzePostgres(queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
 	l := &pgLowerer{
-		queryID: queryID,
-		schema:  s,
+		queryID:     queryID,
+		schema:      s,
+		symbolicNow: opts.SymbolicNow,
 	}
 	trimmed := strings.TrimSpace(sql)
 	if trimmed == "" {
@@ -1015,11 +1017,17 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		}
 		if sv := ac.GetSval(); sv != nil {
 			s := sv.GetSval()
-			if isISOTimestamp(s) {
-				return &ir.Literal{Type: schema.TypeTimestamp, StrVal: s}
-			}
-			if isISODate(s) {
-				return &ir.Literal{Type: schema.TypeDate, StrVal: s}
+			if isISOTimestamp(s) || isISODate(s) {
+				tp := schema.TypeTimestamp
+				if isISODate(s) {
+					tp = schema.TypeDate
+				}
+				if validImplicitTime(s, tp) {
+					return &ir.Literal{Type: tp, StrVal: s}
+				}
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, string(tp),
+					"invalid or ambiguous temporal literal; use explicit TIMESTAMP or TIMESTAMPTZ for nonzero offsets", "")
+				return nil
 			}
 			return &ir.Literal{Type: schema.TypeString, StrVal: s}
 		}
@@ -1204,6 +1212,24 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		}
 		rawType := pgExtractTypeName(tc.GetTypeName())
 		targetType := schema.NormalizeSQLType(rawType)
+		if strings.EqualFold(rawType, "interval") {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "INTERVAL",
+				"only literal intervals added to or subtracted from temporal values are supported", "")
+			return nil
+		}
+		if temporalType(targetType) && len(tc.GetTypeName().GetArrayBounds()) == 0 {
+			if len(tc.GetTypeName().GetTypmods()) > 0 {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, rawType, "timestamp precision casts are not supported", "")
+				return nil
+			}
+			if val := tc.GetArg().GetAConst().GetSval(); val != nil {
+				if lit := parseTemporalLiteral(val.GetSval(), targetType, strings.EqualFold(rawType, "timestamptz")); lit != nil {
+					return lit
+				}
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, rawType, "invalid or unsupported temporal literal", "")
+				return nil
+			}
+		}
 		bw, prec, scale := schema.ParseNumericSpec(rawType)
 		if mods := tc.GetTypeName().GetTypmods(); len(mods) > 0 && targetType == schema.TypeFloat {
 			upper := strings.ToUpper(rawType)
@@ -1240,21 +1266,9 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			}
 			arg = &ir.Literal{Type: schema.TypeFloat, Exact: text}
 		}
-		// Handle `DATE '2024-01-01'` and `TIMESTAMP '2024-01-01 00:00:00'` literal casts.
-		if targetType == schema.TypeDate {
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull && (lit.Type == schema.TypeString || lit.Type == schema.TypeDate) {
-				return &ir.Literal{Type: schema.TypeDate, StrVal: lit.StrVal}
-			}
-		}
-		if targetType == schema.TypeTimestamp {
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull && (lit.Type == schema.TypeString || lit.Type == schema.TypeDate || lit.Type == schema.TypeTimestamp) {
-				return &ir.Literal{Type: schema.TypeTimestamp, StrVal: lit.StrVal}
-			}
-		}
-		if strings.EqualFold(rawType, "interval") {
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull {
-				return &ir.Literal{Type: schema.TypeString, StrVal: "interval:" + lit.StrVal}
-			}
+		if temporalType(targetType) && !temporalType(arg.ExprType()) && arg.ExprType() != schema.TypeUnknown {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, rawType, "unsupported conversion to a temporal type", "")
+			return nil
 		}
 		if targetType == schema.TypeFloat {
 			l.profile.HasFloatOrAvg = true
@@ -1278,6 +1292,14 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 	}
 
 	if svf := n.GetSqlvalueFunction(); svf != nil {
+		if l.symbolicNow {
+			switch svf.GetOp() {
+			case pg_query.SQLValueFunctionOp_SVFOP_CURRENT_DATE:
+				return symbolicClock(dialect.Postgres, true)
+			case pg_query.SQLValueFunctionOp_SVFOP_CURRENT_TIMESTAMP:
+				return symbolicClock(dialect.Postgres, false)
+			}
+		}
 		l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, svf.GetOp().String(),
 			fmt.Sprintf("time/session-dependent SQL value function %s cannot be formally verified as equivalent", svf.GetOp().String()),
 			"replace CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_USER with explicit parameters or verify via runtime testing")
@@ -1495,6 +1517,12 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 		return pred
 
 	case pg_query.A_Expr_Kind_AEXPR_OP:
+		if ae.GetLexpr() != nil && (opName == "+" || opName == "-") && pgInterval(ae.GetRexpr()) {
+			return l.lowerInterval(ae.GetLexpr(), ae.GetRexpr(), opName == "-", sc, allowAgg)
+		}
+		if opName == "+" && pgInterval(ae.GetLexpr()) {
+			return l.lowerInterval(ae.GetRexpr(), ae.GetLexpr(), false, sc, allowAgg)
+		}
 		// Unary prefix operator (Lexpr == nil).
 		if ae.GetLexpr() == nil {
 			arg := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
@@ -1612,6 +1640,19 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 		left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
 		right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
 		if left == nil || right == nil {
+			return nil
+		}
+		if (opName == "+" || opName == "-") && (temporalType(left.ExprType()) || temporalType(right.ExprType())) {
+			if opName == "+" && left.ExprType() == schema.TypeInt && right.ExprType() == schema.TypeDate {
+				left, right = right, left
+			}
+			if left.ExprType() == schema.TypeDate && right.ExprType() == schema.TypeInt {
+				return &ir.BinaryExpr{Op: ir.BinaryOp(opName), Left: left, Right: right, Type: schema.TypeDate}
+			}
+			if opName == "-" && left.ExprType() == schema.TypeDate && right.ExprType() == schema.TypeDate {
+				return &ir.BinaryExpr{Op: ir.BinSub, Left: left, Right: right, Type: schema.TypeInt}
+			}
+			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, opName, "unsupported temporal arithmetic", "")
 			return nil
 		}
 		switch opName {
@@ -1870,6 +1911,9 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		return nil
 
 	default:
+		if l.symbolicNow && (fn == "NOW" || fn == "TRANSACTION_TIMESTAMP") && len(fc.GetArgs()) == 0 {
+			return symbolicClock(dialect.Postgres, false)
+		}
 		if isVolatileFunc(fn) {
 			l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, fn,
 				fmt.Sprintf("non-deterministic/volatile PostgreSQL function %s() cannot be formally verified as equivalent", fn),
@@ -1884,6 +1928,12 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 					return nil
 				}
 				args = append(args, ex)
+			}
+			if expr, handled := lowerTemporalFunc(dialect.Postgres, fn, args); handled {
+				if expr == nil {
+					l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn, "unsupported temporal function arguments or time zone", "")
+				}
+				return expr
 			}
 			retType := spec.ReturnType
 			// Preserve argument type for GREATEST / LEAST if known.

@@ -227,7 +227,7 @@ type encoder struct {
 	idToDate      map[int64]string
 	tsToID        map[string]int64
 	idToTimestamp map[int64]string
-	nextDate      int64
+	temporalErr   error
 
 	// Universally quantified symbolic scalar parameters ($1, ?, sqlc.arg/narg) & arrays.
 	params     map[string]SymVal
@@ -262,7 +262,6 @@ func newEncoder(req VerifyRequest) *encoder {
 		idToDate:      make(map[int64]string),
 		tsToID:        make(map[string]int64),
 		idToTimestamp: make(map[int64]string),
-		nextDate:      1,
 		params:        make(map[string]SymVal),
 		arrays:        make(map[string]*SymArray),
 	}
@@ -290,11 +289,8 @@ func (e *encoder) internDate(s string) int64 {
 		e.idToDate[days] = t.UTC().Format("2006-01-02")
 		return days
 	}
-	id := e.nextDate
-	e.nextDate++
-	e.dateToID[s] = id
-	e.idToDate[id] = s
-	return id
+	e.temporalErr = fmt.Errorf("unsupported date literal %q", s)
+	return 0
 }
 
 func (e *encoder) internTimestamp(s string) int64 {
@@ -308,11 +304,8 @@ func (e *encoder) internTimestamp(s string) int64 {
 		e.idToTimestamp[us] = s
 		return us
 	}
-	id := e.nextDate
-	e.nextDate++
-	e.tsToID[s] = id
-	e.idToTimestamp[id] = s
-	return id
+	e.temporalErr = fmt.Errorf("unsupported timestamp literal %q", s)
+	return 0
 }
 
 func parseSQLDateOrTimestamp(s string) (time.Time, bool) {
@@ -329,7 +322,7 @@ func parseSQLDateOrTimestamp(s string) (time.Time, bool) {
 		"2006-01-02",
 	}
 	for _, layout := range layouts {
-		if t, err := time.Parse(layout, trimmed); err == nil {
+		if t, err := time.Parse(layout, trimmed); err == nil && t.Nanosecond()%1000 == 0 {
 			return t, true
 		}
 	}
@@ -373,6 +366,9 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 	// Parameters are discovered lazily while evaluating both queries.
 	if err := e.encodeExcludedModels(); err != nil {
 		return nil, nil, err
+	}
+	if e.temporalErr != nil {
+		return nil, nil, e.temporalErr
 	}
 
 	// 5. Assert non-equivalence: NOT equiv(r1, r2) so SAT = counterexample, UNSAT = equivalent up to bound N.
@@ -620,19 +616,8 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 }
 
 func (e *encoder) applyTemporalColumnBounds(c schema.Column, del, isNull, val Term) {
-	activeNonNull := And(Not(del), Not(isNull))
-	switch c.Type {
-	case schema.TypeDate:
-		// 1000-01-01 .. 9999-12-31 in days since 1970-01-01 (valid in both PG and MySQL).
-		e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(-354285)), Lte(val, IntLit(2932896)))))
-	case schema.TypeTimestamp:
-		// Valid UTC microseconds: MySQL TIMESTAMP is 1970-01-01 00:00:01 .. 2038-01-19 03:14:07;
-		// DATETIME / PG TIMESTAMP comfortably cover 1970-01-01 .. 9999-12-31.
-		if e.req.Dialect == dialect.MySQL && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(c.RawType)), "TIMESTAMP") {
-			e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(1000000)), Lte(val, IntLit(2147483647000000)))))
-		} else {
-			e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(0)), Lte(val, IntLit(253402300799000000)))))
-		}
+	if c.Type == schema.TypeDate || c.Type == schema.TypeTimestamp {
+		e.sc.Assert(Implies(And(Not(del), Not(isNull)), e.temporalInRange(c, val)))
 	}
 }
 
@@ -2090,9 +2075,14 @@ func (e *encoder) coerceType(v SymVal, target schema.DataType) SymVal {
 		return SymVal{IsNull: v.IsNull, Val: ToInt(v.Val), Type: schema.TypeInt}
 	case schema.TypeBool:
 		return SymVal{IsNull: v.IsNull, Val: toBoolTerm(v.Val), Type: schema.TypeBool}
+	case schema.TypeDate:
+		if v.Type == schema.TypeTimestamp {
+			return SymVal{IsNull: v.IsNull, Val: floorDiv(v.Val, microsPerDay), Type: schema.TypeDate}
+		}
+		return SymVal{IsNull: v.IsNull, Val: v.Val, Type: schema.TypeDate}
 	case schema.TypeTimestamp:
 		if v.Type == schema.TypeDate {
-			return SymVal{IsNull: v.IsNull, Val: Mul(v.Val, IntLit(86400*1000000)), Type: schema.TypeTimestamp}
+			return SymVal{IsNull: v.IsNull, Val: Mul(v.Val, IntLit(microsPerDay)), Type: schema.TypeTimestamp}
 		}
 		return SymVal{IsNull: v.IsNull, Val: v.Val, Type: schema.TypeTimestamp}
 	default:
@@ -2160,10 +2150,10 @@ func iteSymVal(cond Term, a, b SymVal) SymVal {
 
 func alignTemporalVals(l, r SymVal) (Term, Term) {
 	if l.Type == schema.TypeTimestamp && r.Type == schema.TypeDate {
-		return l.Val, Mul(r.Val, IntLit(86400*1000000))
+		return l.Val, Mul(r.Val, IntLit(microsPerDay))
 	}
 	if l.Type == schema.TypeDate && r.Type == schema.TypeTimestamp {
-		return Mul(l.Val, IntLit(86400*1000000)), r.Val
+		return Mul(l.Val, IntLit(microsPerDay)), r.Val
 	}
 	return l.Val, r.Val
 }
@@ -2304,6 +2294,7 @@ func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullab
 		e.sc.Assert(Implies(arrNull, del))
 		e.sc.Assert(Implies(del, And(Not(isNull), Eq(val, zeroVal))))
 		e.sc.Assert(Implies(isNull, Eq(val, zeroVal)))
+		e.applyTemporalColumnBounds(schema.Column{Type: tp}, del, isNull, val)
 		if i > 0 {
 			e.sc.Assert(Implies(elems[i-1].Del, del))
 		}
@@ -2392,6 +2383,9 @@ func (e *encoder) evalFuncExpr(fn *ir.FuncExpr, row SymTuple) (SymVal, error) {
 
 func (e *encoder) applyFuncExprVals(fn *ir.FuncExpr, args []SymVal) SymVal {
 	if v, ok := e.textFunction(fn, args); ok {
+		return v
+	}
+	if v, ok := e.applyTemporalFunc(fn, args); ok {
 		return v
 	}
 	retType := fn.Type

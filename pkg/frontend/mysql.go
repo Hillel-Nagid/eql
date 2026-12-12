@@ -20,6 +20,7 @@ import (
 type mysqlLowerer struct {
 	queryID      string
 	schema       *schema.Schema
+	symbolicNow  bool
 	profile      QueryProfile
 	issues       []Issue
 	inAgg        bool
@@ -30,10 +31,11 @@ type mysqlLowerer struct {
 	jsonTables   map[string][]jsonTableColumn
 }
 
-func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
+func analyzeMySQL(queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
 	l := &mysqlLowerer{
-		queryID: queryID,
-		schema:  s,
+		queryID:     queryID,
+		schema:      s,
+		symbolicNow: opts.SymbolicNow,
 	}
 	trimmed := strings.TrimSpace(sql)
 	if trimmed == "" {
@@ -984,7 +986,12 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return res.Col
 
 	case *test_driver.ValueExpr:
-		return lowerMySQLValue(n)
+		val := lowerMySQLValue(n)
+		if lit, ok := val.(*ir.Literal); ok && temporalType(lit.Type) && !validImplicitTime(lit.StrVal, lit.Type) {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, string(lit.Type), "invalid or ambiguous temporal literal", "")
+			return nil
+		}
+		return val
 
 	case *test_driver.ParamMarkerExpr:
 		return l.makeMySQLParamRef(n)
@@ -1308,6 +1315,10 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 				arg = &ir.Literal{Type: schema.TypeFloat, Exact: text}
 			}
 		}
+		if temporalType(targetType) && !temporalType(arg.ExprType()) && arg.ExprType() != schema.TypeUnknown {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CAST", "unsupported conversion to a temporal type", "")
+			return nil
+		}
 		unsigned := n.Tp != nil && mysql.HasUnsignedFlag(n.Tp.GetFlag())
 		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Unsigned: unsigned, Precision: prec, Scale: scale}
 
@@ -1335,6 +1346,11 @@ func (l *mysqlLowerer) lowerSubquery(sub *ast.SubqueryExpr, outerScope *Scope) i
 }
 
 func (l *mysqlLowerer) lowerMySQLBinaryOp(op opcode.Op, left, right ir.Expr) ir.Expr {
+	if (op == opcode.Plus || op == opcode.Minus) && (temporalType(left.ExprType()) || temporalType(right.ExprType())) {
+		l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, op.String(),
+			"numeric arithmetic on temporal operands is not supported; use an explicit INTERVAL", "")
+		return nil
+	}
 	switch op {
 	case opcode.Plus:
 		return &ir.BinaryExpr{Op: ir.BinAdd, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
@@ -1471,6 +1487,20 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 			return nil
 		}
 		return sc.grouping(len(n.Args), func(i int) ir.Expr { return l.lowerExpr(n.Args[i], sc, false) })
+	case strings.ToUpper(ast.DateLiteral), strings.ToUpper(ast.TimestampLiteral):
+		tp := schema.TypeDate
+		if fn == strings.ToUpper(ast.TimestampLiteral) {
+			tp = schema.TypeTimestamp
+		}
+		if len(n.Args) == 1 {
+			if val, ok := n.Args[0].(*test_driver.ValueExpr); ok {
+				if lit := parseTemporalLiteral(val.Datum.GetString(), tp, false); lit != nil {
+					return lit
+				}
+			}
+		}
+		l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, string(tp), "invalid or unsupported temporal literal", "")
+		return nil
 	case "IF":
 		if len(n.Args) != 3 {
 			l.addBlocking(CodeSyntaxError, CategorySyntax, "IF", "IF() requires 3 arguments", "")
@@ -1571,9 +1601,21 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 		if a == nil || b == nil {
 			return nil
 		}
-		return &ir.BinaryExpr{Op: ir.BinSub, Left: a, Right: b, Type: schema.TypeInt}
+		if !temporalType(a.ExprType()) || !temporalType(b.ExprType()) {
+			l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn, "DATEDIFF requires two temporal operands", "")
+			return nil
+		}
+		return &ir.BinaryExpr{Op: ir.BinSub, Left: temporalCast(a, schema.TypeDate), Right: temporalCast(b, schema.TypeDate), Type: schema.TypeInt}
 
 	default:
+		if l.symbolicNow && len(n.Args) == 0 {
+			switch fn {
+			case "CURRENT_TIMESTAMP", "NOW":
+				return symbolicClock(dialect.MySQL, false)
+			case "CURRENT_DATE", "CURDATE":
+				return symbolicClock(dialect.MySQL, true)
+			}
+		}
 		if isVolatileFunc(fn) {
 			l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, fn,
 				fmt.Sprintf("non-deterministic or time-dependent function %s() cannot be formally verified as equivalent", fn),
@@ -1588,6 +1630,12 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 					return nil
 				}
 				args = append(args, ex)
+			}
+			if expr, handled := lowerTemporalFunc(dialect.MySQL, fn, args); handled {
+				if expr == nil {
+					l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn, "unsupported temporal function arguments or interval unit", "")
+				}
+				return expr
 			}
 			retType := spec.ReturnType
 			if (fn == "GREATEST" || fn == "LEAST") && len(args) > 0 && args[0].ExprType() != schema.TypeUnknown {

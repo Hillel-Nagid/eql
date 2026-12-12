@@ -13,15 +13,21 @@ type AnalyzeOptions struct {
 	MaxBound       int             // Planned VeriEQL upper bound (used for Small-Scope Hypothesis checks)
 	StrictOrderBy  bool            // If true, asymmetric top-level ORDER BY is treated as a blocking semantic mismatch
 	BindParameters ParameterBinder // optional caller-supplied parameter contract and binding map
+	SymbolicNow    bool            // Compare both queries at the same arbitrary statement instant.
+	TimeZone       string          // Session time zone; empty defaults to UTC.
 }
 
 // AnalyzeSingle parses, schema-checks, and lowers a single SQL query into IR.
 func AnalyzeSingle(d dialect.Dialect, queryID, sql string, s *schema.Schema) *SingleAnalysis {
+	return analyzeSingle(d, queryID, sql, s, AnalyzeOptions{})
+}
+
+func analyzeSingle(d dialect.Dialect, queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
 	switch d {
 	case dialect.MySQL:
-		return analyzeMySQL(queryID, sql, s)
+		return analyzeMySQL(queryID, sql, s, opts)
 	case dialect.Postgres:
-		return analyzePostgres(queryID, sql, s)
+		return analyzePostgres(queryID, sql, s, opts)
 	default:
 		return &SingleAnalysis{
 			QueryID: queryID,
@@ -60,8 +66,15 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 		return pa
 	}
 
-	pa.Q1 = AnalyzeSingle(d, "q1", q1, s)
-	pa.Q2 = AnalyzeSingle(d, "q2", q2, s)
+	if opts.TimeZone != "" && !isUTCZone(opts.TimeZone) {
+		pa.Issues = append(pa.Issues, Issue{
+			Code: CodeUnsupportedExpr, Severity: SeverityBlocking, Category: CategoryUnsupported,
+			Query: "pair", Feature: "TIME ZONE", Message: "only UTC session time is supported",
+		})
+		return pa
+	}
+	pa.Q1 = analyzeSingle(d, "q1", q1, s, opts)
+	pa.Q2 = analyzeSingle(d, "q2", q2, s, opts)
 	pa.Issues = append(pa.Issues, pa.Q1.Issues...)
 	pa.Issues = append(pa.Issues, pa.Q2.Issues...)
 

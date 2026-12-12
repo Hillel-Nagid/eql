@@ -1,7 +1,6 @@
 package smt
 
 import (
-	"encoding/json"
 	"fmt"
 	"math/big"
 	"strings"

@@ -810,7 +810,7 @@ type ParameterBinder func(source, rewrite map[string]*ParameterInput) error
 
 func unifyParamTypes(q1, q2 ir.Query, bind ParameterBinder) error {
 	source, rewrite := InferParams(q1), InferParams(q2)
-	for _, params := range []map[string]*Parameter{source, rewrite} {
+	for _, params := range []map[string]*ParameterInput{source, rewrite} {
 		for name, p := range params {
 			if p.incompatible || p.IsArray && p.usedAsScalar {
 				return fmt.Errorf("incompatible array parameter %q", name)

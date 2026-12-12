@@ -16,7 +16,7 @@ func (e *encoder) evalArrayScan(scan *ir.ArrayScan) (*SymRel, error) {
 			for _, slot := range inputs[j] {
 				col := slot.Cols[0]
 				e.applyTemporalColumnBounds(schema.Column{Type: p.Type}, slot.Del, col.IsNull, col.Val)
-				if minT, maxT, ok := intBitWidthBounds(p.BitWidth); ok && p.Type == schema.TypeInt {
+				if minT, maxT, ok := intBitWidthBounds(p.BitWidth, p.Unsigned); ok && p.Type == schema.TypeInt {
 					e.sc.Assert(And(Gte(col.Val, minT), Lte(col.Val, maxT)))
 				}
 			}

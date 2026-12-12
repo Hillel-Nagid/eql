@@ -72,7 +72,7 @@ func (e *encoder) encodeParameters() error {
 		if p.MinLength < 0 || bound < p.MinLength || bound > MaxArrayBound {
 			return fmt.Errorf("%s: require 0 <= min_length <= array bound <= %d", name, MaxArrayBound)
 		}
-		a := e.getOrCreateArray(name, p.Type, p.Nullable)
+		a := e.getOrCreateArray(name, p.Type, p.Nullable, p.BitWidth)
 		if p.MinLength > 0 {
 			e.sc.Assert(Or(a.IsNull, Not(a.Elems[p.MinLength-1].Del)))
 		}

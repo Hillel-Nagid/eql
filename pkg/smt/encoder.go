@@ -3,6 +3,7 @@ package smt
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"

@@ -14,6 +14,7 @@ import (
 // (used as a CEGAR blocking clause on subsequent Z3 iterations).
 type ExcludedDB struct {
 	Tables []CounterexampleTable
+	Params map[string]any
 }
 
 // evalProjectWithWindows evaluates a Project operator whose items may contain WindowExprs.
@@ -654,73 +655,113 @@ func (e *encoder) applyCast(c *ir.CastExpr, a SymVal) SymVal {
 	return res
 }
 
-// encodeExcludedModels adds CEGAR blocking clauses excluding previously refuted spurious models.
-func (e *encoder) encodeExcludedModels() {
+// encodeExcludedModels only blocks complete, losslessly representable assignments.
+// Both base tables and arrays use active-prefix symmetry breaking.
+func (e *encoder) encodeExcludedModels() error {
 	for _, ex := range e.req.ExcludedModels {
+		if len(ex.Tables) != len(e.baseTables) || len(ex.Params) != len(e.params)+len(e.arrays) {
+			return fmt.Errorf("cannot exclude incomplete database or parameter assignment")
+		}
 		var matchAll []Term
-		for _, tbl := range ex.Tables {
-			rel, ok := e.baseTables[strings.ToLower(tbl.Table)]
-			if !ok {
-				continue
+		match := func(col SymVal, value any) error {
+			if value == nil {
+				matchAll = append(matchAll, col.IsNull)
+				return nil
 			}
-			for i := 0; i < len(rel.Rows); i++ {
+			// Never re-intern synthetic strings/dates or round a real to an
+			// approximate literal. We cannot recover those solver terms.
+			var lit Term
+			switch v := value.(type) {
+			case bool:
+				if col.Type == schema.TypeBool {
+					lit = BoolLit(v)
+				}
+			case int64:
+				if col.Type == schema.TypeInt {
+					lit = IntLit(v)
+				}
+			case int:
+				if col.Type == schema.TypeInt {
+					lit = IntLit(int64(v))
+				}
+			}
+			if lit.Raw == "" {
+				return fmt.Errorf("cannot losslessly exclude %s value (%T)", col.Type, value)
+			}
+			matchAll = append(matchAll, Not(col.IsNull), Eq(col.Val, lit))
+			return nil
+		}
+		seen := make(map[string]bool)
+		for _, tbl := range ex.Tables {
+			name := strings.ToLower(tbl.Table)
+			rel := e.baseTables[name]
+			if rel == nil || seen[name] || len(tbl.Rows) > len(rel.Rows) || len(tbl.Columns) != len(rel.Attrs) {
+				return fmt.Errorf("invalid table %q in exclusion", name)
+			}
+			seen[name] = true
+			for i, attr := range rel.Attrs {
+				if tbl.Columns[i] != attr.Name {
+					return fmt.Errorf("column mismatch excluding %s.%s", name, attr.Name)
+				}
+			}
+			for i, slot := range rel.Rows {
 				if i >= len(tbl.Rows) {
-					matchAll = append(matchAll, rel.Rows[i].Del)
+					matchAll = append(matchAll, slot.Del)
 					continue
 				}
-				matchAll = append(matchAll, Not(rel.Rows[i].Del))
 				row := tbl.Rows[i]
-				for c := 0; c < len(rel.Rows[i].Cols) && c < len(row); c++ {
-					col := rel.Rows[i].Cols[c]
-					if row[c] == nil {
-						matchAll = append(matchAll, col.IsNull)
-					} else {
-						matchAll = append(matchAll, Not(col.IsNull))
-						if lit, ok := e.anyToTerm(row[c], col.Type); ok {
-							matchAll = append(matchAll, Eq(col.Val, lit))
-						}
+				if len(row) != len(slot.Cols) {
+					return fmt.Errorf("incomplete row excluding %s", name)
+				}
+				matchAll = append(matchAll, Not(slot.Del))
+				for j, col := range slot.Cols {
+					if err := match(col, row[j]); err != nil {
+						return err
 					}
 				}
 			}
 		}
-		if len(matchAll) > 0 {
-			e.sc.Assert(Not(And(matchAll...)))
+		for _, name := range e.paramOrder {
+			v, ok := ex.Params[name]
+			if !ok || e.arrays[name] != nil {
+				return fmt.Errorf("missing or ambiguous parameter %q in exclusion", name)
+			}
+			if err := match(e.params[name], v); err != nil {
+				return err
+			}
 		}
+		for _, name := range e.arrayOrder {
+			arr := e.arrays[name]
+			v, ok := ex.Params[name]
+			if !ok {
+				return fmt.Errorf("missing array %q in exclusion", name)
+			}
+			if v == nil {
+				matchAll = append(matchAll, arr.IsNull)
+				continue
+			}
+			items, ok := v.([]any)
+			if !ok || len(items) > len(arr.Elems) {
+				return fmt.Errorf("invalid array %q in exclusion", name)
+			}
+			matchAll = append(matchAll, Not(arr.IsNull))
+			for i, el := range arr.Elems {
+				if i >= len(items) {
+					matchAll = append(matchAll, el.Del)
+					continue
+				}
+				matchAll = append(matchAll, Not(el.Del))
+				if err := match(el.Cols[0], items[i]); err != nil {
+					return err
+				}
+			}
+		}
+		if len(matchAll) == 0 {
+			return fmt.Errorf("cannot exclude an empty assignment")
+		}
+		e.sc.Assert(Not(And(matchAll...)))
 	}
-}
-
-func (e *encoder) anyToTerm(v any, tp schema.DataType) (Term, bool) {
-	switch val := v.(type) {
-	case bool:
-		return BoolLit(val), true
-	case int:
-		return IntLit(int64(val)), true
-	case int64:
-		if tp == schema.TypeFloat {
-			return ToReal(IntLit(val)), true
-		}
-		return IntLit(val), true
-	case json.Number:
-		return exactNumber(val.String(), dataTypeToSort(tp))
-	case float64:
-		if tp == schema.TypeInt {
-			return IntLit(int64(val)), true
-		}
-		return RealLit(val), true
-	case string:
-		if tp == schema.TypeFloat || tp == schema.TypeInt {
-			return exactNumber(val, dataTypeToSort(tp))
-		}
-		if tp == schema.TypeDate {
-			return IntLit(e.internDate(val)), true
-		}
-		if tp == schema.TypeTimestamp {
-			return IntLit(e.internTimestamp(val)), true
-		}
-		return IntLit(e.internString(val)), true
-	default:
-		return Term{}, false
-	}
+	return nil
 }
 
 func intBitWidthBounds(bw int) (minT, maxT Term, ok bool) {

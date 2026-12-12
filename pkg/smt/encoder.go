@@ -355,11 +355,10 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 		e.createBaseTable(tbl)
 	}
 
-	// 3. Encode integrity constraints (PK, UNIQUE, FK, CHECK, AUTO_INCREMENT) and CEGAR exclusions.
+	// 3. Encode integrity constraints (PK, UNIQUE, FK, CHECK, AUTO_INCREMENT).
 	if err := e.encodeIntegrityConstraints(); err != nil {
 		return nil, nil, err
 	}
-	e.encodeExcludedModels()
 
 	// 4. Symbolically execute Q1 and Q2.
 	e.curQuery = 1
@@ -373,6 +372,10 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 		return nil, nil, fmt.Errorf("encode q2: %w", err)
 	}
 	e.curQuery = 0
+	// Parameters are discovered lazily while evaluating both queries.
+	if err := e.encodeExcludedModels(); err != nil {
+		return nil, nil, err
+	}
 
 	// 5. Assert non-equivalence: NOT equiv(r1, r2) so SAT = counterexample, UNSAT = equivalent up to bound N.
 	var eqFormula Term

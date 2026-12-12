@@ -42,6 +42,17 @@ type SymArray struct {
 type SymTuple struct {
 	Del  Term
 	Cols []SymVal
+
+	// Temporary expression scope, only set on copies used during evaluation.
+	group     *groupScope
+	windows   map[*ir.WindowExpr][]SymVal
+	windowIdx int
+}
+
+type groupScope struct {
+	rows   []SymTuple
+	member []Term
+	active Term
 }
 
 // SymRel is a bounded symbolic relation.
@@ -168,13 +179,11 @@ type encoder struct {
 	cteEnv     map[string]*SymRel
 	outerRows  []SymTuple
 
-	// Overflow tracking when CheckOverflow is enabled.
-	curQuery     int
-	activeRowDel Term
-	q1Overflows  []Term
-	q2Overflows  []Term
-	q1ErrVar     string
-	q2ErrVar     string
+	curQuery int
+	active   Term // execution guard including outer rows and conditional branches
+	errors   [2]Term
+	q1ErrVar string
+	q2ErrVar string
 
 	// Interned string, date, and timestamp literals so Z3 operates purely over Ints.
 	strToID    map[string]int64
@@ -209,6 +218,8 @@ type boundRow struct {
 func newEncoder(req VerifyRequest) *encoder {
 	return &encoder{
 		req:           req,
+		active:        True,
+		errors:        [2]Term{Zero, Zero},
 		sc:            NewScript(),
 		baseTables:    make(map[string]*SymRel),
 		cteEnv:        make(map[string]*SymRel),
@@ -352,13 +363,11 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 
 	// 4. Symbolically execute Q1 and Q2.
 	e.curQuery = 1
-	e.activeRowDel = False
 	r1, err := e.evalQuery(e.req.Q1)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode q1: %w", err)
 	}
 	e.curQuery = 2
-	e.activeRowDel = False
 	r2, err := e.evalQuery(e.req.Q2)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode q2: %w", err)
@@ -372,16 +381,16 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 	} else {
 		eqFormula = e.encodeBagEquivalence(r1, r2)
 	}
-	if e.req.CheckOverflow && (len(e.q1Overflows) > 0 || len(e.q2Overflows) > 0) {
-		q1Err := e.sc.DeclareConst("out_q1_overflow", SortBool)
-		q2Err := e.sc.DeclareConst("out_q2_overflow", SortBool)
-		e.sc.Assert(Eq(q1Err, Or(e.q1Overflows...)))
-		e.sc.Assert(Eq(q2Err, Or(e.q2Overflows...)))
+	if e.errors[0] != Zero || e.errors[1] != Zero {
+		q1Err := e.sc.DeclareConst("out_q1_error", SortInt)
+		q2Err := e.sc.DeclareConst("out_q2_error", SortInt)
+		e.sc.Assert(Eq(q1Err, e.errors[0]))
+		e.sc.Assert(Eq(q2Err, e.errors[1]))
 		e.q1ErrVar = q1Err.Raw
 		e.q2ErrVar = q2Err.Raw
 		eqFormula = And(
 			Eq(q1Err, q2Err),
-			Implies(And(Not(q1Err), Not(q2Err)), eqFormula),
+			Implies(Eq(q1Err, Zero), eqFormula),
 		)
 	}
 	e.sc.Assert(Not(eqFormula))
@@ -946,17 +955,14 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		}
 		rows := make([]SymTuple, len(in.Rows))
 		for i, r := range in.Rows {
-			e.activeRowDel = r.Del
 			pred, err := e.evalExpr(n.Pred, r)
 			if err != nil {
-				e.activeRowDel = False
 				return nil, err
 			}
 			predTrue := And(Not(pred.IsNull), toBoolTerm(pred.Val))
 			del := e.sc.Bind("fdel", Or(r.Del, Not(predTrue)))
 			rows[i] = SymTuple{Del: del, Cols: r.Cols}
 		}
-		e.activeRowDel = False
 		return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
 
 	case *ir.Project:
@@ -976,19 +982,16 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		}
 		rows := make([]SymTuple, len(in.Rows))
 		for i, r := range in.Rows {
-			e.activeRowDel = r.Del
 			cols := make([]SymVal, len(n.Items))
 			for j, it := range n.Items {
 				v, err := e.evalExpr(it.Expr, r)
 				if err != nil {
-					e.activeRowDel = False
 					return nil, err
 				}
 				cols[j] = e.bindVal("p", v)
 			}
 			rows[i] = SymTuple{Del: r.Del, Cols: cols}
 		}
-		e.activeRowDel = False
 		rel := &SymRel{Attrs: n.Attrs, Rows: rows}
 		if n.Distinct {
 			rel = e.deduplicate(rel)
@@ -1098,27 +1101,11 @@ func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
 		for i, r := range in.Rows {
 			member[i] = Not(r.Del)
 		}
-		repRow := SymTuple{Del: False}
-		if len(in.Rows) > 0 {
-			repRow = in.Rows[0]
+		row, err := e.evalGroup(agg, SymTuple{Del: False}, in.Rows, member)
+		if err != nil {
+			return nil, err
 		}
-		cols := make([]SymVal, len(agg.Items))
-		for k, it := range agg.Items {
-			v, err := e.evalAggItem(it.Expr, repRow, in.Rows, member)
-			if err != nil {
-				return nil, err
-			}
-			cols[k] = e.bindVal("ga", v)
-		}
-		del := False
-		if agg.Having != nil {
-			hv, err := e.evalAggItem(agg.Having, repRow, in.Rows, member)
-			if err != nil {
-				return nil, err
-			}
-			del = e.sc.Bind("ghav", Not(And(Not(hv.IsNull), toBoolTerm(hv.Val))))
-		}
-		return &SymRel{Attrs: agg.Attrs, Rows: []SymTuple{{Del: del, Cols: cols}}}, nil
+		return &SymRel{Attrs: agg.Attrs, Rows: []SymTuple{row}}, nil
 	}
 
 	// Case 2: GROUP BY — each row i is a canonical group representative if active and
@@ -1167,25 +1154,12 @@ func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
 			member[j] = e.sc.Bind("mem", And(Not(in.Rows[j].Del), sameGroup[i][j]))
 		}
 
-		cols := make([]SymVal, len(agg.Items))
-		for k, it := range agg.Items {
-			v, err := e.evalAggItem(it.Expr, in.Rows[i], in.Rows, member)
-			if err != nil {
-				return nil, err
-			}
-			cols[k] = e.bindVal("ag", v)
+		rep := in.Rows[i]
+		rep.Del = Not(isRep)
+		outRows[i], err = e.evalGroup(agg, rep, in.Rows, member)
+		if err != nil {
+			return nil, err
 		}
-
-		del := Not(isRep)
-		if agg.Having != nil {
-			hv, err := e.evalAggItem(agg.Having, in.Rows[i], in.Rows, member)
-			if err != nil {
-				return nil, err
-			}
-			havTrue := And(Not(hv.IsNull), toBoolTerm(hv.Val))
-			del = e.sc.Bind("ahav", Or(del, Not(havTrue)))
-		}
-		outRows[i] = SymTuple{Del: del, Cols: cols}
 	}
 
 	rel := &SymRel{Attrs: agg.Attrs, Rows: outRows}
@@ -1195,83 +1169,26 @@ func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
 	return rel, nil
 }
 
-func (e *encoder) evalAggItem(ex ir.Expr, repRow SymTuple, groupRows []SymTuple, member []Term) (SymVal, error) {
-	switch n := ex.(type) {
-	case *ir.AggExpr:
-		return e.evalAggFunc(n, groupRows, member)
-	case *ir.UnaryExpr:
-		a, err := e.evalAggItem(n.Arg, repRow, groupRows, member)
+// Evaluate scalar expressions over a group with the ordinary expression evaluator.
+// Aggregate arguments run on group members before HAVING or scalar CASE guards.
+func (e *encoder) evalGroup(agg *ir.Aggregate, rep SymTuple, rows []SymTuple, member []Term) (SymTuple, error) {
+	rep.group = &groupScope{rows: rows, member: member, active: And(e.active, Not(rep.Del))}
+	if agg.Having != nil {
+		hv, err := e.evalExpr(agg.Having, rep)
 		if err != nil {
-			return SymVal{}, err
+			return SymTuple{}, err
 		}
-		return e.applyUnary(n.Op, a, n.Type), nil
-	case *ir.BinaryExpr:
-		l, err := e.evalAggItem(n.Left, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		r, err := e.evalAggItem(n.Right, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyBinary(n.Op, l, r, n.Type), nil
-	case *ir.CaseExpr:
-		var res SymVal
-		if n.Else != nil {
-			var err error
-			res, err = e.evalAggItem(n.Else, repRow, groupRows, member)
-			if err != nil {
-				return SymVal{}, err
-			}
-			res = e.coerceType(res, n.Type)
-		} else {
-			res = nullValOfType(n.Type)
-		}
-		for i := len(n.Whens) - 1; i >= 0; i-- {
-			c, err := e.evalAggItem(n.Whens[i].Cond, repRow, groupRows, member)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v, err := e.evalAggItem(n.Whens[i].Result, repRow, groupRows, member)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			condTrue := And(Not(c.IsNull), toBoolTerm(c.Val))
-			res = iteSymVal(condTrue, v, res)
-		}
-		return res, nil
-	case *ir.CoalesceExpr:
-		res := nullValOfType(n.Type)
-		for i := len(n.Args) - 1; i >= 0; i-- {
-			v, err := e.evalAggItem(n.Args[i], repRow, groupRows, member)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			res = iteSymVal(Not(v.IsNull), v, res)
-		}
-		return res, nil
-	case *ir.NullIfExpr:
-		l, err := e.evalAggItem(n.Left, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		r, err := e.evalAggItem(n.Right, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		eq := And(Not(l.IsNull), Not(r.IsNull), Eq(l.Val, r.Val))
-		return iteSymVal(eq, nullValOfType(l.Type), l), nil
-	case *ir.CastExpr:
-		a, err := e.evalAggItem(n.Arg, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.coerceType(a, n.TargetType), nil
-	default:
-		return e.evalExpr(ex, repRow)
+		rep.Del = e.sc.Bind("ahav", Or(rep.Del, hv.IsNull, Not(toBoolTerm(hv.Val))))
 	}
+	cols := make([]SymVal, len(agg.Items))
+	for k, it := range agg.Items {
+		v, err := e.evalExpr(it.Expr, rep)
+		if err != nil {
+			return SymTuple{}, err
+		}
+		cols[k] = e.bindVal("ag", v)
+	}
+	return SymTuple{Del: rep.Del, Cols: cols}, nil
 }
 
 func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (SymVal, error) {
@@ -1287,7 +1204,9 @@ func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (Sy
 	vals := make([]SymVal, n)
 	effActive := make([]Term, n)
 	for i := 0; i < n; i++ {
-		v, err := e.evalExpr(a.Arg, rows[i])
+		row := rows[i]
+		row.Del = Not(member[i])
+		v, err := e.evalExpr(a.Arg, row)
 		if err != nil {
 			return SymVal{}, err
 		}
@@ -1612,7 +1531,25 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 }
 
 func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
+	outer := e.active
+	defer func() { e.active = outer }()
+	if row.Del != False {
+		e.active = And(outer, Not(row.Del))
+		row.Del = False // child expressions already inherit this guard
+	}
 	switch n := ex.(type) {
+	case *ir.AggExpr:
+		if row.group == nil {
+			return SymVal{}, fmt.Errorf("aggregate outside group")
+		}
+		e.active = row.group.active
+		return e.evalAggFunc(n, row.group.rows, row.group.member)
+	case *ir.WindowExpr:
+		if vals, ok := row.windows[n]; ok && row.windowIdx < len(vals) {
+			return vals[row.windowIdx], nil
+		}
+		return SymVal{}, fmt.Errorf("window expression not precomputed")
+
 	case *ir.ColRef:
 		if n.OuterDepth > 0 {
 			if n.OuterDepth > len(e.outerRows) {
@@ -1688,6 +1625,11 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		if err != nil {
 			return SymVal{}, err
 		}
+		if n.Op == ir.BinAnd {
+			e.active = And(e.active, Or(l.IsNull, toBoolTerm(l.Val)))
+		} else if n.Op == ir.BinOr {
+			e.active = And(e.active, Or(l.IsNull, Not(toBoolTerm(l.Val))))
+		}
 		r, err := e.evalExpr(n.Right, row)
 		if err != nil {
 			return SymVal{}, err
@@ -1695,41 +1637,43 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return e.applyBinary(n.Op, l, r, n.Type), nil
 
 	case *ir.CaseExpr:
-		var res SymVal
-		if n.Else != nil {
-			var err error
-			res, err = e.evalExpr(n.Else, row)
+		res := nullValOfType(n.Type)
+		remaining := True
+		start := e.active
+		for _, when := range n.Whens {
+			c, err := e.evalExpr(when.Cond, row)
 			if err != nil {
 				return SymVal{}, err
 			}
-			res = e.coerceType(res, n.Type)
-		} else {
-			res = nullValOfType(n.Type)
+			match := And(Not(c.IsNull), toBoolTerm(c.Val))
+			take := And(remaining, match)
+			e.active = And(start, take)
+			v, err := e.evalExpr(when.Result, row)
+			if err != nil {
+				return SymVal{}, err
+			}
+			res = iteSymVal(take, e.coerceType(v, n.Type), res)
+			remaining = e.sc.Bind("remaining", And(remaining, Not(match)))
+			e.active = And(start, remaining)
 		}
-		for i := len(n.Whens) - 1; i >= 0; i-- {
-			c, err := e.evalExpr(n.Whens[i].Cond, row)
+		if n.Else != nil {
+			v, err := e.evalExpr(n.Else, row)
 			if err != nil {
 				return SymVal{}, err
 			}
-			v, err := e.evalExpr(n.Whens[i].Result, row)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			condTrue := And(Not(c.IsNull), toBoolTerm(c.Val))
-			res = iteSymVal(condTrue, v, res)
+			res = iteSymVal(remaining, e.coerceType(v, n.Type), res)
 		}
 		return res, nil
 
 	case *ir.CoalesceExpr:
 		res := nullValOfType(n.Type)
-		for i := len(n.Args) - 1; i >= 0; i-- {
-			v, err := e.evalExpr(n.Args[i], row)
+		for _, arg := range n.Args {
+			v, err := e.evalExpr(arg, row)
 			if err != nil {
 				return SymVal{}, err
 			}
-			v = e.coerceType(v, n.Type)
-			res = iteSymVal(Not(v.IsNull), v, res)
+			res = e.bindVal("co", iteSymVal(res.IsNull, e.coerceType(v, n.Type), res))
+			e.active = And(e.active, v.IsNull)
 		}
 		return res, nil
 
@@ -1843,7 +1787,7 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		for i, r := range sub.Rows {
 			countTerms[i] = Ite(Not(r.Del), One, Zero)
 		}
-		e.sc.Assert(Implies(Not(row.Del), Lte(Add(countTerms...), One)))
+		e.recordError(errCardinality, Gt(Add(countTerms...), One))
 
 		res := nullValOfType(n.Type)
 		for i := len(sub.Rows) - 1; i >= 0; i-- {
@@ -1943,21 +1887,32 @@ func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataTy
 		e.recordIntOverflow(res)
 		return res
 
-	case ir.BinDiv:
-		if e.req.Dialect.IntegerDivisionTruncates() && l.Val.Sort == SortInt && r.Val.Sort == SortInt {
-			divZero := Eq(r.Val, Zero)
-			return SymVal{IsNull: Or(l.IsNull, r.IsNull, divZero), Val: TruncIntDiv(l.Val, r.Val), Type: schema.TypeInt}
+	case ir.BinDiv, ir.BinIntDiv, ir.BinMod:
+		divZero := Eq(r.Val, Zero)
+		if e.req.Dialect == dialect.Postgres {
+			e.recordError(errDivisionByZero, And(Not(l.IsNull), Not(r.IsNull), divZero))
 		}
-		divZero := Eq(ToReal(r.Val), RealLit(0))
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull, divZero), Val: RealDiv(l.Val, r.Val), Type: schema.TypeFloat}
-
-	case ir.BinIntDiv:
-		divZero := Eq(ToInt(r.Val), Zero)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull, divZero), Val: TruncIntDiv(l.Val, r.Val), Type: schema.TypeInt}
-
-	case ir.BinMod:
-		divZero := Eq(ToInt(r.Val), Zero)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull, divZero), Val: TruncIntMod(l.Val, r.Val), Type: schema.TypeInt}
+		isNull := Or(l.IsNull, r.IsNull, divZero)
+		intArgs := l.Val.Sort == SortInt && r.Val.Sort == SortInt
+		if op == ir.BinDiv && (!e.req.Dialect.IntegerDivisionTruncates() || !intArgs) {
+			return SymVal{IsNull: isNull, Val: RealDiv(l.Val, r.Val), Type: schema.TypeFloat}
+		}
+		// DIV and MOD truncate the quotient, not each operand.
+		var quotient Term
+		if intArgs {
+			quotient = TruncIntDiv(l.Val, r.Val)
+		} else {
+			quotient = ToInt(RealDiv(l.Val, r.Val))
+		}
+		if op == ir.BinMod {
+			return SymVal{IsNull: isNull, Val: Sub(l.Val, Mul(r.Val, quotient)), Type: outType, BitWidth: l.BitWidth, Unsigned: l.Unsigned}
+		}
+		res := SymVal{IsNull: isNull, Val: quotient, Type: schema.TypeInt, BitWidth: max(l.BitWidth, r.BitWidth)}
+		if e.req.Dialect == dialect.MySQL {
+			res.BitWidth, res.Unsigned = 64, l.Unsigned || r.Unsigned
+		}
+		e.recordIntOverflow(res)
+		return res
 
 	default:
 		return SymVal{IsNull: True, Val: Zero, Type: outType}

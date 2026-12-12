@@ -33,6 +33,8 @@ type Counterexample struct {
 	Q2Result     QueryOutput           `json:"q2_result"`
 	Q1Overflow   bool                  `json:"q1_overflow,omitempty"`
 	Q2Overflow   bool                  `json:"q2_overflow,omitempty"`
+	Q1Error      string                `json:"q1_error,omitempty"`
+	Q2Error      string                `json:"q2_error,omitempty"`
 	DiffSummary  string                `json:"diff_summary"`
 	LiveVerified bool                  `json:"live_verified,omitempty"`
 	LiveStatus   string                `json:"live_status,omitempty"` // "confirmed", "spurious_filtered", "skipped"
@@ -123,22 +125,36 @@ func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel)
 
 	ce.Q1Result = e.decodeQueryOutput(vals, r1, e.q1OutSym)
 	ce.Q2Result = e.decodeQueryOutput(vals, r2, e.q2OutSym)
-	if e.q1ErrVar != "" {
-		ce.Q1Overflow = vals[e.q1ErrVar].BoolVal
-	}
-	if e.q2ErrVar != "" {
-		ce.Q2Overflow = vals[e.q2ErrVar].BoolVal
-	}
-	if ce.Q1Overflow != ce.Q2Overflow {
-		if ce.Q1Overflow {
-			ce.DiffSummary = "asymmetric integer overflow: q1 overflows its SQL integer type (runtime error) while q2 succeeds"
-		} else {
-			ce.DiffSummary = "asymmetric integer overflow: q2 overflows its SQL integer type (runtime error) while q1 succeeds"
+	decodeError := func(name string, output *QueryOutput) (string, bool) {
+		code := vals[name].IntVal
+		if code != 0 {
+			output.Rows = nil
 		}
+		switch code {
+		case errOverflow:
+			return "numeric overflow", true
+		case errDivisionByZero:
+			return "division by zero", false
+		case errCardinality:
+			return "scalar subquery returned multiple rows", false
+		}
+		return "", false
+	}
+	ce.Q1Error, ce.Q1Overflow = decodeError(e.q1ErrVar, &ce.Q1Result)
+	ce.Q2Error, ce.Q2Overflow = decodeError(e.q2ErrVar, &ce.Q2Result)
+	if ce.Q1Error != ce.Q2Error {
+		ce.DiffSummary = fmt.Sprintf("runtime error mismatch: q1=%s, q2=%s", resultStatus(ce.Q1Error), resultStatus(ce.Q2Error))
 	} else {
 		ce.DiffSummary = summarizeDiff(ce.Q1Result.Rows, ce.Q2Result.Rows, e.req.UseListSemantics)
 	}
 	return ce
+}
+
+func resultStatus(err string) string {
+	if err == "" {
+		return "success"
+	}
+	return err
 }
 
 func (e *encoder) decodeQueryOutput(vals map[string]ModelVal, rel *SymRel, bound []boundRow) QueryOutput {

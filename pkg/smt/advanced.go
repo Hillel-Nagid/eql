@@ -87,10 +87,10 @@ func (e *encoder) evalProjectWithWindows(proj *ir.Project, in *SymRel) (*SymRel,
 
 	rows := make([]SymTuple, n)
 	for i, r := range in.Rows {
-		e.activeRowDel = r.Del
+		r.windows, r.windowIdx = winCache, i
 		cols := make([]SymVal, len(proj.Items))
 		for j, it := range proj.Items {
-			v, err := e.evalExprWithWindowCache(it.Expr, r, i, winCache)
+			v, err := e.evalExpr(it.Expr, r)
 			if err != nil {
 				return nil, err
 			}
@@ -98,110 +98,11 @@ func (e *encoder) evalProjectWithWindows(proj *ir.Project, in *SymRel) (*SymRel,
 		}
 		rows[i] = SymTuple{Del: r.Del, Cols: cols}
 	}
-	e.activeRowDel = False
 	rel := &SymRel{Attrs: proj.Attrs, Rows: rows}
 	if proj.Distinct {
 		rel = e.deduplicate(rel)
 	}
 	return rel, nil
-}
-
-func (e *encoder) evalExprWithWindowCache(ex ir.Expr, row SymTuple, rowIdx int, cache map[*ir.WindowExpr][]SymVal) (SymVal, error) {
-	switch n := ex.(type) {
-	case *ir.WindowExpr:
-		if vals, ok := cache[n]; ok && rowIdx < len(vals) {
-			return vals[rowIdx], nil
-		}
-		return SymVal{}, fmt.Errorf("window expression not precomputed")
-	case *ir.UnaryExpr:
-		a, err := e.evalExprWithWindowCache(n.Arg, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyUnary(n.Op, a, n.Type), nil
-	case *ir.BinaryExpr:
-		l, err := e.evalExprWithWindowCache(n.Left, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		r, err := e.evalExprWithWindowCache(n.Right, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyBinary(n.Op, l, r, n.Type), nil
-	case *ir.CaseExpr:
-		var res SymVal
-		if n.Else != nil {
-			var err error
-			res, err = e.evalExprWithWindowCache(n.Else, row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			res = e.coerceType(res, n.Type)
-		} else {
-			res = nullValOfType(n.Type)
-		}
-		for i := len(n.Whens) - 1; i >= 0; i-- {
-			c, err := e.evalExprWithWindowCache(n.Whens[i].Cond, row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v, err := e.evalExprWithWindowCache(n.Whens[i].Result, row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			condTrue := And(Not(c.IsNull), toBoolTerm(c.Val))
-			res = iteSymVal(condTrue, v, res)
-		}
-		return res, nil
-	case *ir.CoalesceExpr:
-		res := nullValOfType(n.Type)
-		for i := len(n.Args) - 1; i >= 0; i-- {
-			v, err := e.evalExprWithWindowCache(n.Args[i], row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			res = iteSymVal(Not(v.IsNull), v, res)
-		}
-		return res, nil
-	case *ir.NullIfExpr:
-		l, err := e.evalExprWithWindowCache(n.Left, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		r, err := e.evalExprWithWindowCache(n.Right, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		eq := And(Not(l.IsNull), Not(r.IsNull), e.symValEqVal(l, r))
-		return iteSymVal(eq, nullValOfType(l.Type), l), nil
-	case *ir.CastExpr:
-		a, err := e.evalExprWithWindowCache(n.Arg, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyCast(n, a), nil
-	case *ir.RoundExpr:
-		a, err := e.evalExprWithWindowCache(n.Arg, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyRound(a, n.Scale), nil
-	case *ir.FuncExpr:
-		args := make([]SymVal, len(n.Args))
-		for i, a := range n.Args {
-			v, err := e.evalExprWithWindowCache(a, row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			args[i] = v
-		}
-		return e.applyFuncExprVals(n, args), nil
-	default:
-		return e.evalExpr(ex, row)
-	}
 }
 
 // evalWindowExprAll computes one WindowExpr across all N rows in O(N^2) quantifier-free SMT.
@@ -439,7 +340,10 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 					inFrame[j] = e.sc.Bind("wfr", And(inPart, loOK, hiOK))
 				}
 			}
+			outer := e.active
+			e.active = And(outer, Not(rows[i].Del))
 			v, err := e.evalAggFunc(aggExpr, rows, inFrame)
+			e.active = outer
 			if err != nil {
 				return nil, err
 			}
@@ -484,7 +388,10 @@ func (e *encoder) evalLateralJoin(j *ir.Join, left *SymRel) (*SymRel, error) {
 
 	for i := 0; i < len(left.Rows); i++ {
 		e.outerRows = append(e.outerRows, left.Rows[i])
+		outer := e.active
+		e.active = And(outer, Not(left.Rows[i].Del))
 		rightI, err := e.evalQuery(j.Right)
+		e.active = outer
 		e.outerRows = e.outerRows[:len(e.outerRows)-1]
 		if err != nil {
 			return nil, err
@@ -499,9 +406,7 @@ func (e *encoder) evalLateralJoin(j *ir.Join, left *SymRel) (*SymRel, error) {
 
 			onTrue := True
 			if j.On != nil {
-				e.activeRowDel = Not(bothActive)
 				pv, err := e.evalExpr(j.On, SymTuple{Del: Not(bothActive), Cols: combined})
-				e.activeRowDel = False
 				if err != nil {
 					return nil, err
 				}
@@ -556,8 +461,23 @@ func (e *encoder) applyNumericColumnBounds(tblName string, rowIdx int, c schema.
 	}
 }
 
-// recordIntOverflow checks whether an integer arithmetic result exceeds its SQL bit-width
-// on an active row, appending the condition to the current query's overflow slice.
+const (
+	errOverflow int64 = iota + 1
+	errDivisionByZero
+	errCardinality
+)
+
+// Keep the first runtime error in evaluation order, not a constraint that
+// silently excludes the database or a placeholder result (e.g. NULL).
+func (e *encoder) recordError(kind int64, condition Term) {
+	if e.curQuery == 0 {
+		return
+	}
+	code := &e.errors[e.curQuery-1]
+	raised := And(e.active, condition, Eq(*code, Zero))
+	*code = e.sc.Bind("err", Ite(raised, IntLit(kind), *code))
+}
+
 func (e *encoder) recordIntOverflow(res SymVal) {
 	if !e.req.CheckOverflow || res.Type != schema.TypeInt || res.BitWidth <= 0 || res.Val.Sort != SortInt {
 		return
@@ -566,12 +486,7 @@ func (e *encoder) recordIntOverflow(res SymVal) {
 	if !ok {
 		return
 	}
-	ov := e.sc.Bind("ovf", And(Not(e.activeRowDel), Not(res.IsNull), Or(Lt(res.Val, minT), Gt(res.Val, maxT))))
-	if e.curQuery == 1 {
-		e.q1Overflows = append(e.q1Overflows, ov)
-	} else if e.curQuery == 2 {
-		e.q2Overflows = append(e.q2Overflows, ov)
-	}
+	e.recordError(errOverflow, And(Not(res.IsNull), Or(Lt(res.Val, minT), Gt(res.Val, maxT))))
 }
 
 // applyRound implements SQL half-away-from-zero rounding: ROUND(x, scale).

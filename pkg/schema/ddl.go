@@ -34,13 +34,23 @@ func ParseDDL(d dialect.Dialect, ddl string) (*Schema, []string, error) {
 }
 
 func parseMySQLDDL(ddl string) (*Schema, []string, error) {
+	s := &ddlState{Schema: Schema{Dialect: dialect.MySQL}}
 	p := parser.New()
 	stmts, _, err := p.Parse(ddl, "", "")
+	if err != nil {
+		stripped, skipped, stripErr := stripMySQLRoutines(ddl)
+		if stripErr != nil {
+			return nil, nil, stripErr
+		}
+		if skipped {
+			s.warn("ignored mysqldump DELIMITER blocks (routines and triggers)")
+			stmts, _, err = p.Parse(stripped, "", "")
+		}
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("mysql DDL syntax error: %w", err)
 	}
 
-	s := &ddlState{Schema: Schema{Dialect: dialect.MySQL}}
 	collations := make(map[string]string)
 
 	for _, stmt := range stmts {
@@ -204,7 +214,7 @@ func parseMySQLDDL(ddl string) (*Schema, []string, error) {
 			if err := s.scope(st.DBName); err != nil {
 				return nil, s.warnings, err
 			}
-		case *ast.SetStmt, *ast.CreateDatabaseStmt, *ast.LockTablesStmt, *ast.UnlockTablesStmt:
+		case *ast.SetStmt, *ast.CreateDatabaseStmt, *ast.LockTablesStmt, *ast.UnlockTablesStmt, *ast.InsertStmt:
 			// Benign migration/dump session statements; ignore silently.
 
 		default:
@@ -519,7 +529,7 @@ func mysqlCheckLit(e ast.ExprNode) (*CheckLiteral, bool) {
 }
 
 func parsePostgresDDL(ddl string) (*Schema, []string, error) {
-	res, err := pg_query.Parse(ddl, pg_query.ParseDefault)
+	res, err := parsePGDump(ddl)
 	if err != nil {
 		return nil, nil, fmt.Errorf("postgres DDL syntax error: %w", err)
 	}
@@ -750,6 +760,7 @@ func parsePostgresDDL(ddl string) (*Schema, []string, error) {
 		// Benign pg_dump / migration statements: ignore silently.
 		if raw.Stmt.GetVariableSetStmt() != nil ||
 			raw.Stmt.GetSelectStmt() != nil ||
+			raw.Stmt.GetInsertStmt() != nil ||
 			raw.Stmt.GetCommentStmt() != nil ||
 			raw.Stmt.GetCreateSeqStmt() != nil ||
 			raw.Stmt.GetAlterSeqStmt() != nil ||

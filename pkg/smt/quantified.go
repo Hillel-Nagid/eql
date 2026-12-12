@@ -41,9 +41,12 @@ func (e *encoder) evalSubqueryComparison(n *ir.InSubqueryExpr, row SymTuple, eva
 		// The frontend requires a provably at-most-one-row RHS. An empty
 		// single-row subquery supplies a row of NULLs, not an empty set.
 		rhs := makeNullCols(sub.Attrs)
-		for _, r := range sub.Rows {
-			rhs = e.iteVals(Not(r.Del), r.Cols, rhs)
+		active := make([]Term, len(sub.Rows))
+		for i, r := range sub.Rows {
+			active[i] = Not(r.Del)
+			rhs = e.iteVals(active[i], r.Cols, rhs)
 		}
+		e.trace.subqueries = append(e.trace.subqueries, e.members("SINGLE ROW", sub.Rows, active))
 		return ir.CompareRows(op, lhs, rhs, combine), nil
 	}
 
@@ -55,12 +58,28 @@ func (e *encoder) evalSubqueryComparison(n *ir.InSubqueryExpr, row SymTuple, eva
 	}
 	identity := SymVal{IsNull: False, Val: BoolLit(n.All), Type: schema.TypeBool}
 	acc := identity
-	for _, r := range sub.Rows {
+	comparisons := make([]SymVal, len(sub.Rows))
+	for i, r := range sub.Rows {
 		cmp := ir.CompareRows(op, lhs, r.Cols, combine)
-		acc = combine(fold, acc, iteSymVal(r.Del, identity, cmp))
+		comparisons[i] = iteSymVal(r.Del, identity, cmp)
+		acc = combine(fold, acc, comparisons[i])
+	}
+	// Keep exactly the witnesses to the folded truth value. In particular
+	// UNKNOWN rows do not explain IN when another row was a TRUE match.
+	witnesses := make([]Term, len(comparisons))
+	for i, cmp := range comparisons {
+		witnesses[i] = And(Not(sub.Rows[i].Del), e.symValNullSafeEq(acc, cmp))
+	}
+	label := "IN"
+	if n.All {
+		label = "ALL"
+	} else if op != ir.BinEq {
+		label = "ANY"
 	}
 	if n.Not {
+		label = "NOT " + label
 		acc = e.applyUnary(ir.UnaryNot, acc, schema.TypeBool)
 	}
+	e.trace.subqueries = append(e.trace.subqueries, e.members(label, sub.Rows, witnesses))
 	return acc, nil
 }

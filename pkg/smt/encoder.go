@@ -44,6 +44,7 @@ type SymArray struct {
 type SymTuple struct {
 	Del  Term
 	Cols []SymVal
+	why  *lineage
 
 	// Temporary expression scope, only set on copies used during evaluation.
 	group     *groupScope
@@ -185,6 +186,7 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 	if enc.rewriteLimitErrorVar != "" {
 		evalVars = append(evalVars, enc.rewriteLimitErrorVar)
 	}
+	evalVars = append(evalVars, enc.trace.vars...)
 
 	scriptStr := enc.sc.Render(evalVars)
 	res := eng.Solver.Solve(ctx, scriptStr, req.Timeout)
@@ -210,6 +212,7 @@ type encoder struct {
 	tableOrder []string
 	cteEnv     map[string]*SymRel
 	outerRows  []SymTuple
+	trace      provenance
 
 	curQuery             int
 	active               Term // execution guard including outer rows and conditional branches
@@ -611,7 +614,7 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 			e.applyNumericBounds(del, &cols[j])
 			e.applyTemporalColumnBounds(c, del, isNull, val)
 		}
-		rows[i] = SymTuple{Del: del, Cols: cols}
+		rows[i] = SymTuple{Del: del, Cols: cols, why: &lineage{source: RowRef{Table: strings.ToLower(tbl.Name), Row: i}}}
 
 		// Symmetry breaking for 0..N cardinality: active rows always form a prefix [0..k-1].
 		if i > 0 {
@@ -908,6 +911,9 @@ func (e *encoder) evalCheckExpr(chk *schema.CheckExpr, tbl *schema.Table, row Sy
 }
 
 func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
+	// Expression subqueries attach to their enclosing operator only.
+	mark := len(e.trace.subqueries)
+	defer func() { e.trace.subqueries = e.trace.subqueries[:mark] }()
 	switch n := q.(type) {
 	case *ir.With:
 		saved := make(map[string]*SymRel, len(e.cteEnv))
@@ -950,7 +956,7 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 				}
 				cols[j] = e.coerceType(v, n.Attrs[j].Type)
 			}
-			rows[i] = SymTuple{Del: False, Cols: cols}
+			rows[i] = SymTuple{Del: False, Cols: cols, why: derive("VALUES")}
 		}
 		return &SymRel{Attrs: n.Attrs, Rows: rows}, nil
 
@@ -968,13 +974,16 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		}
 		rows := make([]SymTuple, len(in.Rows))
 		for i, r := range in.Rows {
+			mark := len(e.trace.subqueries)
 			pred, err := e.evalExpr(n.Pred, r)
 			if err != nil {
 				return nil, err
 			}
 			predTrue := And(Not(pred.IsNull), toBoolTerm(pred.Val))
 			del := e.sc.Bind("fdel", Or(r.Del, Not(predTrue)))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			why := e.trace.finish("WHERE", r.why, mark)
+			e.recordRejection(why, r.Del, del, pred.IsNull)
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: why}
 		}
 		return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
 
@@ -996,10 +1005,18 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 			}
 		}
 		if hasWin {
-			return e.evalProjectWithWindows(n, in)
+			out, err := e.evalProjectWithWindows(n, in)
+			if err != nil {
+				return nil, err
+			}
+			for i := range out.Rows {
+				out.Rows[i].why = derive("WINDOW", in.Rows[i].why)
+			}
+			return out, nil
 		}
 		rows := make([]SymTuple, len(in.Rows))
 		for i, r := range in.Rows {
+			mark := len(e.trace.subqueries)
 			cols := make([]SymVal, len(n.Items))
 			for j, it := range n.Items {
 				v, err := e.evalExpr(it.Expr, r)
@@ -1008,7 +1025,7 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 				}
 				cols[j] = e.bindVal("p", v)
 			}
-			rows[i] = SymTuple{Del: r.Del, Cols: cols}
+			rows[i] = SymTuple{Del: r.Del, Cols: cols, why: e.trace.finish("SELECT", r.why, mark)}
 		}
 		rel := &SymRel{Attrs: n.Attrs, Rows: rows}
 		if n.Distinct {
@@ -1075,6 +1092,7 @@ func (e *encoder) evalJoin(j *ir.Join, attrs []ir.Attr, fields []int) (*SymRel, 
 			combined = append(combined, right.Rows[k].Cols...)
 			bothActive := And(Not(left.Rows[i].Del), Not(right.Rows[k].Del))
 
+			mark := len(e.trace.subqueries)
 			onTrue := True
 			if j.On != nil {
 				pv, err := e.evalExpr(j.On, SymTuple{Del: Not(bothActive), Cols: combined})
@@ -1086,11 +1104,14 @@ func (e *encoder) evalJoin(j *ir.Join, attrs []ir.Attr, fields []int) (*SymRel, 
 			m := e.sc.Bind("jm", And(bothActive, onTrue))
 			match[i][k] = m
 			if !keyed {
-				emit(SymTuple{Del: Not(m), Cols: combined})
+				why := derive(string(j.Type)+" JOIN", left.Rows[i].why, right.Rows[k].why)
+				emit(SymTuple{Del: Not(m), Cols: combined, why: e.trace.finish("ON", why, mark)})
 			}
 		}
 		if keyed {
-			emit(e.keyedRow(left.Rows[i], right, match[i]))
+			row := e.keyedRow(left.Rows[i], right, match[i])
+			row.why = derive(string(j.Type)+" JOIN", left.Rows[i].why, e.members("ON", right.Rows, match[i]))
+			emit(row)
 		}
 	}
 
@@ -1101,7 +1122,7 @@ func (e *encoder) evalJoin(j *ir.Join, attrs []ir.Attr, fields []int) (*SymRel, 
 			combined := make([]SymVal, 0, len(left.Rows[i].Cols)+len(nullRightCols))
 			combined = append(combined, left.Rows[i].Cols...)
 			combined = append(combined, nullRightCols...)
-			emit(SymTuple{Del: padDel, Cols: combined})
+			emit(SymTuple{Del: padDel, Cols: combined, why: derive("JOIN (unmatched left)", left.Rows[i].why)})
 		}
 	}
 
@@ -1116,7 +1137,7 @@ func (e *encoder) evalJoin(j *ir.Join, attrs []ir.Attr, fields []int) (*SymRel, 
 			combined := make([]SymVal, 0, len(nullLeftCols)+len(right.Rows[k].Cols))
 			combined = append(combined, nullLeftCols...)
 			combined = append(combined, right.Rows[k].Cols...)
-			emit(SymTuple{Del: padDel, Cols: combined})
+			emit(SymTuple{Del: padDel, Cols: combined, why: derive("JOIN (unmatched right)", right.Rows[k].why)})
 		}
 	}
 
@@ -1207,12 +1228,21 @@ func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
 // Aggregate arguments run on group members before HAVING or scalar CASE guards.
 func (e *encoder) evalGroup(agg *ir.Aggregate, rep SymTuple, rows []SymTuple, member []Term) (SymTuple, error) {
 	rep.group = &groupScope{rows: rows, member: member, active: And(e.active, Not(rep.Del))}
+	op := "AGGREGATE"
+	if len(agg.GroupBy) > 0 {
+		op = "GROUP BY"
+	}
+	why := e.members(op, rows, member)
+	mark := len(e.trace.subqueries)
 	if agg.Having != nil {
 		hv, err := e.evalExpr(agg.Having, rep)
 		if err != nil {
 			return SymTuple{}, err
 		}
+		inputDel := rep.Del
 		rep.Del = e.sc.Bind("ahav", Or(rep.Del, hv.IsNull, Not(toBoolTerm(hv.Val))))
+		why = e.trace.finish("HAVING", why, mark)
+		e.recordRejection(why, inputDel, rep.Del, hv.IsNull)
 	}
 	cols := make([]SymVal, len(agg.Items))
 	for k, it := range agg.Items {
@@ -1222,7 +1252,7 @@ func (e *encoder) evalGroup(agg *ir.Aggregate, rep SymTuple, rows []SymTuple, me
 		}
 		cols[k] = e.bindVal("ag", v)
 	}
-	return SymTuple{Del: rep.Del, Cols: cols}, nil
+	return SymTuple{Del: rep.Del, Cols: cols, why: e.trace.finish("SELECT", why, mark)}, nil
 }
 
 func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (SymVal, error) {
@@ -1377,7 +1407,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 		for c := range outAttrs {
 			cols[c] = e.coerceType(r.Cols[c], outAttrs[c].Type)
 		}
-		return SymTuple{Del: r.Del, Cols: cols}
+		return SymTuple{Del: r.Del, Cols: cols, why: derive(string(s.Op), r.why)}
 	}
 
 	lRows := make([]SymTuple, len(left.Rows))
@@ -1404,7 +1434,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 			inRight := e.rowExistsIn(r, rRows)
 			dupLeft := e.rowExistsIn(r, lRows[:i])
 			del := e.sc.Bind("isd", Or(r.Del, dupLeft, Not(inRight)))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: e.intersection(r, rRows)}
 		}
 		return &SymRel{Attrs: outAttrs, Rows: rows}, nil
 
@@ -1414,7 +1444,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 			occLeft := e.rowMultiplicity(r, lRows[:i+1])
 			occRight := e.rowMultiplicity(r, rRows)
 			del := e.sc.Bind("isad", Or(r.Del, Gt(occLeft, occRight)))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: e.intersection(r, rRows)}
 		}
 		return &SymRel{Attrs: outAttrs, Rows: rows}, nil
 
@@ -1424,7 +1454,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 			inRight := e.rowExistsIn(r, rRows)
 			dupLeft := e.rowExistsIn(r, lRows[:i])
 			del := e.sc.Bind("exd", Or(r.Del, dupLeft, inRight))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: r.why}
 		}
 		return &SymRel{Attrs: outAttrs, Rows: rows}, nil
 
@@ -1434,7 +1464,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 			occLeft := e.rowMultiplicity(r, lRows[:i+1])
 			occRight := e.rowMultiplicity(r, rRows)
 			del := e.sc.Bind("exad", Or(r.Del, Lte(occLeft, occRight)))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: r.why}
 		}
 		return &SymRel{Attrs: outAttrs, Rows: rows}, nil
 
@@ -1492,6 +1522,7 @@ func (e *encoder) evalSort(s *ir.Sort) (*SymRel, error) {
 	outRows := make([]SymTuple, n)
 	for i := 0; i < n; i++ {
 		outRows[i] = items[i].row
+		outRows[i].why = derive("ORDER BY", items[i].row.why)
 	}
 	return &SymRel{Attrs: in.Attrs, Rows: outRows}, nil
 }
@@ -1563,7 +1594,8 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 		if hasCount {
 			keep = And(keep, Or(countIsNull, Lt(rank, Add(offsetTerm, countTerm))))
 		}
-		rows[i] = SymTuple{Del: e.sc.Bind("ldel", Not(keep)), Cols: r.Cols}
+		rows[i] = SymTuple{Del: e.sc.Bind("ldel", Not(keep)), Cols: r.Cols, why: derive("LIMIT/OFFSET", r.why)}
+		e.recordRejection(rows[i].why, r.Del, rows[i].Del, False)
 	}
 	return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
 }
@@ -1658,6 +1690,14 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		a, err := e.evalExpr(n.Arg, row)
 		if err != nil {
 			return SymVal{}, err
+		}
+		// PostgreSQL can lower NOT IN / NOT EXISTS as a separate unary NOT.
+		if n.Op == ir.UnaryNot {
+			switch n.Arg.(type) {
+			case *ir.InSubqueryExpr, *ir.ExistsExpr:
+				sub := e.trace.subqueries[len(e.trace.subqueries)-1]
+				sub.op = "NOT " + sub.op
+			}
 		}
 		return e.applyUnary(n.Op, a, n.Type), nil
 
@@ -1787,9 +1827,12 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 			activeTerms[i] = Not(r.Del)
 		}
 		exVal := e.sc.Bind("ex", Or(activeTerms...))
+		op := "EXISTS"
 		if n.Not {
+			op = "NOT EXISTS"
 			exVal = Not(exVal)
 		}
+		e.trace.subqueries = append(e.trace.subqueries, e.members(op, sub.Rows, activeTerms))
 		return SymVal{IsNull: False, Val: exVal, Type: schema.TypeBool}, nil
 
 	case *ir.ScalarSubqueryExpr:
@@ -1807,10 +1850,13 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		e.recordError(errCardinality, Gt(Add(countTerms...), One))
 
 		res := nullValOfType(n.Type)
+		active := make([]Term, len(sub.Rows))
 		for i := len(sub.Rows) - 1; i >= 0; i-- {
 			v := e.coerceType(sub.Rows[i].Cols[0], n.Type)
-			res = iteSymVal(Not(sub.Rows[i].Del), v, res)
+			active[i] = Not(sub.Rows[i].Del)
+			res = iteSymVal(active[i], v, res)
 		}
+		e.trace.subqueries = append(e.trace.subqueries, e.members("SCALAR SUBQUERY", sub.Rows, active))
 		return res, nil
 
 	default:
@@ -2000,7 +2046,8 @@ func (e *encoder) deduplicate(rel *SymRel) *SymRel {
 	rows := make([]SymTuple, len(rel.Rows))
 	for i, r := range rel.Rows {
 		dupEarlier := e.rowExistsIn(r, rel.Rows[:i])
-		rows[i] = SymTuple{Del: e.sc.Bind("ddel", Or(r.Del, dupEarlier)), Cols: r.Cols}
+		rows[i] = SymTuple{Del: e.sc.Bind("ddel", Or(r.Del, dupEarlier)), Cols: r.Cols, why: derive("DISTINCT", r.why)}
+		e.recordRejection(rows[i].why, r.Del, rows[i].Del, False)
 	}
 	return &SymRel{Attrs: rel.Attrs, Rows: rows}
 }
@@ -2125,6 +2172,7 @@ func (e *encoder) iteTuple(cond Term, a, b SymTuple) SymTuple {
 	return SymTuple{
 		Del:  e.sc.Bind("sd", Ite(cond, a.Del, b.Del)),
 		Cols: cols,
+		why:  &lineage{guard: e.observe(cond), inputs: []*lineage{a.why, b.why}},
 	}
 }
 

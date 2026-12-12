@@ -39,6 +39,8 @@ type Counterexample struct {
 	LiveVerified bool                  `json:"live_verified,omitempty"`
 	LiveStatus   string                `json:"live_status,omitempty"` // "confirmed", "spurious_filtered", "skipped"
 	Minimized    bool                  `json:"minimized,omitempty"`
+	Explanation  *Explanation          `json:"explanation,omitempty"`
+	Fixture      *ReplayFixture        `json:"fixture,omitempty"`
 }
 
 func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel) *Counterexample {
@@ -113,6 +115,7 @@ func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel)
 	} else {
 		ce.DiffSummary = summarizeDiff(ce.Q1Result.Rows, ce.Q2Result.Rows, e.req.UseListSemantics)
 	}
+	ce.Explanation = e.explain(ce, vals, r1, r2)
 	return ce
 }
 

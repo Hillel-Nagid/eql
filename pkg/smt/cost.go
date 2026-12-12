@@ -40,6 +40,19 @@ func (req VerifyRequest) tableBound(name string) int {
 	return req.Bound
 }
 
+// Array parameters use their own bounds, independently of table cardinality.
+func (req VerifyRequest) arraySlots(name string) int64 {
+	if req.Parameters != nil {
+		if p, ok := req.Parameters.Inputs[strings.ToLower(name)]; ok && p.MaxLength != nil {
+			return int64(max(0, *p.MaxLength))
+		}
+	}
+	if req.ArrayBound > 0 {
+		return int64(req.ArrayBound)
+	}
+	return DefaultArrayBound
+}
+
 // EstimateEncodingCost estimates the whole-query fallback before allocating any
 // symbolic relations. Count candidate slots (including DEL slots), not expected
 // result rows: a WHERE false, DISTINCT or LIMIT does not shrink the encoding.
@@ -94,6 +107,17 @@ func planEncoding(req VerifyRequest) (encodingPlan, error) {
 	if req.Schema == nil {
 		p.req.Schema = &schema.Schema{}
 	}
+	if req.Parameters != nil {
+		for name, input := range req.Parameters.Inputs {
+			p.charge(1)
+			if input.IsArray {
+				p.charge(req.arraySlots(name))
+			}
+		}
+		for _, pred := range req.Parameters.Predicates {
+			p.expr(pred, 1, 1)
+		}
+	}
 	needed := (&encoder{req: p.req}).collectNeededTables()
 	rows := make(map[string]int64, len(needed))
 	for _, name := range needed {
@@ -147,6 +171,17 @@ func (p *encodingPlan) query(q ir.Query, calls int64) int64 {
 			return count
 		}
 		return int64(p.req.tableBound(n.Table))
+	case *ir.ArrayScan:
+		// UNNEST zips inputs with NULL padding, not a Cartesian product.
+		p.closed = false
+		n.WalkInputs(func(x ir.Expr) { p.expr(x, calls, 1) })
+		for _, input := range n.Inputs {
+			if input.Param != nil {
+				rows = max(rows, p.req.arraySlots(input.Param.Name))
+			} else {
+				rows = max(rows, int64(len(input.Elements)))
+			}
+		}
 	case *ir.Values:
 		rows = int64(len(n.Rows))
 		for _, row := range n.Rows {
@@ -274,6 +309,10 @@ func (p *encodingPlan) expr(ex ir.Expr, calls, groupSize int64) {
 	case *ir.UnaryExpr:
 		child(n.Arg)
 	case *ir.BinaryExpr:
+		if n.Op == ir.BinDiv || n.Op == ir.BinIntDiv || n.Op == ir.BinMod {
+			// Runtime errors are observable in evaluation order.
+			p.closed = false
+		}
 		child(n.Left)
 		child(n.Right)
 	case *ir.NullIfExpr:
@@ -302,10 +341,10 @@ func (p *encodingPlan) expr(ex ir.Expr, calls, groupSize int64) {
 	case *ir.ArrayAnyExpr:
 		p.closed = false
 		child(n.Elem)
-		p.charge(calls, int64(p.req.Bound))
+		p.charge(calls, p.req.arraySlots(n.ArrayParam))
 	case *ir.ArrayCardinalityExpr:
 		p.closed = false
-		p.charge(calls, int64(p.req.Bound))
+		p.charge(calls, p.req.arraySlots(n.ArrayParam))
 	case *ir.InSubqueryExpr:
 		p.closed = false
 		for _, a := range n.Exprs {
@@ -326,6 +365,7 @@ func (p *encodingPlan) expr(ex ir.Expr, calls, groupSize int64) {
 		p.expr(n.Arg, product(calls, groupSize), groupSize)
 	case *ir.WindowExpr:
 		p.closed = false
+		child(n.Default)
 		p.charge(calls, groupSize, int64(1+len(n.PartitionBy)+len(n.OrderBy)))
 		if n.Func == ir.WinDenseRank || n.Distinct {
 			p.charge(calls, groupSize, groupSize)

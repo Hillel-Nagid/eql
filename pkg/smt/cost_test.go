@@ -9,6 +9,7 @@ import (
 
 	"eql/pkg/dialect"
 	"eql/pkg/frontend"
+	"eql/pkg/ir"
 	"eql/pkg/schema"
 	"eql/pkg/smt"
 )
@@ -82,6 +83,24 @@ func TestCostGuardBeforeEncoding(t *testing.T) {
 	}
 	req.MaxEncodingCost = 0
 	if got := smt.NewEngine("").VerifyAtBound(context.Background(), req); got.Status != smt.StatusUnsat {
+		t.Fatal(got)
+	}
+}
+
+func TestEstimateIndependentArrayBounds(t *testing.T) {
+	req := scaleRequest(t, `CREATE TABLE t (id int)`,
+		`SELECT id FROM unnest($1::int[]) u(id)`, `SELECT 1`)
+	req.ArrayBound = 2
+	small, err := smt.EstimateEncodingCost(req)
+	if err != nil || small >= smt.DefaultMaxEncodingCost {
+		t.Fatalf("small array: cost=%d err=%v", small, err)
+	}
+	size := 1000
+	req.Parameters = &smt.ParameterDomain{Inputs: map[string]smt.Parameter{
+		"$1": {ParamRef: ir.ParamRef{Name: "$1", IsArray: true, Type: schema.TypeInt}, MaxLength: &size},
+	}}
+	got := smt.NewEngine("should-not-run").VerifyAtBound(context.Background(), req)
+	if got.Status != smt.StatusUnknown || got.EncodingCost < smt.DefaultMaxEncodingCost {
 		t.Fatal(got)
 	}
 }

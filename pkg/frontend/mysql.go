@@ -23,6 +23,8 @@ type mysqlLowerer struct {
 	issues       []Issue
 	inAgg        bool
 	namedWindows map[string]*ast.WindowSpec
+	paramMeta    map[int]ParamMeta
+	paramSeq     int
 }
 
 func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
@@ -36,8 +38,11 @@ func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 		return l.finish(nil)
 	}
 
+	rewritten, pmeta := PreprocessParams(dialect.MySQL, trimmed)
+	l.paramMeta = pmeta
+
 	p := parser.New()
-	stmts, _, err := p.Parse(trimmed, "", "")
+	stmts, _, err := p.Parse(rewritten, "", "")
 	if err != nil {
 		l.addBlocking(CodeSyntaxError, CategorySyntax, "mysql_syntax",
 			fmt.Sprintf("MySQL syntax error: %s", err.Error()),
@@ -54,6 +59,8 @@ func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 			"pass exactly one read-only SELECT query per input")
 		return l.finish(nil)
 	}
+
+	assignMySQLParamOrders(stmts[0])
 
 	rootScope := NewRootScope(s)
 	var q ir.Query
@@ -309,18 +316,17 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 			"use a SELECT query against schema tables")
 		return nil
 	}
-	if st.From == nil || st.From.TableRefs == nil {
-		l.addBlocking(CodeMissingFrom, CategoryUnsupported, "SELECT without FROM",
-			"SELECT queries without a FROM clause are not supported by VeriEQL",
-			"ensure queries reference at least one table or CTE in FROM")
-		return nil
-	}
-
 	// Build child scope for this SELECT block.
 	sc := baseScope.Child()
-	fromQ := l.lowerJoin(st.From.TableRefs, sc)
-	if fromQ == nil {
-		return nil
+	var fromQ ir.Query
+	if st.From == nil || st.From.TableRefs == nil {
+		// SELECT without FROM evaluates against a single 0-column row.
+		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: nil}
+	} else {
+		fromQ = l.lowerJoin(st.From.TableRefs, sc)
+		if fromQ == nil {
+			return nil
+		}
 	}
 	sc.Attrs = fromQ.OutputAttrs()
 	for _, a := range sc.Attrs {
@@ -594,7 +600,17 @@ func (l *mysqlLowerer) lowerJoin(j *ast.Join, sc *Scope) ir.Query {
 	if j.Right == nil {
 		return leftQ
 	}
-	rightQ := l.lowerResultSetNode(j.Right, sc)
+	isLat := false
+	if ts, ok := j.Right.(*ast.TableSource); ok && ts.Lateral {
+		isLat = true
+		l.profile.HasCorrelatedSubq = true
+	}
+	rightScope := sc
+	if isLat {
+		rightScope = sc.Child()
+		rightScope.Attrs = leftQ.OutputAttrs()
+	}
+	rightQ := l.lowerResultSetNode(j.Right, rightScope)
 	if rightQ == nil {
 		return nil
 	}
@@ -611,6 +627,11 @@ func (l *mysqlLowerer) lowerJoin(j *ast.Join, sc *Scope) ir.Query {
 		jt = ir.JoinLeft
 		l.profile.HasOuterJoin = true
 	case ast.RightJoin:
+		if isLat {
+			l.addBlocking(CodeLateralJoin, CategoryUnsupported, "RIGHT LATERAL",
+				"RIGHT JOIN LATERAL is invalid in MySQL", "")
+			return nil
+		}
 		jt = ir.JoinRight
 		l.profile.HasOuterJoin = true
 	default:
@@ -654,11 +675,12 @@ func (l *mysqlLowerer) lowerJoin(j *ast.Join, sc *Scope) ir.Query {
 	}
 
 	return &ir.Join{
-		Type:  jt,
-		Left:  leftQ,
-		Right: rightQ,
-		On:    onExpr,
-		Attrs: combined,
+		Type:    jt,
+		Left:    leftQ,
+		Right:   rightQ,
+		On:      onExpr,
+		Lateral: isLat,
+		Attrs:   combined,
 	}
 }
 
@@ -732,24 +754,48 @@ func (l *mysqlLowerer) lowerOrderBy(ob *ast.OrderByClause, input ir.Query, outSc
 
 func (l *mysqlLowerer) lowerLimit(lim *ast.Limit, input ir.Query) ir.Query {
 	var countPtr *int64
+	var countExpr ir.Expr
 	var offset int64
-	if lim.Count != nil {
-		v, ok := extractMySQLIntLit(lim.Count)
-		if !ok || v < 0 {
-			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "LIMIT",
-				"LIMIT count must be a non-negative integer constant", "")
-			return nil
-		}
-		countPtr = &v
-	}
+	var offsetExpr ir.Expr
+	// Note: in MySQL syntax `LIMIT offset, count`, Offset appears before Count in SQL text,
+	// whereas in `LIMIT count OFFSET offset`, Count appears first. Handle parameter order cleanly.
 	if lim.Offset != nil {
-		v, ok := extractMySQLIntLit(lim.Offset)
-		if !ok || v < 0 {
+		if v, ok := extractMySQLIntLit(lim.Offset); ok {
+			if v < 0 {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "OFFSET",
+					"OFFSET must be non-negative", "")
+				return nil
+			}
+			offset = v
+		} else if pm, ok := lim.Offset.(*test_driver.ParamMarkerExpr); ok {
+			p := l.makeMySQLParamRef(pm)
+			p.Type = schema.TypeInt
+			offsetExpr = p
+			l.profile.HasSymbolicLimit = true
+		} else {
 			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "OFFSET",
-				"OFFSET must be a non-negative integer constant", "")
+				"OFFSET must be a non-negative integer constant or query parameter", "")
 			return nil
 		}
-		offset = v
+	}
+	if lim.Count != nil {
+		if v, ok := extractMySQLIntLit(lim.Count); ok {
+			if v < 0 {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "LIMIT",
+					"LIMIT count must be non-negative", "")
+				return nil
+			}
+			countPtr = &v
+		} else if pm, ok := lim.Count.(*test_driver.ParamMarkerExpr); ok {
+			p := l.makeMySQLParamRef(pm)
+			p.Type = schema.TypeInt
+			countExpr = p
+			l.profile.HasSymbolicLimit = true
+		} else {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "LIMIT",
+				"LIMIT count must be a non-negative integer constant or query parameter", "")
+			return nil
+		}
 	}
 	total := offset
 	if countPtr != nil {
@@ -758,7 +804,71 @@ func (l *mysqlLowerer) lowerLimit(lim *ast.Limit, input ir.Query) ir.Query {
 	if total > l.profile.MaxLimitOffset {
 		l.profile.MaxLimitOffset = total
 	}
-	return &ir.Limit{Input: input, Count: countPtr, Offset: offset}
+	return &ir.Limit{
+		Input:      input,
+		Count:      countPtr,
+		CountExpr:  countExpr,
+		Offset:     offset,
+		OffsetExpr: offsetExpr,
+	}
+}
+
+func (l *mysqlLowerer) makeMySQLParamRef(pm *test_driver.ParamMarkerExpr) *ir.ParamRef {
+	l.paramSeq++
+	idx := l.paramSeq
+	if pm != nil && pm.Order > 0 {
+		idx = pm.Order
+	}
+	l.profile.HasSymbolicParams = true
+	if m, ok := l.paramMeta[idx]; ok {
+		return &ir.ParamRef{
+			Name:     m.Name,
+			Index:    idx,
+			Type:     schema.TypeUnknown,
+			Nullable: m.Nullable,
+			IsArray:  m.IsArray,
+		}
+	}
+	return &ir.ParamRef{
+		Name:     fmt.Sprintf("$%d", idx),
+		Index:    idx,
+		Type:     schema.TypeUnknown,
+		Nullable: true,
+	}
+}
+
+type mysqlParamCollector struct {
+	markers []*test_driver.ParamMarkerExpr
+}
+
+func (c *mysqlParamCollector) Enter(n ast.Node) (ast.Node, bool) {
+	if pm, ok := n.(*test_driver.ParamMarkerExpr); ok {
+		c.markers = append(c.markers, pm)
+	}
+	return n, false
+}
+
+func (c *mysqlParamCollector) Leave(n ast.Node) (ast.Node, bool) {
+	return n, true
+}
+
+// assignMySQLParamOrders assigns 1-based SQL source-order indices to every '?'
+// ParamMarkerExpr in stmt based on byte Offset, independent of AST lowering order.
+func assignMySQLParamOrders(stmt ast.StmtNode) {
+	col := &mysqlParamCollector{}
+	stmt.Accept(col)
+	slices.SortFunc(col.markers, func(a, b *test_driver.ParamMarkerExpr) int {
+		if a.Offset < b.Offset {
+			return -1
+		}
+		if a.Offset > b.Offset {
+			return 1
+		}
+		return 0
+	})
+	for i, pm := range col.markers {
+		pm.Order = i + 1
+	}
 }
 
 func (l *mysqlLowerer) lowerGroupOrOrderExpr(e ast.ExprNode, sc *Scope, projItems []ir.ProjectItem, isOrderBy bool) ir.Expr {
@@ -823,6 +933,12 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 
 	case *test_driver.ValueExpr:
 		return lowerMySQLValue(n)
+
+	case *test_driver.ParamMarkerExpr:
+		return l.makeMySQLParamRef(n)
+
+	case *ast.TimeUnitExpr:
+		return &ir.Literal{Type: schema.TypeString, StrVal: strings.ToUpper(n.Unit.String())}
 
 	case *ast.UnaryOperationExpr:
 		arg := l.lowerExpr(n.V, sc, allowAgg)
@@ -952,6 +1068,33 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 			}
 			list = append(list, ex)
 		}
+		// sqlc.slice(...) inside IN (...) -> symbolic array membership!
+		if len(list) == 1 {
+			if p, ok := list[0].(*ir.ParamRef); ok && p.IsArray {
+				elemType := p.Type
+				if elemType == schema.TypeUnknown {
+					elemType = lhs.ExprType()
+				}
+				if n.Not {
+					return &ir.ArrayAnyExpr{
+						Elem:       lhs,
+						ArrayParam: p.Name,
+						ElemType:   elemType,
+						Op:         ir.BinNeq,
+						All:        true,
+						Nullable:   p.Nullable,
+					}
+				}
+				return &ir.ArrayAnyExpr{
+					Elem:       lhs,
+					ArrayParam: p.Name,
+					ElemType:   elemType,
+					Op:         ir.BinEq,
+					All:        false,
+					Nullable:   p.Nullable,
+				}
+			}
+		}
 		return &ir.InListExpr{Expr: lhs, List: list, Not: n.Not}
 
 	case *ast.ExistsSubqueryExpr:
@@ -987,16 +1130,44 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return nil
 
 	case *ast.PatternLikeOrIlikeExpr:
-		l.addBlocking(CodePatternMatch, CategoryUnsupported, "LIKE",
-			"LIKE / ILIKE pattern matching is not modeled by VeriEQL (strings are opaque integers)",
-			"verify queries with LIKE via DB execution or abstract the LIKE predicate if identical in both queries")
-		return nil
+		lhs := l.lowerExpr(n.Expr, sc, allowAgg)
+		pat := l.lowerExpr(n.Pattern, sc, allowAgg)
+		if lhs == nil || pat == nil {
+			return nil
+		}
+		ufName := "like"
+		if !n.IsLike {
+			ufName = "ilike"
+		}
+		recordUF(&l.profile, ufName)
+		res := ir.Expr(&ir.FuncExpr{
+			Name:       ufName,
+			Args:       []ir.Expr{lhs, pat},
+			Type:       schema.TypeBool,
+			StrictNull: true,
+		})
+		if n.Not {
+			return &ir.UnaryExpr{Op: ir.UnaryNot, Arg: res, Type: schema.TypeBool}
+		}
+		return res
 
 	case *ast.PatternRegexpExpr:
-		l.addBlocking(CodePatternMatch, CategoryUnsupported, "REGEXP",
-			"REGEXP / RLIKE regular expression matching is not supported by VeriEQL",
-			"verify regex queries using DB execution or sampling")
-		return nil
+		lhs := l.lowerExpr(n.Expr, sc, allowAgg)
+		pat := l.lowerExpr(n.Pattern, sc, allowAgg)
+		if lhs == nil || pat == nil {
+			return nil
+		}
+		recordUF(&l.profile, "regexp")
+		res := ir.Expr(&ir.FuncExpr{
+			Name:       "regexp",
+			Args:       []ir.Expr{lhs, pat},
+			Type:       schema.TypeBool,
+			StrictNull: true,
+		})
+		if n.Not {
+			return &ir.UnaryExpr{Op: ir.UnaryNot, Arg: res, Type: schema.TypeBool}
+		}
+		return res
 
 	case *ast.CaseExpr:
 		var baseVal ir.Expr
@@ -1356,16 +1527,37 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 		}
 		return &ir.BinaryExpr{Op: ir.BinSub, Left: a, Right: b, Type: schema.TypeInt}
 
-	case "NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURDATE", "CURTIME", "SYSDATE", "RAND", "UUID", "UUID_SHORT":
-		l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, fn,
-			fmt.Sprintf("non-deterministic or time-dependent function %s() cannot be formally verified as equivalent", fn),
-			"replace volatile time/random functions with explicit parameters or verify via runtime testing")
-		return nil
-
 	default:
+		if isVolatileFunc(fn) {
+			l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, fn,
+				fmt.Sprintf("non-deterministic or time-dependent function %s() cannot be formally verified as equivalent", fn),
+				"replace volatile time/random functions with explicit parameters or verify via runtime testing")
+			return nil
+		}
+		if spec, ok := lookupDeterministicUF(dialect.MySQL, fn); ok {
+			var args []ir.Expr
+			for _, a := range n.Args {
+				ex := l.lowerExpr(a, sc, allowAgg)
+				if ex == nil {
+					return nil
+				}
+				args = append(args, ex)
+			}
+			retType := spec.ReturnType
+			if (fn == "GREATEST" || fn == "LEAST") && len(args) > 0 && args[0].ExprType() != schema.TypeUnknown {
+				retType = args[0].ExprType()
+			}
+			recordUF(&l.profile, spec.CanonicalName)
+			return &ir.FuncExpr{
+				Name:       spec.CanonicalName,
+				Args:       args,
+				Type:       retType,
+				StrictNull: spec.StrictNull,
+			}
+		}
 		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn,
 			fmt.Sprintf("scalar function %s(...) is not modeled by VeriEQL SMT encoding", fn),
-			"VeriEQL supports arithmetic, CASE/IF, COALESCE/IFNULL, NULLIF, ABS, MOD, CAST, and DATEDIFF; for string/JSON/date functions, fall back to DB-level verification")
+			"VeriEQL supports arithmetic, CASE/IF, COALESCE/IFNULL, NULLIF, ABS, MOD, CAST, DATEDIFF, and standard deterministic scalar functions via uninterpreted functions")
 		return nil
 	}
 }
@@ -1373,6 +1565,12 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 func (l *mysqlLowerer) checkStringEq(left, right ir.Expr) {
 	if left.ExprType() == schema.TypeString || right.ExprType() == schema.TypeString {
 		l.profile.HasStringEquality = true
+		if c, ok := left.(*ir.ColRef); ok && c.Type == schema.TypeString && c.Collation == "" {
+			l.profile.HasImplicitCollate = true
+		}
+		if c, ok := right.(*ir.ColRef); ok && c.Type == schema.TypeString && c.Collation == "" {
+			l.profile.HasImplicitCollate = true
+		}
 	}
 }
 
@@ -1430,6 +1628,9 @@ func lowerMySQLValue(v *test_driver.ValueExpr) ir.Expr {
 		return &ir.Literal{Type: schema.TypeFloat, FloatVal: f}
 	case test_driver.KindString:
 		s := v.Datum.GetString()
+		if isISOTimestamp(s) {
+			return &ir.Literal{Type: schema.TypeTimestamp, StrVal: s}
+		}
 		if isISODate(s) {
 			return &ir.Literal{Type: schema.TypeDate, StrVal: s}
 		}

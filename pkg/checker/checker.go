@@ -249,10 +249,15 @@ func Check(ctx context.Context, req Request) Result {
 							Category: frontend.CategoryLimitation,
 							Query:    "pair",
 							Feature:  "LIVE_VALIDATOR",
-							Message:  fmt.Sprintf("filtered %d spurious SMT counterexample(s) at bound N=%d via live DB validation (%s)", cegarRounds, bound, vOut.DiffReason),
+							Message:  fmt.Sprintf("exhausted %d CEGAR refinement round(s) filtering spurious SMT counterexamples at bound N=%d (%s); equivalence at N=%d is NOT proven", cegarRounds, bound, vOut.DiffReason, bound),
+							Hint:     "add missing schema/CHECK constraints or increase --cegar-rounds, or verify via differential DB testing",
 						})
-						res.VerifiedBound = bound
-						goto nextBound
+						res.Verdict = VerdictUnknown
+						res.NextAction = ActionRetryOrFallback
+						res.Summary = fmt.Sprintf("CEGAR refinement exhausted at bound N=%d after filtering %d spurious counterexample(s) (verified up to N=%d).",
+							bound, cegarRounds, res.VerifiedBound)
+						res.TotalElapsedMS = time.Since(start).Milliseconds()
+						return res
 					}
 				}
 

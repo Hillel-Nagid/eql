@@ -68,6 +68,9 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 		return pa
 	}
 
+	// 0. Unify symbolic parameter types across Q1 and Q2 before structural/SMT checks.
+	unifyParamTypes(pa.Q1.IR, pa.Q2.IR)
+
 	// 1. Output column count check (avoids VeriEQL's -1 mismatch hazard & short-circuits Z3).
 	c1, c2 := pa.Q1.Profile.OutputColumns, pa.Q2.Profile.OutputColumns
 	if c1 != c2 {
@@ -187,19 +190,19 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 			Category: CategoryLimitation,
 			Query:    "pair",
 			Feature:  "TIMESTAMP",
-			Message:  "TIMESTAMP/DATETIME columns are modeled as integer points without timezone or sub-second arithmetic rules",
-			Hint:     "verify timezone-sensitive or fractional-second timestamp comparisons on the target DB",
+			Message:  "TIMESTAMP/DATETIME values are modeled at microsecond UTC resolution; daylight-saving timezone transitions and calendar INTERVAL arithmetic are not evaluated",
+			Hint:     "verify DST or calendar-interval timestamp arithmetic directly on the target DB",
 		})
 	}
-	if d == dialect.MySQL && (pa.Q1.Profile.HasStringEquality || pa.Q2.Profile.HasStringEquality) {
+	if d == dialect.MySQL && (pa.Q1.Profile.HasImplicitCollate || pa.Q2.Profile.HasImplicitCollate) {
 		pa.Issues = append(pa.Issues, Issue{
 			Code:     CodeCollationCaveat,
 			Severity: SeverityCaveat,
 			Category: CategoryLimitation,
 			Query:    "pair",
 			Feature:  "COLLATION",
-			Message:  "MySQL string equality is modeled as case-insensitive (matching default utf8mb4_0900_ai_ci); if the production column uses a binary/case-sensitive collation (e.g. utf8mb4_bin), results may differ",
-			Hint:     "confirm column collation if string casing affects equivalence",
+			Message:  "MySQL string columns without an explicit COLLATE clause default to case-insensitive (utf8mb4_0900_ai_ci); add column/table COLLATE in DDL if binary/case-sensitive semantics apply",
+			Hint:     "include explicit COLLATE clauses in DDL (or use dump-schema) so per-column case sensitivity is exact",
 		})
 	}
 	if pa.Q1.Profile.HasFloatOrAvg || pa.Q2.Profile.HasFloatOrAvg {
@@ -209,8 +212,20 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 			Category: CategoryLimitation,
 			Query:    "pair",
 			Feature:  "NUMERIC_PRECISION",
-			Message:  "AVG and floating-point arithmetic are modeled with exact rational reals in SMT, ignoring IEEE-754 rounding and fixed-scale DECIMAL truncation",
-			Hint:     "verify floating-point/DECIMAL rounding edge cases directly if exact decimal scale matters",
+			Message:  "AVG and floating-point arithmetic are modeled with exact rational reals in SMT, ignoring IEEE-754 rounding unless --strict-numeric is enabled for fixed-scale NUMERIC/DECIMAL",
+			Hint:     "use --strict-numeric for fixed-scale DECIMAL/NUMERIC rounding or verify IEEE-754 float edge cases on the target DB",
+		})
+	}
+	ufs := mergeUniqueStrings(pa.Q1.Profile.UninterpretedFuncs, pa.Q2.Profile.UninterpretedFuncs)
+	if len(ufs) > 0 {
+		pa.Issues = append(pa.Issues, Issue{
+			Code:     CodeUninterpretedFunction,
+			Severity: SeverityCaveat,
+			Category: CategoryLimitation,
+			Query:    "pair",
+			Feature:  "UNINTERPRETED_FUNCTION",
+			Message:  fmt.Sprintf("deterministic scalar functions/operators (%s) are modeled as sound uninterpreted functions: equivalence proofs are sound for identical function calls, while algebraic identities across different functions (e.g. LOWER(x) vs ILIKE) are not assumed and may yield spurious counterexamples", fmt.Sprintf("%v", ufs)),
+			Hint:     "use --validate-dsn to filter spurious uninterpreted-function counterexamples against a live DB",
 		})
 	}
 
@@ -220,4 +235,22 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 	}
 
 	return pa
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(a)+len(b))
+	for _, s := range a {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }

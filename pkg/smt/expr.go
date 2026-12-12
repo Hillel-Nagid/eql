@@ -3,6 +3,7 @@ package smt
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 )
@@ -38,9 +39,38 @@ func BoolLit(b bool) Term {
 
 func IntLit(v int64) Term {
 	if v < 0 {
+		// Handle math.MinInt64 safely without int64 negation overflow.
+		if v == math.MinInt64 {
+			return Term{Raw: "(- 9223372036854775808)", Sort: SortInt}
+		}
 		return Term{Raw: fmt.Sprintf("(- %d)", -v), Sort: SortInt}
 	}
 	return Term{Raw: strconv.FormatInt(v, 10), Sort: SortInt}
+}
+
+func BigIntLit(v *big.Int) Term {
+	if v == nil {
+		return Zero
+	}
+	if v.Sign() < 0 {
+		abs := new(big.Int).Abs(v)
+		return Term{Raw: "(- " + abs.String() + ")", Sort: SortInt}
+	}
+	return Term{Raw: v.String(), Sort: SortInt}
+}
+
+func Pow10BigInt(n int) *big.Int {
+	if n <= 0 {
+		return big.NewInt(1)
+	}
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(n)), nil)
+}
+
+func Pow10RealTerm(n int) Term {
+	if n <= 0 {
+		return RealLit(1)
+	}
+	return Term{Raw: Pow10BigInt(n).String() + ".0", Sort: SortReal}
 }
 
 func RealLit(v float64) Term {
@@ -326,18 +356,46 @@ func unifyNumericSorts(a, b Term) (Term, Term) {
 
 // Script accumulates SMT-LIB2 declarations and assertions.
 type Script struct {
-	decls   []string
-	asserts []string
-	nextID  int
+	decls        []string
+	asserts      []string
+	declaredFuns map[string]bool
+	nextID       int
 }
 
 func NewScript() *Script {
-	return &Script{}
+	return &Script{
+		declaredFuns: make(map[string]bool),
+	}
 }
 
 func (s *Script) DeclareConst(name string, sort Sort) Term {
 	s.decls = append(s.decls, fmt.Sprintf("(declare-const %s %s)", name, sort))
 	return Term{Raw: name, Sort: sort}
+}
+
+// DeclareFun declares an SMT-LIB2 uninterpreted function once (idempotent by name).
+func (s *Script) DeclareFun(name string, argSorts []Sort, retSort Sort) {
+	if s.declaredFuns[name] {
+		return
+	}
+	s.declaredFuns[name] = true
+	parts := make([]string, len(argSorts))
+	for i, st := range argSorts {
+		parts[i] = string(st)
+	}
+	s.decls = append(s.decls, fmt.Sprintf("(declare-fun %s (%s) %s)", name, strings.Join(parts, " "), retSort))
+}
+
+// ApplyFun emits an SMT-LIB2 function application `(name arg1 arg2 ...)`.
+func ApplyFun(name string, retSort Sort, args ...Term) Term {
+	if len(args) == 0 {
+		return Term{Raw: name, Sort: retSort}
+	}
+	parts := make([]string, len(args))
+	for i, a := range args {
+		parts[i] = a.Raw
+	}
+	return Term{Raw: "(" + name + " " + strings.Join(parts, " ") + ")", Sort: retSort}
 }
 
 // FreshLet binds a potentially large term to a named SMT constant so Z3 shares sub-DAGs

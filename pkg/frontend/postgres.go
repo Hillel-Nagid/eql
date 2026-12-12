@@ -20,6 +20,7 @@ type pgLowerer struct {
 	issues       []Issue
 	inAgg        bool
 	namedWindows map[string]*pg_query.WindowDef
+	paramMeta    map[int]ParamMeta
 }
 
 func analyzePostgres(queryID, sql string, s *schema.Schema) *SingleAnalysis {
@@ -33,7 +34,10 @@ func analyzePostgres(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 		return l.finish(nil)
 	}
 
-	res, err := pg_query.Parse(trimmed, pg_query.ParseDefault)
+	rewritten, pmeta := PreprocessParams(dialect.Postgres, trimmed)
+	l.paramMeta = pmeta
+
+	res, err := pg_query.Parse(rewritten, pg_query.ParseDefault)
 	if err != nil {
 		l.addBlocking(CodeSyntaxError, CategorySyntax, "postgres18_syntax",
 			fmt.Sprintf("PostgreSQL 18 syntax error: %s", err.Error()),
@@ -279,33 +283,31 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 
-	if len(st.GetFromClause()) == 0 {
-		l.addBlocking(CodeMissingFrom, CategoryUnsupported, "SELECT without FROM",
-			"SELECT queries without a FROM clause are not supported by VeriEQL",
-			"ensure queries reference at least one table, CTE, or VALUES relation in FROM")
-		return nil
-	}
-
 	sc := baseScope.Child()
 	var fromQ ir.Query
-	for _, fn := range st.GetFromClause() {
-		var leftScope *Scope
-		isLat := pgIsLateralNode(fn)
-		if isLat && fromQ != nil {
-			leftScope = sc.Child()
-			leftScope.Attrs = fromQ.OutputAttrs()
-		} else {
-			leftScope = sc
-		}
-		nextQ := l.lowerFromNode(fn, leftScope)
-		if nextQ == nil {
-			return nil
-		}
-		if fromQ == nil {
-			fromQ = nextQ
-		} else {
-			combined := append(slices.Clone(fromQ.OutputAttrs()), nextQ.OutputAttrs()...)
-			fromQ = &ir.Join{Type: ir.JoinCross, Left: fromQ, Right: nextQ, Lateral: isLat, Attrs: combined}
+	if len(st.GetFromClause()) == 0 {
+		// SELECT without FROM evaluates against a single 0-column row.
+		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: nil}
+	} else {
+		for _, fn := range st.GetFromClause() {
+			var leftScope *Scope
+			isLat := pgIsLateralNode(fn)
+			if isLat && fromQ != nil {
+				leftScope = sc.Child()
+				leftScope.Attrs = fromQ.OutputAttrs()
+			} else {
+				leftScope = sc
+			}
+			nextQ := l.lowerFromNode(fn, leftScope)
+			if nextQ == nil {
+				return nil
+			}
+			if fromQ == nil {
+				fromQ = nextQ
+			} else {
+				combined := append(slices.Clone(fromQ.OutputAttrs()), nextQ.OutputAttrs()...)
+				fromQ = &ir.Join{Type: ir.JoinCross, Left: fromQ, Right: nextQ, Lateral: isLat, Attrs: combined}
+			}
 		}
 	}
 	sc.Attrs = fromQ.OutputAttrs()
@@ -832,24 +834,44 @@ func (l *pgLowerer) lowerLimit(countNode, offsetNode *pg_query.Node, opt pg_quer
 		return nil
 	}
 	var countPtr *int64
+	var countExpr ir.Expr
 	var offset int64
+	var offsetExpr ir.Expr
 	if countNode != nil {
-		v, ok := pgExtractIntConst(countNode)
-		if !ok || v < 0 {
+		if v, ok := pgExtractIntConst(countNode); ok {
+			if v < 0 {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "LIMIT",
+					"LIMIT/FETCH count must be non-negative", "")
+				return nil
+			}
+			countPtr = &v
+		} else if p := l.extractPGParam(countNode); p != nil {
+			p.Type = schema.TypeInt
+			countExpr = p
+			l.profile.HasSymbolicLimit = true
+		} else {
 			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "LIMIT",
-				"LIMIT/FETCH count must be a non-negative integer constant", "")
+				"LIMIT/FETCH count must be a non-negative integer constant or query parameter", "")
 			return nil
 		}
-		countPtr = &v
 	}
 	if offsetNode != nil {
-		v, ok := pgExtractIntConst(offsetNode)
-		if !ok || v < 0 {
+		if v, ok := pgExtractIntConst(offsetNode); ok {
+			if v < 0 {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "OFFSET",
+					"OFFSET must be non-negative", "")
+				return nil
+			}
+			offset = v
+		} else if p := l.extractPGParam(offsetNode); p != nil {
+			p.Type = schema.TypeInt
+			offsetExpr = p
+			l.profile.HasSymbolicLimit = true
+		} else {
 			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "OFFSET",
-				"OFFSET must be a non-negative integer constant", "")
+				"OFFSET must be a non-negative integer constant or query parameter", "")
 			return nil
 		}
-		offset = v
 	}
 	total := offset
 	if countPtr != nil {
@@ -858,7 +880,54 @@ func (l *pgLowerer) lowerLimit(countNode, offsetNode *pg_query.Node, opt pg_quer
 	if total > l.profile.MaxLimitOffset {
 		l.profile.MaxLimitOffset = total
 	}
-	return &ir.Limit{Input: input, Count: countPtr, Offset: offset}
+	return &ir.Limit{
+		Input:      input,
+		Count:      countPtr,
+		CountExpr:  countExpr,
+		Offset:     offset,
+		OffsetExpr: offsetExpr,
+	}
+}
+
+func (l *pgLowerer) extractPGParam(n *pg_query.Node) *ir.ParamRef {
+	if n == nil {
+		return nil
+	}
+	if pr := n.GetParamRef(); pr != nil {
+		return l.makePGParamRef(int(pr.GetNumber()))
+	}
+	if tc := n.GetTypeCast(); tc != nil {
+		p := l.extractPGParam(tc.GetArg())
+		if p != nil && tc.GetTypeName() != nil {
+			rawType := pgExtractTypeName(tc.GetTypeName())
+			p.Type = schema.NormalizeSQLType(rawType)
+			p.BitWidth, p.Precision, p.Scale = schema.ParseNumericSpec(rawType)
+			if len(tc.GetTypeName().GetArrayBounds()) > 0 {
+				p.IsArray = true
+			}
+		}
+		return p
+	}
+	return nil
+}
+
+func (l *pgLowerer) makePGParamRef(num int) *ir.ParamRef {
+	l.profile.HasSymbolicParams = true
+	if m, ok := l.paramMeta[num]; ok {
+		return &ir.ParamRef{
+			Name:     m.Name,
+			Index:    num,
+			Type:     schema.TypeUnknown,
+			Nullable: m.Nullable,
+			IsArray:  m.IsArray,
+		}
+	}
+	return &ir.ParamRef{
+		Name:     fmt.Sprintf("$%d", num),
+		Index:    num,
+		Type:     schema.TypeUnknown,
+		Nullable: true,
+	}
 }
 
 func (l *pgLowerer) lowerGroupOrOrderExpr(n *pg_query.Node, sc *Scope, projItems []ir.ProjectItem, isOrderBy bool) ir.Expr {
@@ -947,6 +1016,9 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		}
 		if sv := ac.GetSval(); sv != nil {
 			s := sv.GetSval()
+			if isISOTimestamp(s) {
+				return &ir.Literal{Type: schema.TypeTimestamp, StrVal: s}
+			}
 			if isISODate(s) {
 				return &ir.Literal{Type: schema.TypeDate, StrVal: s}
 			}
@@ -954,6 +1026,10 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		}
 		l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CONST", "unsupported PostgreSQL constant literal", "")
 		return nil
+	}
+
+	if pr := n.GetParamRef(); pr != nil {
+		return l.makePGParamRef(int(pr.GetNumber()))
 	}
 
 	if be := n.GetBoolExpr(); be != nil {
@@ -1087,19 +1163,52 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		return &ir.CoalesceExpr{Args: args, Type: tp}
 	}
 
-	if tc := n.GetTypeCast(); tc != nil {
-		arg := l.lowerExpr(tc.GetArg(), sc, allowAgg)
+	if mm := n.GetMinMaxExpr(); mm != nil {
+		var args []ir.Expr
+		tp := schema.TypeUnknown
+		for _, a := range mm.GetArgs() {
+			ex := l.lowerExpr(a, sc, allowAgg)
+			if ex == nil {
+				return nil
+			}
+			if tp == schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown {
+				tp = ex.ExprType()
+			}
+			args = append(args, ex)
+		}
+		if tp == schema.TypeUnknown {
+			tp = schema.TypeFloat
+		}
+		ufName := "greatest"
+		if mm.GetOp() == pg_query.MinMaxOp_IS_LEAST {
+			ufName = "least"
+		}
+		recordUF(&l.profile, ufName)
+		return &ir.FuncExpr{
+			Name:       ufName,
+			Args:       args,
+			Type:       tp,
+			StrictNull: false, // PostgreSQL GREATEST/LEAST ignore NULLs
+		}
+	}
+
+	if cc := n.GetCollateClause(); cc != nil {
+		arg := l.lowerExpr(cc.GetArg(), sc, allowAgg)
 		if arg == nil {
 			return nil
 		}
+		collName := strings.Join(pgExtractStrings(cc.GetCollname()), ".")
+		if col, ok := arg.(*ir.ColRef); ok && collName != "" {
+			cp := *col
+			cp.Collation = collName
+			return &cp
+		}
+		return arg
+	}
+
+	if tc := n.GetTypeCast(); tc != nil {
 		rawType := pgExtractTypeName(tc.GetTypeName())
 		targetType := schema.NormalizeSQLType(rawType)
-		// Handle `DATE '2024-01-01'` literal cast.
-		if targetType == schema.TypeDate {
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull && (lit.Type == schema.TypeString || lit.Type == schema.TypeDate) {
-				return &ir.Literal{Type: schema.TypeDate, StrVal: lit.StrVal}
-			}
-		}
 		bw, prec, scale := schema.ParseNumericSpec(rawType)
 		if mods := tc.GetTypeName().GetTypmods(); len(mods) > 0 && targetType == schema.TypeFloat {
 			upper := strings.ToUpper(rawType)
@@ -1112,6 +1221,35 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 						scale = int(ac.GetIval().GetIval())
 					}
 				}
+			}
+		}
+		// Array-typed parameter cast, e.g. `$1::uuid[]` or `sqlc.arg(ids)::bigint[]`.
+		if len(tc.GetTypeName().GetArrayBounds()) > 0 {
+			if p := l.extractPGParam(tc.GetArg()); p != nil {
+				p.IsArray = true
+				p.Type = targetType
+				p.BitWidth, p.Precision, p.Scale = bw, prec, scale
+				return p
+			}
+		}
+		arg := l.lowerExpr(tc.GetArg(), sc, allowAgg)
+		if arg == nil {
+			return nil
+		}
+		// Handle `DATE '2024-01-01'` and `TIMESTAMP '2024-01-01 00:00:00'` literal casts.
+		if targetType == schema.TypeDate {
+			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull && (lit.Type == schema.TypeString || lit.Type == schema.TypeDate) {
+				return &ir.Literal{Type: schema.TypeDate, StrVal: lit.StrVal}
+			}
+		}
+		if targetType == schema.TypeTimestamp {
+			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull && (lit.Type == schema.TypeString || lit.Type == schema.TypeDate || lit.Type == schema.TypeTimestamp) {
+				return &ir.Literal{Type: schema.TypeTimestamp, StrVal: lit.StrVal}
+			}
+		}
+		if strings.EqualFold(rawType, "interval") {
+			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull {
+				return &ir.Literal{Type: schema.TypeString, StrVal: "interval:" + lit.StrVal}
 			}
 		}
 		if targetType == schema.TypeFloat {
@@ -1152,15 +1290,110 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 
 	switch ae.GetKind() {
 	case pg_query.A_Expr_Kind_AEXPR_LIKE, pg_query.A_Expr_Kind_AEXPR_ILIKE, pg_query.A_Expr_Kind_AEXPR_SIMILAR:
-		l.addBlocking(CodePatternMatch, CategoryUnsupported, ae.GetKind().String(),
-			"LIKE / ILIKE / SIMILAR TO pattern matching is not modeled by VeriEQL (strings are opaque integers)",
-			"verify pattern-matching queries via Postgres execution testing")
-		return nil
+		left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+		right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
+		if left == nil || right == nil {
+			return nil
+		}
+		ufName := "like"
+		if ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_ILIKE {
+			ufName = "ilike"
+		} else if ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_SIMILAR {
+			ufName = "similar_to"
+		}
+		recordUF(&l.profile, ufName)
+		res := ir.Expr(&ir.FuncExpr{
+			Name:       ufName,
+			Args:       []ir.Expr{left, right},
+			Type:       schema.TypeBool,
+			StrictNull: true,
+		})
+		if strings.HasPrefix(opName, "!") {
+			return &ir.UnaryExpr{Op: ir.UnaryNot, Arg: res, Type: schema.TypeBool}
+		}
+		return res
 
 	case pg_query.A_Expr_Kind_AEXPR_OP_ANY, pg_query.A_Expr_Kind_AEXPR_OP_ALL:
+		lhs := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+		if lhs == nil {
+			return nil
+		}
+		isAll := ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_OP_ALL
+		var binOp ir.BinaryOp
+		switch opName {
+		case "=":
+			binOp = ir.BinEq
+		case "<>", "!=":
+			binOp = ir.BinNeq
+		case "<":
+			binOp = ir.BinLt
+		case "<=":
+			binOp = ir.BinLte
+		case ">":
+			binOp = ir.BinGt
+		case ">=":
+			binOp = ir.BinGte
+		default:
+			l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, opName+" ANY/ALL",
+				fmt.Sprintf("quantified array operator %q is not supported", opName), "")
+			return nil
+		}
+		// Literal ARRAY[a, b, c]
+		if arr := ae.GetRexpr().GetArrayExpr(); arr != nil {
+			var elems []ir.Expr
+			for _, el := range arr.GetElements() {
+				ex := l.lowerExpr(el, sc, allowAgg)
+				if ex == nil {
+					return nil
+				}
+				elems = append(elems, ex)
+			}
+			if !isAll && binOp == ir.BinEq {
+				return &ir.InListExpr{Expr: lhs, List: elems, Not: false}
+			}
+			if isAll && binOp == ir.BinNeq {
+				return &ir.InListExpr{Expr: lhs, List: elems, Not: true}
+			}
+			// General op ANY/ALL over literal ARRAY[...]: expand directly.
+			if len(elems) == 0 {
+				return &ir.Literal{Type: schema.TypeBool, BoolVal: isAll}
+			}
+			combOp := ir.BinOr
+			if isAll {
+				combOp = ir.BinAnd
+			}
+			var cur ir.Expr
+			for _, el := range elems {
+				cmp := &ir.BinaryExpr{Op: binOp, Left: lhs, Right: el, Type: schema.TypeBool}
+				if cur == nil {
+					cur = cmp
+				} else {
+					cur = &ir.BinaryExpr{Op: combOp, Left: cur, Right: cmp, Type: schema.TypeBool}
+				}
+			}
+			return cur
+		}
+		// Symbolic array parameter: `$1` or `$1::uuid[]` or `sqlc.arg(ids)::bigint[]`.
+		if p := l.extractPGParam(ae.GetRexpr()); p != nil {
+			elemType := p.Type
+			if elemType == schema.TypeUnknown {
+				elemType = lhs.ExprType()
+			}
+			if elemType == schema.TypeString {
+				l.profile.HasStringEquality = true
+			}
+			return &ir.ArrayAnyExpr{
+				Elem:       lhs,
+				ArrayParam: p.Name,
+				ElemType:   elemType,
+				Op:         binOp,
+				All:        isAll,
+				Nullable:   p.Nullable,
+			}
+		}
 		l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, "ANY/ALL",
-			"quantified array/subquery comparisons (= ANY / ALL) are not supported",
-			"rewrite `x = ANY (ARRAY[...])` to `x IN (...)`")
+			"quantified array comparisons (= ANY / ALL) only support literal ARRAY[...] or symbolic array parameters ($1::T[])",
+			"pass an array parameter ($1::T[]) or rewrite using IN (...)")
 		return nil
 
 	case pg_query.A_Expr_Kind_AEXPR_NULLIF:
@@ -1201,6 +1434,33 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 				return nil
 			}
 			items = append(items, ex)
+		}
+		// sqlc.slice(...) inside IN (...) -> symbolic array membership!
+		if len(items) == 1 {
+			if p, ok := items[0].(*ir.ParamRef); ok && p.IsArray {
+				elemType := p.Type
+				if elemType == schema.TypeUnknown {
+					elemType = lhs.ExprType()
+				}
+				if opName == "<>" {
+					return &ir.ArrayAnyExpr{
+						Elem:       lhs,
+						ArrayParam: p.Name,
+						ElemType:   elemType,
+						Op:         ir.BinNeq,
+						All:        true,
+						Nullable:   p.Nullable,
+					}
+				}
+				return &ir.ArrayAnyExpr{
+					Elem:       lhs,
+					ArrayParam: p.Name,
+					ElemType:   elemType,
+					Op:         ir.BinEq,
+					All:        false,
+					Nullable:   p.Nullable,
+				}
+			}
 		}
 		return &ir.InListExpr{Expr: lhs, List: items, Not: opName == "<>"}
 
@@ -1260,18 +1520,82 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			}
 		}
 
-		// Regex or JSON operators -> explicit informative rejection.
+		// Regex, string concat, and JSON/JSONB operators -> sound Uninterpreted Functions.
 		switch opName {
 		case "~", "~*", "!~", "!~*":
-			l.addBlocking(CodePatternMatch, CategoryUnsupported, opName,
-				fmt.Sprintf("PostgreSQL regex operator %q is not supported by VeriEQL", opName),
-				"verify regex queries via Postgres execution testing")
-			return nil
-		case "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "||":
-			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, opName,
-				fmt.Sprintf("PostgreSQL JSON/array/string operator %q is not modeled by VeriEQL", opName),
-				"verify queries using JSON/array/concat operators against Postgres directly")
-			return nil
+			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
+			if left == nil || right == nil {
+				return nil
+			}
+			ufName := "pg_regex"
+			if opName == "~*" || opName == "!~*" {
+				ufName = "pg_regex_ci"
+			}
+			recordUF(&l.profile, ufName)
+			res := ir.Expr(&ir.FuncExpr{
+				Name:       ufName,
+				Args:       []ir.Expr{left, right},
+				Type:       schema.TypeBool,
+				StrictNull: true,
+			})
+			if strings.HasPrefix(opName, "!") {
+				return &ir.UnaryExpr{Op: ir.UnaryNot, Arg: res, Type: schema.TypeBool}
+			}
+			return res
+		case "||":
+			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
+			if left == nil || right == nil {
+				return nil
+			}
+			recordUF(&l.profile, "str_concat")
+			return &ir.FuncExpr{
+				Name:       "str_concat",
+				Args:       []ir.Expr{left, right},
+				Type:       schema.TypeString,
+				StrictNull: true,
+			}
+		case "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&":
+			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
+			if left == nil || right == nil {
+				return nil
+			}
+			var ufName string
+			retType := schema.TypeString
+			switch opName {
+			case "->":
+				ufName = "json_get"
+			case "->>":
+				ufName = "json_get_text"
+			case "#>":
+				ufName = "json_path"
+			case "#>>":
+				ufName = "json_path_text"
+			case "@>":
+				ufName = "json_contains"
+				retType = schema.TypeBool
+			case "<@":
+				ufName = "json_contained_by"
+				retType = schema.TypeBool
+			case "?":
+				ufName = "json_has_key"
+				retType = schema.TypeBool
+			case "?|":
+				ufName = "json_has_any_key"
+				retType = schema.TypeBool
+			case "?&":
+				ufName = "json_has_all_keys"
+				retType = schema.TypeBool
+			}
+			recordUF(&l.profile, ufName)
+			return &ir.FuncExpr{
+				Name:       ufName,
+				Args:       []ir.Expr{left, right},
+				Type:       retType,
+				StrictNull: true,
+			}
 		}
 
 		left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
@@ -1493,17 +1817,87 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		}
 		return &ir.NullIfExpr{Left: a, Right: b, Type: a.ExprType()}
 
-	case "NOW", "CLOCK_TIMESTAMP", "STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP",
-		"RANDOM", "GEN_RANDOM_UUID", "UUIDV4", "UUIDV7", "NEXTVAL", "SETVAL":
-		l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, fn,
-			fmt.Sprintf("non-deterministic/volatile PostgreSQL function %s() cannot be formally verified as equivalent", fn),
-			"replace volatile time/random/UUID functions with explicit parameters or verify via Postgres runtime testing")
+	case "CARDINALITY":
+		if len(fc.GetArgs()) != 1 {
+			l.addBlocking(CodeSyntaxError, CategorySyntax, "CARDINALITY", "CARDINALITY requires 1 argument", "")
+			return nil
+		}
+		if arr := fc.GetArgs()[0].GetArrayExpr(); arr != nil {
+			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.GetElements()))}
+		}
+		if p := l.extractPGParam(fc.GetArgs()[0]); p != nil {
+			return &ir.ArrayCardinalityExpr{
+				ArrayParam:  p.Name,
+				ElemType:    p.Type,
+				NullOnEmpty: false,
+				Nullable:    p.Nullable,
+			}
+		}
+		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "CARDINALITY",
+			"CARDINALITY(...) only supports literal ARRAY[...] or array parameters ($1::T[])", "")
+		return nil
+
+	case "ARRAY_LENGTH":
+		if len(fc.GetArgs()) != 2 {
+			l.addBlocking(CodeSyntaxError, CategorySyntax, "ARRAY_LENGTH", "ARRAY_LENGTH requires 2 arguments", "")
+			return nil
+		}
+		dim, ok := pgExtractIntConst(fc.GetArgs()[1])
+		if !ok || dim != 1 {
+			l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "ARRAY_LENGTH",
+				"ARRAY_LENGTH only supports dimension 1", "")
+			return nil
+		}
+		if arr := fc.GetArgs()[0].GetArrayExpr(); arr != nil {
+			if len(arr.GetElements()) == 0 {
+				return &ir.Literal{IsNull: true, Type: schema.TypeInt}
+			}
+			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.GetElements()))}
+		}
+		if p := l.extractPGParam(fc.GetArgs()[0]); p != nil {
+			return &ir.ArrayCardinalityExpr{
+				ArrayParam:  p.Name,
+				ElemType:    p.Type,
+				NullOnEmpty: true,
+				Nullable:    p.Nullable,
+			}
+		}
+		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "ARRAY_LENGTH",
+			"ARRAY_LENGTH(...) only supports literal ARRAY[...] or array parameters ($1::T[])", "")
 		return nil
 
 	default:
+		if isVolatileFunc(fn) {
+			l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, fn,
+				fmt.Sprintf("non-deterministic/volatile PostgreSQL function %s() cannot be formally verified as equivalent", fn),
+				"replace volatile time/random/UUID functions with explicit parameters or verify via Postgres runtime testing")
+			return nil
+		}
+		if spec, ok := lookupDeterministicUF(dialect.Postgres, fn); ok {
+			var args []ir.Expr
+			for _, a := range fc.GetArgs() {
+				ex := l.lowerExpr(a, sc, allowAgg)
+				if ex == nil {
+					return nil
+				}
+				args = append(args, ex)
+			}
+			retType := spec.ReturnType
+			// Preserve argument type for GREATEST / LEAST if known.
+			if (fn == "GREATEST" || fn == "LEAST") && len(args) > 0 && args[0].ExprType() != schema.TypeUnknown {
+				retType = args[0].ExprType()
+			}
+			recordUF(&l.profile, spec.CanonicalName)
+			return &ir.FuncExpr{
+				Name:       spec.CanonicalName,
+				Args:       args,
+				Type:       retType,
+				StrictNull: spec.StrictNull,
+			}
+		}
 		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn,
 			fmt.Sprintf("scalar function %s(...) is not modeled by VeriEQL SMT encoding", fn),
-			"VeriEQL supports arithmetic, CASE, COALESCE, NULLIF, ABS, MOD, and CAST; for string/JSON/date functions, fall back to DB-level verification")
+			"VeriEQL supports arithmetic, CASE, COALESCE, NULLIF, ABS, MOD, CAST, and standard deterministic scalar functions via uninterpreted functions")
 		return nil
 	}
 	return nil

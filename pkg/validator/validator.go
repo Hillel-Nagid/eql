@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -43,7 +44,7 @@ type Validator interface {
 }
 
 // SQLValidator validates counterexamples on a live PostgreSQL 18 or MySQL 8.0 database
-// using transaction-rolled-back temporary schemas (Postgres) or session-scoped temporary tables (MySQL).
+// using transaction-rolled-back temporary schemas (Postgres) or ephemeral isolated databases (MySQL).
 type SQLValidator struct {
 	DSN string
 }
@@ -158,18 +159,28 @@ func validateMySQL(
 	}
 	defer conn.Close()
 
-	// Rewrite CREATE TABLE -> CREATE TEMPORARY TABLE for session-level isolation.
-	tempDDL := RewriteMySQLTempDDL(ddl)
-	for _, stmt := range splitSQLStatements(tempDDL) {
-		if _, err := conn.ExecContext(ctx, stmt); err != nil {
-			return Outcome{}, fmt.Errorf("apply MySQL temp DDL: %w", err)
-		}
+	// Use an ephemeral isolated database rather than CREATE TEMPORARY TABLE so that:
+	// 1. Self-referencing queries do not fail with MySQL Error 1137 ("Can't reopen table").
+	// 2. FOREIGN KEY constraints and ALTER TABLE DDL statements are fully enforced.
+	tmpDB := "eql_tmp_" + randHex(6)
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE `%s`", tmpDB)); err != nil {
+		return Outcome{}, fmt.Errorf("create MySQL ephemeral database %s: %w", tmpDB, err)
 	}
 	defer func() {
-		for _, tbl := range tables {
-			_, _ = conn.ExecContext(ctx, fmt.Sprintf("DROP TEMPORARY TABLE IF EXISTS `%s`", tbl.Table))
-		}
+		dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(dropCtx, fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", tmpDB))
 	}()
+
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("USE `%s`", tmpDB)); err != nil {
+		return Outcome{}, fmt.Errorf("use MySQL ephemeral database %s: %w", tmpDB, err)
+	}
+
+	for _, stmt := range splitSQLStatements(ddl) {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return Outcome{}, fmt.Errorf("apply MySQL DDL in ephemeral DB: %w", err)
+		}
+	}
 
 	ordered := OrderTablesForInsert(tables, s)
 	for _, tbl := range ordered {
@@ -578,10 +589,49 @@ func cloneTables(in []smt.CounterexampleTable) []smt.CounterexampleTable {
 
 func splitSQLStatements(ddl string) []string {
 	var out []string
-	for _, part := range strings.Split(ddl, ";") {
-		if s := strings.TrimSpace(part); s != "" {
-			out = append(out, s)
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	for i := 0; i < len(ddl); i++ {
+		c := ddl[i]
+		if !inSingle && !inDouble && !inBacktick && c == '-' && i+1 < len(ddl) && ddl[i+1] == '-' {
+			for i < len(ddl) && ddl[i] != '\n' {
+				i++
+			}
+			continue
 		}
+		if c == '\'' && !inDouble && !inBacktick {
+			cur.WriteByte(c)
+			if inSingle && i+1 < len(ddl) && ddl[i+1] == '\'' {
+				i++
+				cur.WriteByte(ddl[i])
+				continue
+			}
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle && !inBacktick {
+			inDouble = !inDouble
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '`' && !inSingle && !inDouble {
+			inBacktick = !inBacktick
+			cur.WriteByte(c)
+			continue
+		}
+		if c == ';' && !inSingle && !inDouble && !inBacktick {
+			if s := strings.TrimSpace(cur.String()); s != "" {
+				out = append(out, s)
+			}
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		out = append(out, s)
 	}
 	return out
 }

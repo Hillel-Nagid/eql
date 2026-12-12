@@ -57,6 +57,32 @@ func (r Result) FormatCompact() string {
 		if ce.Q1Overflow || ce.Q2Overflow {
 			fmt.Fprintf(&b, "  OVERFLOW: q1=%v, q2=%v\n", ce.Q1Overflow, ce.Q2Overflow)
 		}
+		if len(ce.Params) > 0 {
+			keys := make([]string, 0, len(ce.Params))
+			for k := range ce.Params {
+				keys = append(keys, k)
+			}
+			// Deterministic sorted output
+			for i := 0; i < len(keys); i++ {
+				for j := i + 1; j < len(keys); j++ {
+					if keys[j] < keys[i] {
+						keys[i], keys[j] = keys[j], keys[i]
+					}
+				}
+			}
+			pParts := make([]string, len(keys))
+			for i, k := range keys {
+				v := ce.Params[k]
+				if v == nil {
+					pParts[i] = fmt.Sprintf("%s=NULL", k)
+				} else if s, ok := v.(string); ok {
+					pParts[i] = fmt.Sprintf("%s=%q", k, s)
+				} else {
+					pParts[i] = fmt.Sprintf("%s=%v", k, v)
+				}
+			}
+			fmt.Fprintf(&b, "  PARAMS: %s\n", strings.Join(pParts, ", "))
+		}
 		for _, tbl := range ce.Tables {
 			fmt.Fprintf(&b, "  TABLE %s(%s): ", tbl.Table, strings.Join(tbl.Columns, ", "))
 			if len(tbl.Rows) == 0 {

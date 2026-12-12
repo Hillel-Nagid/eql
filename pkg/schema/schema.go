@@ -3,6 +3,8 @@ package schema
 import (
 	"fmt"
 	"strings"
+
+	"eql/pkg/dialect"
 )
 
 // DataType represents the normalized logical type of a column.
@@ -27,6 +29,38 @@ type Column struct {
 	BitWidth  int      `json:"bit_width,omitempty"`  // e.g. 16 (SMALLINT), 32 (INT/INT4), 64 (BIGINT/INT8)
 	Precision int      `json:"precision,omitempty"`  // e.g. 10 for NUMERIC(10, 2)
 	Scale     int      `json:"scale,omitempty"`      // e.g. 2 for NUMERIC(10, 2)
+	Collation string   `json:"collation,omitempty"`  // e.g. utf8mb4_bin, utf8mb4_0900_ai_ci, C, en_US.utf8
+}
+
+// IsCaseSensitive reports whether string equality on this column is case-sensitive
+// under the given dialect, honoring explicit column collation and CITEXT types.
+func (c Column) IsCaseSensitive(d dialect.Dialect) bool {
+	return IsCollationCaseSensitive(d, c.RawType, c.Collation)
+}
+
+// IsCollationCaseSensitive resolves case sensitivity from raw SQL type and collation name.
+func IsCollationCaseSensitive(d dialect.Dialect, rawType, collation string) bool {
+	if col := strings.ToLower(strings.TrimSpace(collation)); col != "" {
+		// Strip schema/quotes if any (e.g. pg_catalog."C").
+		col = strings.Trim(col, `"'`+"`")
+		if dot := strings.LastIndexByte(col, '.'); dot != -1 {
+			col = strings.Trim(col[dot+1:], `"'`+"`")
+		}
+		if strings.HasSuffix(col, "_bin") || strings.HasSuffix(col, "_cs") ||
+			strings.Contains(col, "_as_cs") || col == "binary" ||
+			col == "c" || col == "posix" || col == "ucs_basic" {
+			return true
+		}
+		if strings.HasSuffix(col, "_ci") || strings.Contains(col, "_ai_ci") ||
+			strings.Contains(col, "_as_ci") || col == "citext" {
+			return false
+		}
+	}
+	u := strings.ToUpper(strings.TrimSpace(rawType))
+	if u == "CITEXT" || strings.HasSuffix(u, ".CITEXT") {
+		return false
+	}
+	return d.CaseSensitiveStrings()
 }
 
 // Table describes a relational table and its ordered columns.

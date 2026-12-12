@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -71,13 +70,7 @@ func (s *Solver) Solve(ctx context.Context, script string, timeout time.Duration
 	}
 
 	cmd := exec.CommandContext(ctx, s.Binary, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return nil
-	}
+	configureCmdProcessGroup(cmd)
 
 	cmd.Stdin = strings.NewReader(script)
 	var stdout, stderr bytes.Buffer

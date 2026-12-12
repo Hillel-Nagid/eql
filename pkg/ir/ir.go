@@ -16,6 +16,7 @@ type Attr struct {
 	BitWidth  int             // optional integer bit width (16/32/64)
 	Precision int             // optional DECIMAL/NUMERIC precision
 	Scale     int             // optional DECIMAL/NUMERIC scale
+	Collation string          // optional SQL collation (e.g. utf8mb4_bin, C)
 }
 
 // Query is a node in the typed relational algebra IR (based on VeriEQL OOPSLA'24 Fig. 4).
@@ -234,11 +235,13 @@ type Sort struct {
 func (*Sort) isQuery()            {}
 func (s *Sort) OutputAttrs() []Attr { return s.Input.OutputAttrs() }
 
-// Limit represents LIMIT count OFFSET offset.
+// Limit represents LIMIT count OFFSET offset (supporting constant or symbolic parameter bounds).
 type Limit struct {
-	Input  Query
-	Count  *int64 // nil means unlimited (OFFSET only)
-	Offset int64
+	Input      Query
+	Count      *int64 // non-nil when LIMIT is a constant
+	CountExpr  Expr   // non-nil when LIMIT is symbolic (e.g. $1 / sqlc.arg)
+	Offset     int64  // used when OffsetExpr is nil
+	OffsetExpr Expr   // non-nil when OFFSET is symbolic (e.g. $2 / sqlc.arg)
 }
 
 func (*Limit) isQuery()            {}
@@ -260,13 +263,68 @@ type ColRef struct {
 	Table      string
 	Name       string
 	Type       schema.DataType
-	BitWidth   int // optional integer bit width (e.g. 16/32/64)
-	Precision  int // optional DECIMAL/NUMERIC precision
-	Scale      int // optional DECIMAL/NUMERIC scale
+	BitWidth   int    // optional integer bit width (e.g. 16/32/64)
+	Precision  int    // optional DECIMAL/NUMERIC precision
+	Scale      int    // optional DECIMAL/NUMERIC scale
+	Collation  string // optional SQL collation
 }
 
 func (*ColRef) isExpr()                 {}
 func (c *ColRef) ExprType() schema.DataType { return c.Type }
+
+// ParamRef represents a universally quantified symbolic query parameter
+// ($1, ?, :name, sqlc.arg(name), sqlc.narg(name)).
+type ParamRef struct {
+	Name      string          // canonical parameter identifier shared across Q1 and Q2
+	Index     int             // 1-based positional index if applicable
+	Type      schema.DataType // logical data type (inferred from context or explicit cast)
+	Nullable  bool            // true unless known NOT NULL (e.g. sqlc.arg)
+	IsArray   bool            // true for array parameters ($1::T[] / sqlc.slice)
+	BitWidth  int
+	Precision int
+	Scale     int
+	Collation string
+}
+
+func (*ParamRef) isExpr()                 {}
+func (p *ParamRef) ExprType() schema.DataType { return p.Type }
+
+// ArrayAnyExpr represents `Elem <Op> ANY($ArrayParam)` or `Elem <Op> ALL($ArrayParam)`
+// (as well as `Elem [NOT] IN (sqlc.slice('name'))`), lowered to a bounded symbolic array relation.
+type ArrayAnyExpr struct {
+	Elem       Expr
+	ArrayParam string
+	ElemType   schema.DataType
+	Op         BinaryOp // BinEq, BinNeq, BinLt, BinLte, BinGt, BinGte
+	All        bool     // false = ANY/SOME, true = ALL
+	Nullable   bool     // whether the array parameter itself may be NULL
+}
+
+func (*ArrayAnyExpr) isExpr()                 {}
+func (a *ArrayAnyExpr) ExprType() schema.DataType { return schema.TypeBool }
+
+// ArrayCardinalityExpr represents `cardinality($ArrayParam)` or `array_length($ArrayParam, 1)`.
+type ArrayCardinalityExpr struct {
+	ArrayParam  string
+	ElemType    schema.DataType
+	NullOnEmpty bool // true for array_length('{}', 1) -> NULL; false for cardinality('{}') -> 0
+	Nullable    bool // whether the array parameter itself may be NULL
+}
+
+func (*ArrayCardinalityExpr) isExpr()                 {}
+func (a *ArrayCardinalityExpr) ExprType() schema.DataType { return schema.TypeInt }
+
+// FuncExpr represents a deterministic scalar function or operator encoded as an
+// SMT uninterpreted function (e.g. LOWER, TRIM, DATE_TRUNC, LIKE, ILIKE, ||, ->>).
+type FuncExpr struct {
+	Name       string          // canonical lowercased UF symbol name
+	Args       []Expr
+	Type       schema.DataType // return type
+	StrictNull bool            // true => returns NULL iff any argument is NULL
+}
+
+func (*FuncExpr) isExpr()                 {}
+func (f *FuncExpr) ExprType() schema.DataType { return f.Type }
 
 // Literal represents a typed constant (INT, FLOAT, BOOL, STRING, DATE, or NULL).
 type Literal struct {
@@ -623,12 +681,21 @@ func writeQuery(b *strings.Builder, q Query) {
 	case *Limit:
 		b.WriteString("Limit(")
 		writeQuery(b, n.Input)
-		if n.Count != nil {
+		if n.CountExpr != nil {
+			b.WriteString(",ce=")
+			writeExpr(b, n.CountExpr)
+		} else if n.Count != nil {
 			fmt.Fprintf(b, ",c=%d", *n.Count)
 		} else {
 			b.WriteString(",c=nil")
 		}
-		fmt.Fprintf(b, ",o=%d)", n.Offset)
+		if n.OffsetExpr != nil {
+			b.WriteString(",oe=")
+			writeExpr(b, n.OffsetExpr)
+			b.WriteString(")")
+		} else {
+			fmt.Fprintf(b, ",o=%d)", n.Offset)
+		}
 	}
 }
 
@@ -644,6 +711,27 @@ func writeExpr(b *strings.Builder, e Expr) {
 		} else {
 			fmt.Fprintf(b, "$%d", n.Index)
 		}
+	case *ParamRef:
+		fmt.Fprintf(b, "PARAM(%s:%s:%v)", n.Name, n.Type, n.Nullable)
+	case *ArrayAnyExpr:
+		quant := "ANY"
+		if n.All {
+			quant = "ALL"
+		}
+		fmt.Fprintf(b, "%s_%s(", n.Op, quant)
+		writeExpr(b, n.Elem)
+		fmt.Fprintf(b, ",%s)", n.ArrayParam)
+	case *ArrayCardinalityExpr:
+		fmt.Fprintf(b, "ARR_CARD(%s,nullEmpty=%v)", n.ArrayParam, n.NullOnEmpty)
+	case *FuncExpr:
+		fmt.Fprintf(b, "UF_%s(", n.Name)
+		for i, a := range n.Args {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			writeExpr(b, a)
+		}
+		fmt.Fprintf(b, ":%s:%v)", n.Type, n.StrictNull)
 	case *Literal:
 		if n.IsNull {
 			b.WriteString("NULL")

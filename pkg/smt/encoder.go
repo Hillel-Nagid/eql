@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 	"eql/pkg/schema"
 )
 
-// SymVal is a symbolic SQL value with 3-valued NULL tracking and optional numeric metadata.
+// SymVal is a symbolic SQL value with 3-valued NULL tracking and optional numeric/collation metadata.
 type SymVal struct {
 	IsNull        Term
 	Val           Term
@@ -23,7 +24,18 @@ type SymVal struct {
 	Precision     int
 	Scale         int
 	HasFixedScale bool
-	ScaledInt     Term // underlying exact integer when HasFixedScale is true (val * 10^Scale == to_real(ScaledInt))
+	ScaledInt     Term   // underlying exact integer when HasFixedScale is true (val * 10^Scale == to_real(ScaledInt))
+	Collation     string // optional column collation
+	CaseSensitive bool   // effective case sensitivity for TypeString
+	ExplicitCase  bool   // true when CaseSensitive comes from a schema column/collation rather than a bare literal
+}
+
+// SymArray models a bounded symbolic SQL array parameter (e.g. $1::uuid[] or sqlc.slice).
+type SymArray struct {
+	Name     string
+	IsNull   Term
+	ElemType schema.DataType
+	Elems    []SymTuple // each tuple has 1 column + Del flag
 }
 
 // SymTuple is a symbolic SQL tuple with a VeriEQL DEL(t) deletion flag.
@@ -98,6 +110,30 @@ func (eng *Engine) VerifyAtBound(ctx context.Context, req VerifyRequest) VerifyO
 			}
 		}
 	}
+	for _, pname := range enc.paramOrder {
+		pv := enc.params[pname]
+		if !isConstTerm(pv.IsNull) {
+			evalVars = append(evalVars, pv.IsNull.Raw)
+		}
+		if !isConstTerm(pv.Val) {
+			evalVars = append(evalVars, pv.Val.Raw)
+		}
+	}
+	for _, aname := range enc.arrayOrder {
+		arr := enc.arrays[aname]
+		if !isConstTerm(arr.IsNull) {
+			evalVars = append(evalVars, arr.IsNull.Raw)
+		}
+		for _, el := range arr.Elems {
+			evalVars = append(evalVars, el.Del.Raw)
+			if !isConstTerm(el.Cols[0].IsNull) {
+				evalVars = append(evalVars, el.Cols[0].IsNull.Raw)
+			}
+			if !isConstTerm(el.Cols[0].Val) {
+				evalVars = append(evalVars, el.Cols[0].Val.Raw)
+			}
+		}
+	}
 	q1Vars := enc.bindOutputVars("q1", r1)
 	q2Vars := enc.bindOutputVars("q2", r2)
 	evalVars = append(evalVars, q1Vars...)
@@ -140,14 +176,24 @@ type encoder struct {
 	q1ErrVar     string
 	q2ErrVar     string
 
-	// Interned string & date literals so Z3 operates purely over Ints.
-	strToID map[string]int64
-	idToStr map[int64]string
-	nextStr int64
+	// Interned string, date, and timestamp literals so Z3 operates purely over Ints.
+	strToID    map[string]int64
+	idToStr    map[int64]string
+	strLowerID map[int64]int64 // maps interned string ID -> interned lowercase ID
+	usedStrCI  bool
+	nextStr    int64
 
-	dateToID map[string]int64
-	idToDate map[int64]string
-	nextDate int64
+	dateToID      map[string]int64
+	idToDate      map[int64]string
+	tsToID        map[string]int64
+	idToTimestamp map[int64]string
+	nextDate      int64
+
+	// Universally quantified symbolic scalar parameters ($1, ?, sqlc.arg/narg) & arrays.
+	params     map[string]SymVal
+	paramOrder []string
+	arrays     map[string]*SymArray
+	arrayOrder []string
 
 	q1OutSym []boundRow
 	q2OutSym []boundRow
@@ -162,50 +208,126 @@ type boundRow struct {
 
 func newEncoder(req VerifyRequest) *encoder {
 	return &encoder{
-		req:        req,
-		sc:         NewScript(),
-		baseTables: make(map[string]*SymRel),
-		cteEnv:     make(map[string]*SymRel),
-		strToID:    make(map[string]int64),
-		idToStr:    make(map[int64]string),
-		nextStr:    1,
-		dateToID:   make(map[string]int64),
-		idToDate:   make(map[int64]string),
-		nextDate:   1,
+		req:           req,
+		sc:            NewScript(),
+		baseTables:    make(map[string]*SymRel),
+		cteEnv:        make(map[string]*SymRel),
+		strToID:       make(map[string]int64),
+		idToStr:       make(map[int64]string),
+		strLowerID:    make(map[int64]int64),
+		nextStr:       1,
+		dateToID:      make(map[string]int64),
+		idToDate:      make(map[int64]string),
+		tsToID:        make(map[string]int64),
+		idToTimestamp: make(map[int64]string),
+		nextDate:      1,
+		params:        make(map[string]SymVal),
+		arrays:        make(map[string]*SymArray),
 	}
 }
 
 func (e *encoder) internString(s string) int64 {
-	key := s
-	if !e.req.Dialect.CaseSensitiveStrings() {
-		key = strings.ToLower(s)
-	}
-	if id, ok := e.strToID[key]; ok {
+	if id, ok := e.strToID[s]; ok {
 		return id
 	}
 	id := e.nextStr
 	e.nextStr++
-	e.strToID[key] = id
+	e.strToID[s] = id
 	e.idToStr[id] = s
+
+	lower := strings.ToLower(s)
+	if lower == s {
+		e.strLowerID[id] = id
+	} else {
+		lid := e.internString(lower)
+		e.strLowerID[id] = lid
+	}
 	return id
 }
 
-func (e *encoder) internDate(s string) int64 {
-	// Parse YYYY-MM-DD into days since epoch so `<` and `>` on dates are exact!
-	if t, err := time.Parse("2006-01-02", s); err == nil {
-		days := t.Unix() / 86400
-		e.dateToID[s] = days
-		e.idToDate[days] = s
-		return days
+func (e *encoder) strCI(t Term) Term {
+	// Fast-path: if t is a known interned literal ID, fold directly to its lowercased ID!
+	if iv, err := strconv.ParseInt(t.Raw, 10, 64); err == nil {
+		if lid, ok := e.strLowerID[iv]; ok {
+			return IntLit(lid)
+		}
 	}
+	e.usedStrCI = true
+	e.sc.DeclareFun("str_ci", []Sort{SortInt}, SortInt)
+	return ApplyFun("str_ci", SortInt, t)
+}
+
+func (e *encoder) emitStrCIAxioms() {
+	if !e.usedStrCI {
+		return
+	}
+	e.sc.DeclareFun("str_ci", []Sort{SortInt}, SortInt)
+	ids := make([]int64, 0, len(e.strLowerID))
+	for id := range e.strLowerID {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		lid := e.strLowerID[id]
+		e.sc.Assert(Eq(ApplyFun("str_ci", SortInt, IntLit(id)), IntLit(lid)))
+	}
+}
+
+func (e *encoder) internDate(s string) int64 {
 	if id, ok := e.dateToID[s]; ok {
 		return id
+	}
+	// Parse YYYY-MM-DD (or date prefix) into days since 1970-01-01 so `<` and `>` on dates are exact.
+	if t, ok := parseSQLDateOrTimestamp(s); ok {
+		days := t.UTC().Truncate(24*time.Hour).Unix() / 86400
+		e.dateToID[s] = days
+		e.idToDate[days] = t.UTC().Format("2006-01-02")
+		return days
 	}
 	id := e.nextDate
 	e.nextDate++
 	e.dateToID[s] = id
 	e.idToDate[id] = s
 	return id
+}
+
+func (e *encoder) internTimestamp(s string) int64 {
+	if id, ok := e.tsToID[s]; ok {
+		return id
+	}
+	// Parse full SQL timestamp/datetime into exact UTC microseconds since epoch so range queries are order-faithful.
+	if t, ok := parseSQLDateOrTimestamp(s); ok {
+		us := t.UTC().UnixMicro()
+		e.tsToID[s] = us
+		e.idToTimestamp[us] = s
+		return us
+	}
+	id := e.nextDate
+	e.nextDate++
+	e.tsToID[s] = id
+	e.idToTimestamp[id] = s
+	return id
+}
+
+func parseSQLDateOrTimestamp(s string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(s)
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05.999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
@@ -263,6 +385,7 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 		)
 	}
 	e.sc.Assert(Not(eqFormula))
+	e.emitStrCIAxioms()
 
 	return r1, r2, nil
 }
@@ -323,6 +446,12 @@ func (e *encoder) collectNeededTables() []string {
 			walk(n.Subquery)
 		case *ir.AggExpr:
 			walkExpr(n.Arg)
+		case *ir.FuncExpr:
+			for _, a := range n.Args {
+				walkExpr(a)
+			}
+		case *ir.ArrayAnyExpr:
+			walkExpr(n.Elem)
 		}
 	}
 
@@ -373,6 +502,8 @@ func (e *encoder) collectNeededTables() []string {
 			}
 		case *ir.Limit:
 			walk(n.Input)
+			walkExpr(n.CountExpr)
+			walkExpr(n.OffsetExpr)
 		}
 	}
 
@@ -384,9 +515,9 @@ func (e *encoder) collectNeededTables() []string {
 	for changed {
 		changed = false
 		for _, c := range e.req.Schema.Constraints {
-			if c.Kind == schema.ConstraintForeignKey && seen[c.Table] && !seen[c.RefTable] {
+			if c.Kind == schema.ConstraintForeignKey && seen[strings.ToLower(c.Table)] && !seen[strings.ToLower(c.RefTable)] {
 				if _, ok := e.req.Schema.TableByName(c.RefTable); ok {
-					seen[c.RefTable] = true
+					seen[strings.ToLower(c.RefTable)] = true
 					changed = true
 				}
 			}
@@ -404,7 +535,16 @@ func (e *encoder) collectNeededTables() []string {
 func (e *encoder) createBaseTable(tbl *schema.Table) {
 	attrs := make([]ir.Attr, len(tbl.Columns))
 	for i, c := range tbl.Columns {
-		attrs[i] = ir.Attr{Table: tbl.Name, Name: c.Name, Type: c.Type, Nullable: c.Nullable}
+		attrs[i] = ir.Attr{
+			Table:     tbl.Name,
+			Name:      c.Name,
+			Type:      c.Type,
+			Nullable:  c.Nullable,
+			BitWidth:  c.BitWidth,
+			Precision: c.Precision,
+			Scale:     c.Scale,
+			Collation: c.Collation,
+		}
 	}
 
 	rows := make([]SymTuple, e.req.Bound)
@@ -421,12 +561,15 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 			valSort := dataTypeToSort(c.Type)
 			val := e.sc.DeclareConst(fmt.Sprintf("val_%s_%d_%s", sanitizeSMT(tbl.Name), i, sanitizeSMT(c.Name)), valSort)
 			cols[j] = SymVal{
-				IsNull:    isNull,
-				Val:       val,
-				Type:      c.Type,
-				BitWidth:  c.BitWidth,
-				Precision: c.Precision,
-				Scale:     c.Scale,
+				IsNull:        isNull,
+				Val:           val,
+				Type:          c.Type,
+				BitWidth:      c.BitWidth,
+				Precision:     c.Precision,
+				Scale:         c.Scale,
+				Collation:     c.Collation,
+				CaseSensitive: c.IsCaseSensitive(e.req.Dialect),
+				ExplicitCase:  c.Type == schema.TypeString,
 			}
 
 			// Canonicalize deleted rows and NULL values to eliminate redundant Z3 search states.
@@ -436,6 +579,7 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 				e.sc.Assert(Implies(isNull, Eq(val, zeroVal)))
 			}
 			e.applyNumericColumnBounds(tbl.Name, i, c, del, isNull, &cols[j])
+			e.applyTemporalColumnBounds(c, del, isNull, val)
 		}
 		rows[i] = SymTuple{Del: del, Cols: cols}
 
@@ -445,19 +589,36 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 		}
 	}
 
-	e.baseTables[tbl.Name] = &SymRel{Attrs: attrs, Rows: rows}
+	e.baseTables[strings.ToLower(tbl.Name)] = &SymRel{Attrs: attrs, Rows: rows}
+}
+
+func (e *encoder) applyTemporalColumnBounds(c schema.Column, del, isNull, val Term) {
+	activeNonNull := And(Not(del), Not(isNull))
+	switch c.Type {
+	case schema.TypeDate:
+		// 1000-01-01 .. 9999-12-31 in days since 1970-01-01 (valid in both PG and MySQL).
+		e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(-354285)), Lte(val, IntLit(2932896)))))
+	case schema.TypeTimestamp:
+		// Valid UTC microseconds: MySQL TIMESTAMP is 1970-01-01 00:00:01 .. 2038-01-19 03:14:07;
+		// DATETIME / PG TIMESTAMP comfortably cover 1970-01-01 .. 9999-12-31.
+		if e.req.Dialect == dialect.MySQL && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(c.RawType)), "TIMESTAMP") {
+			e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(1000000)), Lte(val, IntLit(2147483647000000)))))
+		} else {
+			e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(0)), Lte(val, IntLit(253402300799000000)))))
+		}
+	}
 }
 
 func (e *encoder) encodeIntegrityConstraints() error {
 	for _, c := range e.req.Schema.Constraints {
-		rel, ok := e.baseTables[c.Table]
+		rel, ok := e.baseTables[strings.ToLower(c.Table)]
 		if !ok {
 			continue
 		}
 		tbl, _ := e.req.Schema.TableByName(c.Table)
 		colIdx := func(name string) int {
 			for i, col := range tbl.Columns {
-				if col.Name == name {
+				if strings.EqualFold(col.Name, name) {
 					return i
 				}
 			}
@@ -483,7 +644,7 @@ func (e *encoder) encodeIntegrityConstraints() error {
 				for j := i + 1; j < len(rel.Rows); j++ {
 					var diffs []Term
 					for _, idx := range idxs {
-						diffs = append(diffs, Neq(rel.Rows[i].Cols[idx].Val, rel.Rows[j].Cols[idx].Val))
+						diffs = append(diffs, Not(e.symValEqVal(rel.Rows[i].Cols[idx], rel.Rows[j].Cols[idx])))
 					}
 					e.sc.Assert(Implies(And(Not(rel.Rows[i].Del), Not(rel.Rows[j].Del)), Or(diffs...)))
 				}
@@ -506,7 +667,7 @@ func (e *encoder) encodeIntegrityConstraints() error {
 						// PG15+ UNIQUE NULLS NOT DISTINCT: NULL equals NULL for uniqueness.
 						var diffs []Term
 						for _, idx := range idxs {
-							diffs = append(diffs, Not(symValNullSafeEq(rel.Rows[i].Cols[idx], rel.Rows[j].Cols[idx])))
+							diffs = append(diffs, Not(e.symValNullSafeEq(rel.Rows[i].Cols[idx], rel.Rows[j].Cols[idx])))
 						}
 						e.sc.Assert(Implies(bothActive, Or(diffs...)))
 					} else {
@@ -515,7 +676,7 @@ func (e *encoder) encodeIntegrityConstraints() error {
 						var diffs []Term
 						for _, idx := range idxs {
 							allNonNull = append(allNonNull, Not(rel.Rows[i].Cols[idx].IsNull), Not(rel.Rows[j].Cols[idx].IsNull))
-							diffs = append(diffs, Neq(rel.Rows[i].Cols[idx].Val, rel.Rows[j].Cols[idx].Val))
+							diffs = append(diffs, Not(e.symValEqVal(rel.Rows[i].Cols[idx], rel.Rows[j].Cols[idx])))
 						}
 						e.sc.Assert(Implies(And(append([]Term{bothActive}, allNonNull...)...), Or(diffs...)))
 					}
@@ -523,7 +684,7 @@ func (e *encoder) encodeIntegrityConstraints() error {
 			}
 
 		case schema.ConstraintForeignKey:
-			refRel, ok := e.baseTables[c.RefTable]
+			refRel, ok := e.baseTables[strings.ToLower(c.RefTable)]
 			if !ok {
 				continue
 			}
@@ -538,7 +699,7 @@ func (e *encoder) encodeIntegrityConstraints() error {
 				childIdxs[k] = colIdx(c.Columns[k])
 				refIdxs[k] = -1
 				for ri, rc := range refTbl.Columns {
-					if rc.Name == c.RefColumns[k] {
+					if strings.EqualFold(rc.Name, c.RefColumns[k]) {
 						refIdxs[k] = ri
 						break
 					}
@@ -563,7 +724,7 @@ func (e *encoder) encodeIntegrityConstraints() error {
 					for k := range childIdxs {
 						cVal := rel.Rows[i].Cols[childIdxs[k]]
 						rVal := refRel.Rows[j].Cols[refIdxs[k]]
-						conds = append(conds, Not(rVal.IsNull), Eq(cVal.Val, rVal.Val))
+						conds = append(conds, Not(rVal.IsNull), e.symValEqVal(cVal, rVal))
 					}
 					matchAny = append(matchAny, And(conds...))
 				}
@@ -632,8 +793,11 @@ func (e *encoder) evalCheckExpr(chk *schema.CheckExpr, tbl *schema.Table, row Sy
 		case lit.IsFloat:
 			return SymVal{IsNull: False, Val: RealLit(lit.FloatVal), Type: schema.TypeFloat}
 		case lit.IsString:
-			if colType == schema.TypeDate || colType == schema.TypeTimestamp {
+			if colType == schema.TypeDate {
 				return SymVal{IsNull: False, Val: IntLit(e.internDate(lit.StrVal)), Type: colType}
+			}
+			if colType == schema.TypeTimestamp {
+				return SymVal{IsNull: False, Val: IntLit(e.internTimestamp(lit.StrVal)), Type: colType}
 			}
 			return SymVal{IsNull: False, Val: IntLit(e.internString(lit.StrVal)), Type: schema.TypeString}
 		default:
@@ -997,7 +1161,7 @@ func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
 		for j := i + 1; j < n; j++ {
 			eqs := make([]Term, len(agg.GroupBy))
 			for g := range agg.GroupBy {
-				eqs[g] = symValNullSafeEq(groupKeys[i][g], groupKeys[j][g])
+				eqs[g] = e.symValNullSafeEq(groupKeys[i][g], groupKeys[j][g])
 			}
 			sg := e.sc.Bind("sg", And(eqs...))
 			sameGroup[i][j] = sg
@@ -1412,6 +1576,39 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	offsetTerm := IntLit(lim.Offset)
+	if lim.OffsetExpr != nil {
+		ov, err := e.evalExpr(lim.OffsetExpr, SymTuple{Del: False})
+		if err != nil {
+			return nil, err
+		}
+		ovInt := ToInt(ov.Val)
+		// SQL requires OFFSET >= 0 when non-NULL; NULL OFFSET behaves like 0 in Postgres.
+		e.sc.Assert(Implies(Not(ov.IsNull), Gte(ovInt, Zero)))
+		offsetTerm = e.sc.Bind("soff", Ite(ov.IsNull, Zero, ovInt))
+	}
+
+	var countTerm Term
+	var countIsNull Term
+	hasCount := false
+	if lim.CountExpr != nil {
+		cv, err := e.evalExpr(lim.CountExpr, SymTuple{Del: False})
+		if err != nil {
+			return nil, err
+		}
+		cvInt := ToInt(cv.Val)
+		// SQL requires LIMIT >= 0 when non-NULL; NULL LIMIT means unlimited.
+		e.sc.Assert(Implies(Not(cv.IsNull), Gte(cvInt, Zero)))
+		countTerm = e.sc.Bind("slim", cvInt)
+		countIsNull = cv.IsNull
+		hasCount = true
+	} else if lim.Count != nil {
+		countTerm = IntLit(*lim.Count)
+		countIsNull = False
+		hasCount = true
+	}
+
 	rows := make([]SymTuple, len(in.Rows))
 	for i, r := range in.Rows {
 		// 0-based active index before row i.
@@ -1420,9 +1617,9 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 			rankTerms[k] = Ite(Not(in.Rows[k].Del), One, Zero)
 		}
 		rank := e.sc.Bind("rnk", Add(rankTerms...))
-		keep := And(Not(r.Del), Gte(rank, IntLit(lim.Offset)))
-		if lim.Count != nil {
-			keep = And(keep, Lt(rank, IntLit(lim.Offset+*lim.Count)))
+		keep := And(Not(r.Del), Gte(rank, offsetTerm))
+		if hasCount {
+			keep = And(keep, Or(countIsNull, Lt(rank, Add(offsetTerm, countTerm))))
 		}
 		rows[i] = SymTuple{Del: e.sc.Bind("ldel", Not(keep)), Cols: r.Cols}
 	}
@@ -1460,11 +1657,25 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 			return SymVal{IsNull: False, Val: RealLit(n.FloatVal), Type: schema.TypeFloat}, nil
 		case schema.TypeString:
 			return SymVal{IsNull: False, Val: IntLit(e.internString(n.StrVal)), Type: schema.TypeString}, nil
-		case schema.TypeDate, schema.TypeTimestamp:
-			return SymVal{IsNull: False, Val: IntLit(e.internDate(n.StrVal)), Type: n.Type}, nil
+		case schema.TypeDate:
+			return SymVal{IsNull: False, Val: IntLit(e.internDate(n.StrVal)), Type: schema.TypeDate}, nil
+		case schema.TypeTimestamp:
+			return SymVal{IsNull: False, Val: IntLit(e.internTimestamp(n.StrVal)), Type: schema.TypeTimestamp}, nil
 		default:
 			return SymVal{IsNull: False, Val: IntLit(n.IntVal), Type: schema.TypeInt}, nil
 		}
+
+	case *ir.ParamRef:
+		return e.getOrCreateParam(n), nil
+
+	case *ir.ArrayAnyExpr:
+		return e.evalArrayAny(n, row)
+
+	case *ir.ArrayCardinalityExpr:
+		return e.evalArrayCardinality(n), nil
+
+	case *ir.FuncExpr:
+		return e.evalFuncExpr(n, row)
 
 	case *ir.UnaryExpr:
 		a, err := e.evalExpr(n.Arg, row)
@@ -1532,7 +1743,7 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		if err != nil {
 			return SymVal{}, err
 		}
-		eq := And(Not(l.IsNull), Not(r.IsNull), Eq(l.Val, r.Val))
+		eq := And(Not(l.IsNull), Not(r.IsNull), e.symValEqVal(l, r))
 		return iteSymVal(eq, nullValOfType(l.Type), l), nil
 
 	case *ir.CastExpr:
@@ -1698,23 +1909,27 @@ func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataTy
 		return SymVal{IsNull: isNull, Val: isTrue, Type: schema.TypeBool}
 
 	case ir.BinNullSafeEq:
-		return SymVal{IsNull: False, Val: symValNullSafeEq(l, r), Type: schema.TypeBool}
+		return SymVal{IsNull: False, Val: e.symValNullSafeEq(l, r), Type: schema.TypeBool}
 
 	case ir.BinIsDistinctFrom:
-		return SymVal{IsNull: False, Val: Not(symValNullSafeEq(l, r)), Type: schema.TypeBool}
+		return SymVal{IsNull: False, Val: Not(e.symValNullSafeEq(l, r)), Type: schema.TypeBool}
 
 	case ir.BinEq:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Eq(l.Val, r.Val), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: e.symValEqVal(l, r), Type: schema.TypeBool}
 	case ir.BinNeq:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Neq(l.Val, r.Val), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Not(e.symValEqVal(l, r)), Type: schema.TypeBool}
 	case ir.BinLt:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Lt(l.Val, r.Val), Type: schema.TypeBool}
+		lv, rv := alignTemporalVals(l, r)
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Lt(lv, rv), Type: schema.TypeBool}
 	case ir.BinLte:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Lte(l.Val, r.Val), Type: schema.TypeBool}
+		lv, rv := alignTemporalVals(l, r)
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Lte(lv, rv), Type: schema.TypeBool}
 	case ir.BinGt:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gt(l.Val, r.Val), Type: schema.TypeBool}
+		lv, rv := alignTemporalVals(l, r)
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gt(lv, rv), Type: schema.TypeBool}
 	case ir.BinGte:
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gte(l.Val, r.Val), Type: schema.TypeBool}
+		lv, rv := alignTemporalVals(l, r)
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gte(lv, rv), Type: schema.TypeBool}
 
 	case ir.BinAdd:
 		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Add(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
@@ -1755,13 +1970,13 @@ func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataTy
 func (e *encoder) encodeBagEquivalence(r1, r2 *SymRel) Term {
 	var checks []Term
 	for _, row := range r1.Rows {
-		m1 := e.rowMultiplicity(row, r1.Rows)
-		m2 := e.rowMultiplicity(row, r2.Rows)
+		m1 := e.rowMultiplicityStrict(row, r1.Rows)
+		m2 := e.rowMultiplicityStrict(row, r2.Rows)
 		checks = append(checks, Implies(Not(row.Del), Eq(m1, m2)))
 	}
 	for _, row := range r2.Rows {
-		m1 := e.rowMultiplicity(row, r1.Rows)
-		m2 := e.rowMultiplicity(row, r2.Rows)
+		m1 := e.rowMultiplicityStrict(row, r1.Rows)
+		m2 := e.rowMultiplicityStrict(row, r2.Rows)
 		checks = append(checks, Implies(Not(row.Del), Eq(m1, m2)))
 	}
 	return And(checks...)
@@ -1800,7 +2015,7 @@ func (e *encoder) encodeListEquivalence(r1, r2 *SymRel) Term {
 	for i, a := range r1.Rows {
 		for j, b := range r2.Rows {
 			samePos := And(Not(a.Del), Not(b.Del), Eq(ranks1[i], ranks2[j]))
-			checks = append(checks, Implies(samePos, symTupleNullSafeEq(a, b)))
+			checks = append(checks, Implies(samePos, symTupleNullSafeEqStrict(a, b)))
 		}
 	}
 	return And(checks...)
@@ -1821,7 +2036,7 @@ func (e *encoder) rowExistsIn(target SymTuple, rows []SymTuple) Term {
 	}
 	terms := make([]Term, len(rows))
 	for i, r := range rows {
-		terms[i] = And(Not(r.Del), symTupleNullSafeEq(target, r))
+		terms[i] = And(Not(r.Del), e.symTupleNullSafeEq(target, r))
 	}
 	return Or(terms...)
 }
@@ -1832,9 +2047,20 @@ func (e *encoder) rowMultiplicity(target SymTuple, rows []SymTuple) Term {
 	}
 	terms := make([]Term, len(rows))
 	for i, r := range rows {
-		terms[i] = Ite(And(Not(r.Del), symTupleNullSafeEq(target, r)), One, Zero)
+		terms[i] = Ite(And(Not(r.Del), e.symTupleNullSafeEq(target, r)), One, Zero)
 	}
 	return e.sc.Bind("mul", Add(terms...))
+}
+
+func (e *encoder) rowMultiplicityStrict(target SymTuple, rows []SymTuple) Term {
+	if len(rows) == 0 {
+		return Zero
+	}
+	terms := make([]Term, len(rows))
+	for i, r := range rows {
+		terms[i] = Ite(And(Not(r.Del), symTupleNullSafeEqStrict(target, r)), One, Zero)
+	}
+	return e.sc.Bind("muls", Add(terms...))
 }
 
 func (e *encoder) bindOutputVars(prefix string, rel *SymRel) []string {
@@ -1881,6 +2107,9 @@ func (e *encoder) bindVal(prefix string, v SymVal) SymVal {
 		Scale:         v.Scale,
 		HasFixedScale: v.HasFixedScale,
 		ScaledInt:     v.ScaledInt,
+		Collation:     v.Collation,
+		CaseSensitive: v.CaseSensitive,
+		ExplicitCase:  v.ExplicitCase,
 	}
 }
 
@@ -1895,8 +2124,20 @@ func (e *encoder) coerceType(v SymVal, target schema.DataType) SymVal {
 		return SymVal{IsNull: v.IsNull, Val: ToInt(v.Val), Type: schema.TypeInt}
 	case schema.TypeBool:
 		return SymVal{IsNull: v.IsNull, Val: toBoolTerm(v.Val), Type: schema.TypeBool}
+	case schema.TypeTimestamp:
+		if v.Type == schema.TypeDate {
+			return SymVal{IsNull: v.IsNull, Val: Mul(v.Val, IntLit(86400*1000000)), Type: schema.TypeTimestamp}
+		}
+		return SymVal{IsNull: v.IsNull, Val: v.Val, Type: schema.TypeTimestamp}
 	default:
-		return SymVal{IsNull: v.IsNull, Val: v.Val, Type: target}
+		return SymVal{
+			IsNull:        v.IsNull,
+			Val:           v.Val,
+			Type:          target,
+			Collation:     v.Collation,
+			CaseSensitive: v.CaseSensitive,
+			ExplicitCase:  v.ExplicitCase,
+		}
 	}
 }
 
@@ -1924,27 +2165,304 @@ func iteSymVal(cond Term, a, b SymVal) SymVal {
 	if tp == schema.TypeUnknown {
 		tp = b.Type
 	}
+	cs := a.CaseSensitive
+	ec := a.ExplicitCase
+	coll := a.Collation
+	if !ec && b.ExplicitCase {
+		cs = b.CaseSensitive
+		ec = b.ExplicitCase
+		coll = b.Collation
+	}
 	return SymVal{
-		IsNull: Ite(cond, a.IsNull, b.IsNull),
-		Val:    Ite(cond, a.Val, b.Val),
-		Type:   tp,
+		IsNull:        Ite(cond, a.IsNull, b.IsNull),
+		Val:           Ite(cond, a.Val, b.Val),
+		Type:          tp,
+		Collation:     coll,
+		CaseSensitive: cs,
+		ExplicitCase:  ec,
 	}
 }
 
-func symValNullSafeEq(a, b SymVal) Term {
+func alignTemporalVals(l, r SymVal) (Term, Term) {
+	if l.Type == schema.TypeTimestamp && r.Type == schema.TypeDate {
+		return l.Val, Mul(r.Val, IntLit(86400*1000000))
+	}
+	if l.Type == schema.TypeDate && r.Type == schema.TypeTimestamp {
+		return Mul(l.Val, IntLit(86400*1000000)), r.Val
+	}
+	return l.Val, r.Val
+}
+
+func (e *encoder) effectiveCaseSensitive(a, b SymVal) bool {
+	if a.ExplicitCase {
+		return a.CaseSensitive
+	}
+	if b.ExplicitCase {
+		return b.CaseSensitive
+	}
+	return e.req.Dialect.CaseSensitiveStrings()
+}
+
+func (e *encoder) symValEqVal(a, b SymVal) Term {
+	if a.Type == schema.TypeString || b.Type == schema.TypeString {
+		if !e.effectiveCaseSensitive(a, b) {
+			return Eq(e.strCI(a.Val), e.strCI(b.Val))
+		}
+		return Eq(a.Val, b.Val)
+	}
+	av, bv := alignTemporalVals(a, b)
+	return Eq(av, bv)
+}
+
+func (e *encoder) symValNullSafeEq(a, b SymVal) Term {
 	return Or(
 		And(a.IsNull, b.IsNull),
-		And(Not(a.IsNull), Not(b.IsNull), Eq(a.Val, b.Val)),
+		And(Not(a.IsNull), Not(b.IsNull), e.symValEqVal(a, b)),
 	)
 }
 
-func symTupleNullSafeEq(a, b SymTuple) Term {
+func (e *encoder) symTupleNullSafeEq(a, b SymTuple) Term {
 	n := min(len(a.Cols), len(b.Cols))
 	eqs := make([]Term, n)
 	for i := 0; i < n; i++ {
-		eqs[i] = symValNullSafeEq(a.Cols[i], b.Cols[i])
+		eqs[i] = e.symValNullSafeEq(a.Cols[i], b.Cols[i])
 	}
 	return And(eqs...)
+}
+
+func symValNullSafeEqStrict(a, b SymVal) Term {
+	av, bv := alignTemporalVals(a, b)
+	return Or(
+		And(a.IsNull, b.IsNull),
+		And(Not(a.IsNull), Not(b.IsNull), Eq(av, bv)),
+	)
+}
+
+func symTupleNullSafeEqStrict(a, b SymTuple) Term {
+	n := min(len(a.Cols), len(b.Cols))
+	eqs := make([]Term, n)
+	for i := 0; i < n; i++ {
+		eqs[i] = symValNullSafeEqStrict(a.Cols[i], b.Cols[i])
+	}
+	return And(eqs...)
+}
+
+// getOrCreateParam returns the shared universally quantified SMT symbolic value for a query parameter.
+func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
+	key := strings.ToLower(p.Name)
+	if existing, ok := e.params[key]; ok {
+		// Upgrade metadata if a later occurrence provides a more specific type/collation.
+		if p.Type != schema.TypeUnknown && existing.Type == schema.TypeUnknown {
+			existing.Type = p.Type
+		}
+		if p.Collation != "" && existing.Collation == "" {
+			existing.Collation = p.Collation
+			existing.CaseSensitive = schema.IsCollationCaseSensitive(e.req.Dialect, "", p.Collation)
+			existing.ExplicitCase = true
+		}
+		e.params[key] = existing
+		return existing
+	}
+
+	tp := p.Type
+	if tp == schema.TypeUnknown {
+		tp = schema.TypeInt
+	}
+	valSort := dataTypeToSort(tp)
+	san := sanitizeSMT(key)
+	var isNull Term
+	if !p.Nullable {
+		isNull = False
+	} else {
+		isNull = e.sc.DeclareConst("pnull_"+san, SortBool)
+	}
+	val := e.sc.DeclareConst("pval_"+san, valSort)
+	zeroVal := defaultZeroForSort(valSort)
+	if p.Nullable {
+		e.sc.Assert(Implies(isNull, Eq(val, zeroVal)))
+	}
+
+	sv := SymVal{
+		IsNull:        isNull,
+		Val:           val,
+		Type:          tp,
+		BitWidth:      p.BitWidth,
+		Precision:     p.Precision,
+		Scale:         p.Scale,
+		Collation:     p.Collation,
+		CaseSensitive: schema.IsCollationCaseSensitive(e.req.Dialect, "", p.Collation),
+		ExplicitCase:  p.Collation != "",
+	}
+
+	if tp == schema.TypeInt && p.BitWidth > 0 && (e.req.StrictNumeric || e.req.CheckOverflow) {
+		if minT, maxT, ok := intBitWidthBounds(p.BitWidth); ok {
+			e.sc.Assert(Implies(Not(isNull), And(Gte(val, minT), Lte(val, maxT))))
+		}
+	}
+	e.applyTemporalColumnBounds(schema.Column{Type: tp}, False, isNull, val)
+
+	e.params[key] = sv
+	e.paramOrder = append(e.paramOrder, key)
+	return sv
+}
+
+// getOrCreateArray returns a bounded symbolic 1-column relation modeling an array parameter ($1::T[] / sqlc.slice).
+func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullable bool) *SymArray {
+	key := strings.ToLower(name)
+	if existing, ok := e.arrays[key]; ok {
+		return existing
+	}
+	tp := elemType
+	if tp == schema.TypeUnknown {
+		tp = schema.TypeInt
+	}
+	valSort := dataTypeToSort(tp)
+	san := sanitizeSMT(key)
+	var arrNull Term = False
+	if nullable {
+		arrNull = e.sc.DeclareConst("arrnull_"+san, SortBool)
+	}
+	elems := make([]SymTuple, e.req.Bound)
+	zeroVal := defaultZeroForSort(valSort)
+	for i := 0; i < e.req.Bound; i++ {
+		del := e.sc.DeclareConst(fmt.Sprintf("arrdel_%s_%d", san, i), SortBool)
+		isNull := e.sc.DeclareConst(fmt.Sprintf("arrelnull_%s_%d", san, i), SortBool)
+		val := e.sc.DeclareConst(fmt.Sprintf("arrelval_%s_%d", san, i), valSort)
+		// If the whole array is NULL, all element slots are deleted.
+		e.sc.Assert(Implies(arrNull, del))
+		e.sc.Assert(Implies(del, And(Not(isNull), Eq(val, zeroVal))))
+		e.sc.Assert(Implies(isNull, Eq(val, zeroVal)))
+		if i > 0 {
+			e.sc.Assert(Implies(elems[i-1].Del, del))
+		}
+		elems[i] = SymTuple{
+			Del: del,
+			Cols: []SymVal{{
+				IsNull: isNull,
+				Val:    val,
+				Type:   tp,
+			}},
+		}
+	}
+	arr := &SymArray{
+		Name:     key,
+		IsNull:   arrNull,
+		ElemType: tp,
+		Elems:    elems,
+	}
+	e.arrays[key] = arr
+	e.arrayOrder = append(e.arrayOrder, key)
+	return arr
+}
+
+func (e *encoder) evalArrayAny(n *ir.ArrayAnyExpr, row SymTuple) (SymVal, error) {
+	lhs, err := e.evalExpr(n.Elem, row)
+	if err != nil {
+		return SymVal{}, err
+	}
+	elemType := n.ElemType
+	if elemType == schema.TypeUnknown {
+		elemType = lhs.Type
+	}
+	arr := e.getOrCreateArray(n.ArrayParam, elemType, n.Nullable)
+
+	if n.All {
+		// Exact SQL 3VL ALL: TRUE on empty array, FALSE if any active element yields FALSE,
+		// NULL if array itself is NULL or no FALSE and at least one NULL comparison.
+		acc := SymVal{IsNull: False, Val: True, Type: schema.TypeBool}
+		for _, el := range arr.Elems {
+			cmp := e.applyBinary(n.Op, lhs, el.Cols[0], schema.TypeBool)
+			activeCmp := iteSymVal(Not(el.Del), cmp, SymVal{IsNull: False, Val: True, Type: schema.TypeBool})
+			acc = e.applyBinary(ir.BinAnd, acc, activeCmp, schema.TypeBool)
+		}
+		return iteSymVal(arr.IsNull, nullValOfType(schema.TypeBool), acc), nil
+	}
+
+	// Exact SQL 3VL ANY: FALSE on empty array, TRUE if any active element yields TRUE,
+	// NULL if array itself is NULL or no TRUE and at least one NULL comparison.
+	acc := SymVal{IsNull: False, Val: False, Type: schema.TypeBool}
+	for _, el := range arr.Elems {
+		cmp := e.applyBinary(n.Op, lhs, el.Cols[0], schema.TypeBool)
+		activeCmp := iteSymVal(Not(el.Del), cmp, SymVal{IsNull: False, Val: False, Type: schema.TypeBool})
+		acc = e.applyBinary(ir.BinOr, acc, activeCmp, schema.TypeBool)
+	}
+	return iteSymVal(arr.IsNull, nullValOfType(schema.TypeBool), acc), nil
+}
+
+func (e *encoder) evalArrayCardinality(n *ir.ArrayCardinalityExpr) SymVal {
+	arr := e.getOrCreateArray(n.ArrayParam, n.ElemType, n.Nullable)
+	terms := make([]Term, len(arr.Elems))
+	for i, el := range arr.Elems {
+		terms[i] = Ite(Not(el.Del), One, Zero)
+	}
+	cnt := e.sc.Bind("arrcnt", Add(terms...))
+	isNull := arr.IsNull
+	if n.NullOnEmpty {
+		isNull = Or(arr.IsNull, Eq(cnt, Zero))
+	}
+	return SymVal{IsNull: isNull, Val: cnt, Type: schema.TypeInt}
+}
+
+// evalFuncExpr encodes a total deterministic scalar function/operator as an SMT uninterpreted function.
+func (e *encoder) evalFuncExpr(fn *ir.FuncExpr, row SymTuple) (SymVal, error) {
+	args := make([]SymVal, len(fn.Args))
+	for i, a := range fn.Args {
+		v, err := e.evalExpr(a, row)
+		if err != nil {
+			return SymVal{}, err
+		}
+		args[i] = v
+	}
+	return e.applyFuncExprVals(fn, args), nil
+}
+
+func (e *encoder) applyFuncExprVals(fn *ir.FuncExpr, args []SymVal) SymVal {
+	retType := fn.Type
+	if retType == schema.TypeUnknown {
+		retType = schema.TypeString
+	}
+	retSort := dataTypeToSort(retType)
+
+	if fn.StrictNull {
+		argSorts := make([]Sort, len(args))
+		argTerms := make([]Term, len(args))
+		nullTerms := make([]Term, len(args))
+		var sigParts []string
+		for i, a := range args {
+			argSorts[i] = a.Val.Sort
+			// Canonicalize NULL args so SMT congruence holds cleanly.
+			argTerms[i] = Ite(a.IsNull, defaultZeroForSort(a.Val.Sort), a.Val)
+			nullTerms[i] = a.IsNull
+			sigParts = append(sigParts, string(a.Val.Sort))
+		}
+		ufName := fmt.Sprintf("uf_%s_%s_%s", sanitizeSMT(fn.Name), strings.Join(sigParts, "_"), string(retSort))
+		e.sc.DeclareFun(ufName, argSorts, retSort)
+		isNull := Or(nullTerms...)
+		val := e.sc.Bind("uf", ApplyFun(ufName, retSort, argTerms...))
+		return SymVal{
+			IsNull: isNull,
+			Val:    val,
+			Type:   retType,
+		}
+	}
+
+	// Non-strict total deterministic function (e.g. PostgreSQL CONCAT, which skips NULLs and never returns NULL).
+	argSorts := make([]Sort, 0, len(args)*2)
+	argTerms := make([]Term, 0, len(args)*2)
+	var sigParts []string
+	for _, a := range args {
+		argSorts = append(argSorts, SortBool, a.Val.Sort)
+		argTerms = append(argTerms, a.IsNull, Ite(a.IsNull, defaultZeroForSort(a.Val.Sort), a.Val))
+		sigParts = append(sigParts, string(a.Val.Sort))
+	}
+	ufName := fmt.Sprintf("ufns_%s_%s_%s", sanitizeSMT(fn.Name), strings.Join(sigParts, "_"), string(retSort))
+	e.sc.DeclareFun(ufName, argSorts, retSort)
+	val := e.sc.Bind("ufns", ApplyFun(ufName, retSort, argTerms...))
+	return SymVal{
+		IsNull: False,
+		Val:    val,
+		Type:   retType,
+	}
 }
 
 func makeNullCols(attrs []ir.Attr) []SymVal {

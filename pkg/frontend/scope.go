@@ -61,6 +61,7 @@ func (sc *Scope) LookupTable(name string) ([]ir.Attr, bool) {
 			BitWidth:  c.BitWidth,
 			Precision: c.Precision,
 			Scale:     c.Scale,
+			Collation: c.Collation,
 		}
 	}
 	return out, true
@@ -95,6 +96,7 @@ func (sc *Scope) ResolveColumn(table, col string) ResolveResult {
 				BitWidth:   a.BitWidth,
 				Precision:  a.Precision,
 				Scale:      a.Scale,
+				Collation:  a.Collation,
 			},
 		}
 	}
@@ -124,6 +126,7 @@ func (sc *Scope) ResolveColumn(table, col string) ResolveResult {
 					BitWidth:   a.BitWidth,
 					Precision:  a.Precision,
 					Scale:      a.Scale,
+					Collation:  a.Collation,
 				},
 			}
 		}
@@ -218,6 +221,14 @@ func ContainsAgg(e ir.Expr) bool {
 				return true
 			}
 		}
+	case *ir.ArrayAnyExpr:
+		return ContainsAgg(n.Elem)
+	case *ir.FuncExpr:
+		for _, a := range n.Args {
+			if ContainsAgg(a) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -307,7 +318,16 @@ func ValidateGroupByExpr(e ir.Expr, groupBy []ir.Expr) (badCol string, ok bool) 
 			}
 		}
 		return "", true
-	case *ir.ExistsExpr, *ir.ScalarSubqueryExpr:
+	case *ir.ExistsExpr, *ir.ScalarSubqueryExpr, *ir.ParamRef, *ir.ArrayCardinalityExpr:
+		return "", true
+	case *ir.ArrayAnyExpr:
+		return ValidateGroupByExpr(n.Elem, groupBy)
+	case *ir.FuncExpr:
+		for _, a := range n.Args {
+			if bad, ok := ValidateGroupByExpr(a, groupBy); !ok {
+				return bad, false
+			}
+		}
 		return "", true
 	}
 	return "", true
@@ -360,6 +380,17 @@ func writeExprKey(b *strings.Builder, e ir.Expr) {
 		b.WriteString("CAST(")
 		writeExprKey(b, n.Arg)
 		fmt.Fprintf(b, ",%s)", n.TargetType)
+	case *ir.ParamRef:
+		fmt.Fprintf(b, "P(%s)", n.Name)
+	case *ir.FuncExpr:
+		fmt.Fprintf(b, "UF(%s:", n.Name)
+		for i, a := range n.Args {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			writeExprKey(b, a)
+		}
+		b.WriteString(")")
 	default:
 		fmt.Fprintf(b, "%T", e)
 	}

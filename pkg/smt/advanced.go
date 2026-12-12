@@ -2,7 +2,7 @@ package smt
 
 import (
 	"fmt"
-	"math"
+	"math/big"
 	"strings"
 
 	"eql/pkg/ir"
@@ -67,6 +67,14 @@ func (e *encoder) evalProjectWithWindows(proj *ir.Project, in *SymRel) (*SymRel,
 			return precompute(node.Arg)
 		case *ir.RoundExpr:
 			return precompute(node.Arg)
+		case *ir.FuncExpr:
+			for _, a := range node.Args {
+				if err := precompute(a); err != nil {
+					return err
+				}
+			}
+		case *ir.ArrayAnyExpr:
+			return precompute(node.Elem)
 		}
 		return nil
 	}
@@ -166,7 +174,7 @@ func (e *encoder) evalExprWithWindowCache(ex ir.Expr, row SymTuple, rowIdx int, 
 		if err != nil {
 			return SymVal{}, err
 		}
-		eq := And(Not(l.IsNull), Not(r.IsNull), Eq(l.Val, r.Val))
+		eq := And(Not(l.IsNull), Not(r.IsNull), e.symValEqVal(l, r))
 		return iteSymVal(eq, nullValOfType(l.Type), l), nil
 	case *ir.CastExpr:
 		a, err := e.evalExprWithWindowCache(n.Arg, row, rowIdx, cache)
@@ -180,6 +188,16 @@ func (e *encoder) evalExprWithWindowCache(ex ir.Expr, row SymTuple, rowIdx int, 
 			return SymVal{}, err
 		}
 		return e.applyRound(a, n.Scale), nil
+	case *ir.FuncExpr:
+		args := make([]SymVal, len(n.Args))
+		for i, a := range n.Args {
+			v, err := e.evalExprWithWindowCache(a, row, rowIdx, cache)
+			if err != nil {
+				return SymVal{}, err
+			}
+			args[i] = v
+		}
+		return e.applyFuncExprVals(n, args), nil
 	default:
 		return e.evalExpr(ex, row)
 	}
@@ -221,7 +239,7 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 			}
 			eqs := make([]Term, len(w.PartitionBy))
 			for k := range w.PartitionBy {
-				eqs[k] = symValNullSafeEq(partKeys[i][k], partKeys[j][k])
+				eqs[k] = e.symValNullSafeEq(partKeys[i][k], partKeys[j][k])
 			}
 			sp := e.sc.Bind("wsp", And(eqs...))
 			samePart[i][j] = sp
@@ -264,7 +282,7 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 			ltOrd[i][j] = e.sc.Bind("wlt", e.keysStrictlyBefore(ordKeys[i], ordKeys[j], w.OrderBy))
 			eqs := make([]Term, len(w.OrderBy))
 			for k := range w.OrderBy {
-				eqs[k] = symValNullSafeEq(ordKeys[i][k], ordKeys[j][k])
+				eqs[k] = e.symValNullSafeEq(ordKeys[i][k], ordKeys[j][k])
 			}
 			eqOrd[i][j] = e.sc.Bind("weq", And(eqs...))
 		}
@@ -519,16 +537,18 @@ func (e *encoder) applyNumericColumnBounds(tblName string, rowIdx int, c schema.
 			e.sc.Assert(Implies(activeNonNull, And(Gte(col.Val, minT), Lte(col.Val, maxT))))
 		}
 	}
-	if e.req.StrictNumeric && c.Type == schema.TypeFloat && c.Precision > 0 && c.Precision <= 18 && c.Scale >= 0 && c.Scale <= c.Precision {
-		// Constrain NUMERIC(p, s) to exact base-10 multiples of 10^-s in (-(10^p - 1), 10^p - 1).
+	if e.req.StrictNumeric && c.Type == schema.TypeFloat && c.Precision > 0 && c.Precision <= 100 && c.Scale >= 0 && c.Scale <= c.Precision {
+		// Constrain NUMERIC(p, s) to exact base-10 multiples of 10^-s in [-(10^p - 1), 10^p - 1]
+		// using arbitrary-precision big.Int literals (handles NUMERIC(19,4), NUMERIC(36,18), etc.).
 		scaled := e.sc.DeclareConst(fmt.Sprintf("dec_%s_%d_%s", sanitizeSMT(tblName), rowIdx, sanitizeSMT(c.Name)), SortInt)
-		maxScaled := pow10Int64(c.Precision) - 1
-		e.sc.Assert(Implies(activeNonNull, And(Gte(scaled, IntLit(-maxScaled)), Lte(scaled, IntLit(maxScaled)))))
+		maxScaled := new(big.Int).Sub(Pow10BigInt(c.Precision), big.NewInt(1))
+		negMaxScaled := new(big.Int).Neg(maxScaled)
+		e.sc.Assert(Implies(activeNonNull, And(Gte(scaled, BigIntLit(negMaxScaled)), Lte(scaled, BigIntLit(maxScaled)))))
 		e.sc.Assert(Implies(Or(del, isNull), Eq(scaled, Zero)))
 		if c.Scale == 0 {
 			e.sc.Assert(Implies(activeNonNull, Eq(col.Val, ToReal(scaled))))
 		} else {
-			e.sc.Assert(Implies(activeNonNull, Eq(Mul(col.Val, RealLit(math.Pow10(c.Scale))), ToReal(scaled))))
+			e.sc.Assert(Implies(activeNonNull, Eq(Mul(col.Val, Pow10RealTerm(c.Scale)), ToReal(scaled))))
 		}
 		col.HasFixedScale = true
 		col.ScaledInt = scaled
@@ -562,31 +582,33 @@ func (e *encoder) applyRound(a SymVal, scale int) SymVal {
 	}
 	// Exact identity: rounding an integer or fixed-scale NUMERIC(p, s_a) with s_a <= scale is a no-op!
 	if a.Type == schema.TypeInt && scale >= 0 {
-		return SymVal{IsNull: a.IsNull, Val: ToReal(a.Val), Type: schema.TypeFloat, Scale: scale, HasFixedScale: true, ScaledInt: Mul(a.Val, IntLit(pow10Int64(scale)))}
+		return SymVal{IsNull: a.IsNull, Val: ToReal(a.Val), Type: schema.TypeFloat, Scale: scale, HasFixedScale: true, ScaledInt: Mul(a.Val, BigIntLit(Pow10BigInt(scale)))}
 	}
 	if a.HasFixedScale && a.Scale <= scale {
 		res := a
 		res.Type = schema.TypeFloat
 		res.Scale = scale
 		if scale > a.Scale && a.ScaledInt.Raw != "" {
-			res.ScaledInt = Mul(a.ScaledInt, IntLit(pow10Int64(scale-a.Scale)))
+			res.ScaledInt = Mul(a.ScaledInt, BigIntLit(Pow10BigInt(scale-a.Scale)))
 		}
 		return res
 	}
 	// Pure LIA rounding when narrowing a fixed-scale NUMERIC(p, s_a) to smaller scale (s_a > scale >= 0).
 	if a.HasFixedScale && a.ScaledInt.Raw != "" && scale >= 0 && a.Scale > scale {
-		d := pow10Int64(a.Scale - scale)
-		halfD := d / 2
+		dBig := Pow10BigInt(a.Scale - scale)
+		halfBig := new(big.Int).Rsh(dBig, 1)
+		dTerm := BigIntLit(dBig)
+		halfTerm := BigIntLit(halfBig)
 		x := a.ScaledInt
-		posRounded := Term{Raw: "(div " + Add(x, IntLit(halfD)).Raw + " " + IntLit(d).Raw + ")", Sort: SortInt}
-		negRounded := Neg(Term{Raw: "(div " + Add(Neg(x), IntLit(halfD)).Raw + " " + IntLit(d).Raw + ")", Sort: SortInt})
+		posRounded := Term{Raw: "(div " + Add(x, halfTerm).Raw + " " + dTerm.Raw + ")", Sort: SortInt}
+		negRounded := Neg(Term{Raw: "(div " + Add(Neg(x), halfTerm).Raw + " " + dTerm.Raw + ")", Sort: SortInt})
 		k := e.sc.Bind("rndia", Ite(Gte(x, Zero), posRounded, negRounded))
 		e.sc.nextID++
 		out := e.sc.DeclareConst(fmt.Sprintf("rnd_%d", e.sc.nextID), SortReal)
 		if scale == 0 {
 			e.sc.Assert(Implies(Not(a.IsNull), Eq(out, ToReal(k))))
 		} else {
-			e.sc.Assert(Implies(Not(a.IsNull), Eq(Mul(out, RealLit(math.Pow10(scale))), ToReal(k))))
+			e.sc.Assert(Implies(Not(a.IsNull), Eq(Mul(out, Pow10RealTerm(scale)), ToReal(k))))
 		}
 		e.sc.Assert(Implies(a.IsNull, Eq(out, RealLit(0))))
 		return SymVal{IsNull: a.IsNull, Val: out, Type: schema.TypeFloat, Scale: scale, HasFixedScale: true, ScaledInt: k}
@@ -598,9 +620,9 @@ func (e *encoder) applyRound(a SymVal, scale int) SymVal {
 	if scale == 0 {
 		scaled = r
 	} else if scale > 0 {
-		scaled = Mul(r, RealLit(math.Pow10(scale)))
+		scaled = Mul(r, Pow10RealTerm(scale))
 	} else {
-		scaled = RealDiv(r, RealLit(math.Pow10(-scale)))
+		scaled = RealDiv(r, Pow10RealTerm(-scale))
 	}
 	scaled = e.sc.Bind("rsc", scaled)
 
@@ -620,9 +642,9 @@ func (e *encoder) applyRound(a SymVal, scale int) SymVal {
 	if scale == 0 {
 		e.sc.Assert(Eq(out, ToReal(k)))
 	} else if scale > 0 {
-		e.sc.Assert(Eq(Mul(out, RealLit(math.Pow10(scale))), ToReal(k)))
+		e.sc.Assert(Eq(Mul(out, Pow10RealTerm(scale)), ToReal(k)))
 	} else {
-		e.sc.Assert(Eq(out, Mul(ToReal(k), RealLit(math.Pow10(-scale)))))
+		e.sc.Assert(Eq(out, Mul(ToReal(k), Pow10RealTerm(-scale))))
 	}
 	return SymVal{
 		IsNull:        a.IsNull,
@@ -702,8 +724,11 @@ func (e *encoder) anyToTerm(v any, tp schema.DataType) (Term, bool) {
 		}
 		return RealLit(val), true
 	case string:
-		if tp == schema.TypeDate || tp == schema.TypeTimestamp {
+		if tp == schema.TypeDate {
 			return IntLit(e.internDate(val)), true
+		}
+		if tp == schema.TypeTimestamp {
+			return IntLit(e.internTimestamp(val)), true
 		}
 		return IntLit(e.internString(val)), true
 	default:
@@ -726,14 +751,6 @@ func intBitWidthBounds(bw int) (minT, maxT Term, ok bool) {
 	default:
 		return Term{}, Term{}, false
 	}
-}
-
-func pow10Int64(n int) int64 {
-	r := int64(1)
-	for i := 0; i < n; i++ {
-		r *= 10
-	}
-	return r
 }
 
 func containsWindowExpr(e ir.Expr) bool {

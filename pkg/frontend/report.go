@@ -70,6 +70,7 @@ const (
 	CodeWindowTiesCaveat       DiagnosticCode = "WINDOW_ROW_NUMBER_TIES_NON_DETERMINISTIC"
 	CodeFloatPrecisionCaveat   DiagnosticCode = "FLOAT_PRECISION_CAVEAT"
 	CodeAutoBoundApplied       DiagnosticCode = "AUTO_BOUND_APPLIED"
+	CodeUninterpretedFunction  DiagnosticCode = "UNINTERPRETED_FUNCTION_APPROXIMATION"
 )
 
 // Issue is a single static diagnostic produced during syntax, schema, or VeriEQL capability checks.
@@ -102,7 +103,11 @@ type QueryProfile struct {
 	HasOuterJoin       bool     `json:"has_outer_join"`
 	HasFloatOrAvg      bool     `json:"has_float_or_avg"`
 	HasStringEquality  bool     `json:"has_string_equality"`
+	HasImplicitCollate bool     `json:"has_implicit_collation"`
 	HasTimestampColumn bool     `json:"has_timestamp_column"`
+	HasSymbolicParams  bool     `json:"has_symbolic_params"`
+	HasSymbolicLimit   bool     `json:"has_symbolic_limit"`
+	UninterpretedFuncs []string `json:"uninterpreted_funcs,omitempty"`
 }
 
 // SingleAnalysis holds the lowered IR, profile, and issues for one SQL query.

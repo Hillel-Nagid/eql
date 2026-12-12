@@ -27,6 +27,7 @@ type Counterexample struct {
 	Bound        int                   `json:"bound"`
 	Semantics    string                `json:"semantics"` // "bag" or "list"
 	Tables       []CounterexampleTable `json:"tables"`
+	Params       map[string]any        `json:"params,omitempty"` // decoded symbolic query parameter values
 	Q1Result     QueryOutput           `json:"q1_result"`
 	Q2Result     QueryOutput           `json:"q2_result"`
 	Q1Overflow   bool                  `json:"q1_overflow,omitempty"`
@@ -77,6 +78,46 @@ func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel)
 			Columns: cols,
 			Rows:    rows,
 		})
+	}
+
+	if len(e.paramOrder) > 0 || len(e.arrayOrder) > 0 {
+		ce.Params = make(map[string]any, len(e.paramOrder)+len(e.arrayOrder))
+		for _, pname := range e.paramOrder {
+			pv := e.params[pname]
+			isNull := !isConstTerm(pv.IsNull) && vals[pv.IsNull.Raw].BoolVal
+			if pv.IsNull.Raw == "true" {
+				isNull = true
+			}
+			if isNull {
+				ce.Params[pname] = nil
+			} else {
+				ce.Params[pname] = e.decodeScalar(vals[pv.Val.Raw], pv.Type)
+			}
+		}
+		for _, aname := range e.arrayOrder {
+			arr := e.arrays[aname]
+			isNull := !isConstTerm(arr.IsNull) && vals[arr.IsNull.Raw].BoolVal
+			if arr.IsNull.Raw == "true" {
+				isNull = true
+			}
+			if isNull {
+				ce.Params[aname] = nil
+				continue
+			}
+			items := make([]any, 0, len(arr.Elems))
+			for _, el := range arr.Elems {
+				if vals[el.Del.Raw].BoolVal {
+					continue
+				}
+				elNull := !isConstTerm(el.Cols[0].IsNull) && vals[el.Cols[0].IsNull.Raw].BoolVal
+				if elNull {
+					items = append(items, nil)
+				} else {
+					items = append(items, e.decodeScalar(vals[el.Cols[0].Val.Raw], arr.ElemType))
+				}
+			}
+			ce.Params[aname] = items
+		}
 	}
 
 	ce.Q1Result = e.decodeQueryOutput(vals, r1, e.q1OutSym)
@@ -133,16 +174,22 @@ func (e *encoder) decodeScalar(mv ModelVal, tp schema.DataType) any {
 			return s
 		}
 		return fmt.Sprintf("s_%d", mv.IntVal)
-	case schema.TypeDate, schema.TypeTimestamp:
+	case schema.TypeDate:
 		if s, ok := e.idToDate[mv.IntVal]; ok {
 			return s
 		}
-		// If Z3 picked an integer day offset near epoch or small int, render clean ISO date.
-		base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-		if mv.IntVal > 10000 && mv.IntVal < 50000 {
-			return time.Unix(mv.IntVal*86400, 0).UTC().Format("2006-01-02")
+		// Days since 1970-01-01 (strictly monotonic with SMT Int ordering).
+		return time.Unix(mv.IntVal*86400, 0).UTC().Format("2006-01-02")
+	case schema.TypeTimestamp:
+		if s, ok := e.idToTimestamp[mv.IntVal]; ok {
+			return s
 		}
-		return base.AddDate(0, 0, int(mv.IntVal%3650)).Format("2006-01-02")
+		// Microseconds since 1970-01-01 00:00:00 UTC (strictly monotonic with SMT Int ordering).
+		t := time.UnixMicro(mv.IntVal).UTC()
+		if t.Nanosecond() != 0 {
+			return t.Format("2006-01-02 15:04:05.000000")
+		}
+		return t.Format("2006-01-02 15:04:05")
 	default:
 		return mv.IntVal
 	}

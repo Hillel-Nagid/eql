@@ -138,13 +138,13 @@ func TestVeriEQLLimitationsDetection(t *testing.T) {
 			t.Fatalf("[%s] expected RECURSIVE_CTE_UNSUPPORTED, got issues: %+v", d, pa.Issues)
 		}
 
-		// LIKE pattern matching
+		// LIKE pattern matching is now supported via sound Uninterpreted Functions with a caveat.
 		pa = AnalyzePair(d,
 			"SELECT id FROM users WHERE name LIKE 'a%'",
 			"SELECT id FROM users",
 			s, AnalyzeOptions{MaxBound: 3})
-		if pa.CanVerify() || !hasCode(pa.Issues, CodePatternMatch) {
-			t.Fatalf("[%s] expected PATTERN_MATCH_UNSUPPORTED, got issues: %+v", d, pa.Issues)
+		if !pa.CanVerify() || !hasCode(pa.Issues, CodeUninterpretedFunction) {
+			t.Fatalf("[%s] expected verifiable with UNINTERPRETED_FUNCTION_APPROXIMATION caveat, got issues: %+v", d, pa.Issues)
 		}
 
 		// Small-Scope Hypothesis caveat on LIMIT 5 with maxBound=3

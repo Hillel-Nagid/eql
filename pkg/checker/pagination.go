@@ -34,6 +34,7 @@ type PaginationRequest struct {
 	AutoBoundCap  int             `json:"auto_bound_cap,omitempty"`
 	TimeoutPerN   time.Duration   `json:"timeout_per_n,omitempty"`
 	StrictNumeric bool            `json:"strict_numeric,omitempty"`
+	CheckOverflow bool            `json:"check_overflow,omitempty"`
 	Z3Binary      string          `json:"z3_binary,omitempty"`
 }
 
@@ -75,7 +76,13 @@ func (r *PaginationResult) block(issue *frontend.Issue) {
 // an exact multiple of page_size. A short page ends the traversal.
 func CheckPagination(ctx context.Context, req PaginationRequest) (res PaginationResult) {
 	start := time.Now()
-	defer func() { res.TotalElapsedMS = time.Since(start).Milliseconds() }()
+	defer func() {
+		if res.Verdict == VerdictEquivalentBounded {
+			res.require("FIXED_SNAPSHOT")
+		}
+		res.assess("pagination")
+		res.TotalElapsedMS = time.Since(start).Milliseconds()
+	}()
 	if req.Dialect == "" {
 		req.Dialect = dialect.Postgres
 	}
@@ -211,7 +218,7 @@ func CheckPagination(ctx context.Context, req PaginationRequest) (res Pagination
 		// VerifyAtBound includes all table cardinalities from zero through N.
 		out := eng.VerifyAtBound(ctx, smt.VerifyRequest{
 			Dialect: d, Schema: s, Q1: left, Q2: right, Bound: res.EffectiveBound,
-			UseListSemantics: true, StrictNumeric: req.StrictNumeric, Timeout: req.TimeoutPerN,
+			UseListSemantics: true, StrictNumeric: req.StrictNumeric, CheckOverflow: req.CheckOverflow, Timeout: req.TimeoutPerN,
 		})
 		record.ElapsedMS = out.Elapsed.Milliseconds()
 		switch out.Status {
@@ -243,7 +250,7 @@ func CheckPagination(ctx context.Context, req PaginationRequest) (res Pagination
 			"include all ORDER BY tie-breakers in cursor_columns to guarantee advancement"))
 		return
 	}
-	res.Verdict, res.NextAction = VerdictEquivalentBounded, "differential_test"
+	res.Verdict = VerdictEquivalentBounded
 	res.VerifiedBound = res.EffectiveBound
 	res.Summary = fmt.Sprintf("Ordered offset and cursor pages agree through page %d (size %d, fixed snapshot, up to %d rows per table).",
 		req.MaxPages, req.PageSize, res.EffectiveBound)
@@ -252,10 +259,14 @@ func CheckPagination(ctx context.Context, req PaginationRequest) (res Pagination
 
 func (r *PaginationResult) describeDifference(cursor []pageCursor, order []int, offset int) {
 	ce := r.Counterexample
-	r.PreviousRows = ce.Q1Result.Rows[:offset]
-	ce.Q1Result.Rows = ce.Q1Result.Rows[offset:]
-	ce.Q2Result.Rows = ce.Q2Result.Rows[offset:]
-	expected, actual := ce.Q1Result.Rows, ce.Q2Result.Rows
+	// Runtime errors have no output rows; the successful side supplies
+	// the common history in that case.
+	for _, result := range []*smt.QueryOutput{&ce.Q1Result, &ce.Q2Result} {
+		if len(result.Rows) >= offset {
+			r.PreviousRows = result.Rows[:offset]
+			result.Rows = result.Rows[offset:]
+		}
+	}
 	key := func(row []any) []any {
 		var values []any
 		for _, c := range cursor {
@@ -263,9 +274,14 @@ func (r *PaginationResult) describeDifference(cursor []pageCursor, order []int, 
 		}
 		return values
 	}
-	if offset > 0 {
+	if offset > 0 && len(r.PreviousRows) == offset {
 		r.Cursor = key(r.PreviousRows[offset-1])
 	}
+	if ce.Q1Error != ce.Q2Error {
+		r.Summary = fmt.Sprintf("Page %d: %s", r.FailingPage, ce.DiffSummary)
+		return
+	}
+	expected, actual := ce.Q1Result.Rows, ce.Q2Result.Rows
 	if len(actual) > 0 {
 		r.NextCursor = key(actual[len(actual)-1])
 		r.CursorStalled = slices.Equal(r.Cursor, r.NextCursor)

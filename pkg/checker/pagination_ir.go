@@ -245,5 +245,6 @@ func pageGuard(base ir.Query, cursor []pageCursor, offset int) ir.Query {
 
 func guardedPage(guard, page ir.Query) ir.Query {
 	// The guard has zero columns and at most one row, preserving page order.
-	return &ir.Join{Type: ir.JoinCross, Left: guard, Right: page, Attrs: page.OutputAttrs()}
+	// LATERAL also guards runtime errors on unreachable continuations.
+	return &ir.Join{Type: ir.JoinCross, Lateral: true, Left: guard, Right: page, Attrs: page.OutputAttrs()}
 }

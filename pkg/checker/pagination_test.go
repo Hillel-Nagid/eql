@@ -26,8 +26,9 @@ func TestPaginationMultiPage(t *testing.T) {
 	skipIfNoZ3(t)
 	req := samplePagination()
 	res := CheckPagination(context.Background(), req)
-	if res.Verdict != VerdictEquivalentBounded || res.NextAction == ActionAcceptRewrite ||
-		len(res.Pages) != 3 || res.VerifiedBound != 3 || res.Semantics != "list" {
+	if res.Verdict != VerdictEquivalentBounded || res.NextAction != ActionDifferentialTest ||
+		len(res.Pages) != 3 || res.VerifiedBound != 3 || res.Semantics != "list" ||
+		res.SafeToAutoAccept || res.Scope != "pagination" || res.Coverage != "bounded" {
 		t.Fatalf("expected three verified pages, got %+v", res)
 	}
 	// A first-row cursor cannot have any predecessor; only page three can
@@ -75,6 +76,36 @@ func TestPaginationDuplicateAtEnd(t *testing.T) {
 	if res.Verdict != VerdictNotEquivalent || !res.Duplicate || !res.CursorStalled ||
 		res.FailingPage != 2 || len(res.Counterexample.Q1Result.Rows) != 0 || len(res.Counterexample.Q2Result.Rows) != 1 {
 		t.Fatalf("expected a duplicate on an empty final page: %+v", res)
+	}
+}
+
+func TestPaginationTupleCursor(t *testing.T) {
+	skipIfNoZ3(t)
+	req := samplePagination()
+	req.DDL = `CREATE TABLE posts (id BIGINT PRIMARY KEY, created_at TIMESTAMP NOT NULL)`
+	req.QOffset = `SELECT id, created_at FROM posts ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2`
+	req.QKeyset = `SELECT id, created_at FROM posts WHERE (created_at, id) < ($1, $2)
+		ORDER BY created_at DESC, id DESC LIMIT $3`
+	req.CursorColumns = []string{"created_at", "id"}
+	res := CheckPagination(context.Background(), req)
+	if res.Verdict != VerdictEquivalentBounded {
+		t.Fatalf("timestamp tuple cursor: %+v", res)
+	}
+}
+
+func TestPaginationRuntimeErrorOnReachableContinuation(t *testing.T) {
+	skipIfNoZ3(t)
+	req := samplePagination()
+	req.QKeyset = `SELECT id, score / ($1 - $1) AS score FROM posts WHERE id > $1 ORDER BY id`
+	res := CheckPagination(context.Background(), req)
+	if res.Verdict != VerdictNotEquivalent || res.FailingPage != 2 || res.Counterexample.Q2Error == "" ||
+		res.CounterexampleState != "symbolic" || len(res.Cursor) != 1 {
+		t.Fatalf("expected a runtime error on the second page: %+v", res)
+	}
+	req.QOffset = `SELECT id, score FROM posts WHERE FALSE ORDER BY id`
+	res = CheckPagination(context.Background(), req)
+	if res.Verdict != VerdictEquivalentBounded {
+		t.Fatalf("no cursor is emitted by the empty reference: %+v", res)
 	}
 }
 

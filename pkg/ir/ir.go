@@ -19,6 +19,7 @@ type Attr struct {
 	Precision int             // optional DECIMAL/NUMERIC precision
 	Scale     int             // optional DECIMAL/NUMERIC scale
 	Collation string          // optional SQL collation (e.g. utf8mb4_bin, C)
+	QualifiedOnly bool        // original USING/NATURAL key; visible as t.key or t.* only
 }
 
 // Query is a node in the typed relational algebra IR (based on VeriEQL OOPSLA'24 Fig. 4).

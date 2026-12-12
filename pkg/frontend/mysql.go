@@ -332,7 +332,7 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 	var fromQ ir.Query
 	if st.From == nil || st.From.TableRefs == nil {
 		// SELECT without FROM evaluates against a single 0-column row.
-		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: nil}
+		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: []ir.Attr{}}
 	} else {
 		fromQ = l.lowerJoin(st.From.TableRefs, sc)
 		if fromQ == nil {
@@ -371,25 +371,19 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 	hasAgg := false
 	for idx, f := range st.Fields.Fields {
 		if f.WildCard != nil {
-			tblFilter := strings.ToLower(f.WildCard.Table.O)
-			matched := false
-			for i, a := range sc.Attrs {
-				if tblFilter != "" && a.Table != tblFilter {
-					continue
-				}
-				matched = true
-				items = append(items, ir.ProjectItem{
-					Expr:  &ir.ColRef{Index: i, Table: a.Table, Name: a.Name, Type: a.Type},
-					Alias: a.Name,
-					Type:  a.Type,
-				})
+			if f.WildCard.Schema.O != "" {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "SELECT *", "schema-qualified wildcards are not modeled", "")
+				return nil
 			}
-			if !matched {
+			tblFilter := strings.ToLower(f.WildCard.Table.O)
+			expanded := wildcardItems(sc.Attrs, tblFilter)
+			if len(expanded) == 0 {
 				l.addBlocking(CodeUnknownTable, CategorySchema, "SELECT *",
 					fmt.Sprintf("wildcard %s.* does not match any table in FROM", f.WildCard.Table.O),
 					"check table aliases in FROM")
 				return nil
 			}
+			items = append(items, expanded...)
 			continue
 		}
 		expr := l.lowerExpr(f.Expr, sc, true)
@@ -636,50 +630,28 @@ func (l *mysqlLowerer) lowerJoin(j *ast.Join, sc *Scope) ir.Query {
 		jt = ir.JoinInner
 	}
 
-	leftAttrs := leftQ.OutputAttrs()
-	rightAttrs := rightQ.OutputAttrs()
-	combined := make([]ir.Attr, 0, len(leftAttrs)+len(rightAttrs))
-	for _, a := range leftAttrs {
-		if jt == ir.JoinRight || jt == ir.JoinFull {
-			a.Nullable = true
-		}
-		combined = append(combined, a)
+	join := newJoin(l, leftQ, rightQ, jt, isLat)
+	if join == nil {
+		return nil
 	}
-	for _, a := range rightAttrs {
-		if jt == ir.JoinLeft || jt == ir.JoinFull {
-			a.Nullable = true
+	if j.NaturalJoin || len(j.Using) > 0 {
+		for _, c := range j.Using {
+			if c.Schema.O != "" || c.Table.O != "" {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "JOIN USING", "qualified USING columns are not supported", "")
+				return nil
+			}
 		}
-		combined = append(combined, a)
+		return mergeJoinKeys(l, dialect.MySQL, join, extractMySQLColNames(j.Using), "")
 	}
-
-	joinScope := sc.Child()
-	joinScope.Attrs = combined
-
-	var onExpr ir.Expr
-	if j.NaturalJoin {
-		onExpr = buildNaturalJoinPred(leftAttrs, rightAttrs)
-	} else if len(j.Using) > 0 {
-		var errMsg string
-		onExpr, errMsg = buildUsingPred(leftAttrs, rightAttrs, extractMySQLColNames(j.Using))
-		if errMsg != "" {
-			l.addBlocking(CodeUnknownColumn, CategorySchema, "JOIN USING", errMsg, "verify column names in USING(...)")
-			return nil
-		}
-	} else if j.On != nil && j.On.Expr != nil {
-		onExpr = l.lowerExpr(j.On.Expr, joinScope, false)
-		if onExpr == nil {
+	if j.On != nil && j.On.Expr != nil {
+		joinScope := sc.Child()
+		joinScope.Attrs = join.Attrs
+		join.On = l.lowerExpr(j.On.Expr, joinScope, false)
+		if join.On == nil {
 			return nil
 		}
 	}
-
-	return &ir.Join{
-		Type:    jt,
-		Left:    leftQ,
-		Right:   rightQ,
-		On:      onExpr,
-		Lateral: isLat,
-		Attrs:   combined,
-	}
+	return join
 }
 
 func (l *mysqlLowerer) lowerResultSetNode(n ast.ResultSetNode, sc *Scope) ir.Query {
@@ -690,6 +662,10 @@ func (l *mysqlLowerer) lowerResultSetNode(n ast.ResultSetNode, sc *Scope) ir.Que
 		alias := strings.ToLower(node.AsName.O)
 		switch src := node.Source.(type) {
 		case *ast.TableName:
+			if src.Schema.O != "" {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "FROM", "schema-qualified tables are not modeled", "")
+				return nil
+			}
 			tblName := strings.ToLower(src.Name.O)
 			attrs, ok := sc.LookupTable(tblName)
 			if !ok {
@@ -708,20 +684,21 @@ func (l *mysqlLowerer) lowerResultSetNode(n ast.ResultSetNode, sc *Scope) ir.Que
 				attrs[i].Table = alias
 			}
 			return &ir.Scan{Table: tblName, Alias: alias, Attrs: attrs}
-		case *ast.SelectStmt:
+		case *ast.SelectStmt, *ast.SetOprStmt:
 			l.profile.HasSubqueries = true
-			sub := l.lowerSelect(src, sc)
+			sub := l.lowerSubquery(&ast.SubqueryExpr{Query: src}, sc)
 			if sub == nil {
 				return nil
 			}
-			return renameSubquery(sub, alias)
-		case *ast.SetOprStmt:
-			l.profile.HasSubqueries = true
-			sub := l.lowerSetOpr(src, sc)
-			if sub == nil {
+			if len(node.ColumnNames) > 0 && len(node.ColumnNames) != len(sub.OutputAttrs()) {
+				l.addBlocking(CodeColumnCountMismatch, CategorySchema, "FROM", "derived table column alias count mismatch", "")
 				return nil
 			}
-			return renameSubquery(sub, alias)
+			columns := make([]string, len(node.ColumnNames))
+			for i, col := range node.ColumnNames {
+				columns[i] = col.O
+			}
+			return renameRelation(l, sub, alias, columns)
 		default:
 			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "FROM",
 				fmt.Sprintf("unsupported FROM table source %T", src), "")
@@ -910,6 +887,10 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return l.lowerExpr(n.Expr, sc, allowAgg)
 
 	case *ast.ColumnNameExpr:
+		if n.Name.Schema.O != "" {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COLUMN", "schema-qualified columns are not modeled", "")
+			return nil
+		}
 		tbl := n.Name.Table.O
 		col := n.Name.Name.O
 		res := sc.ResolveColumn(tbl, col)
@@ -1403,6 +1384,10 @@ func (l *mysqlLowerer) lowerMySQLAgg(n *ast.AggregateFuncExpr, sc *Scope) ir.Exp
 }
 
 func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg bool) ir.Expr {
+	if n.Schema.O != "" {
+		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "FUNC", "schema-qualified functions are not modeled", "")
+		return nil
+	}
 	fn := strings.ToUpper(n.FnName.O)
 	switch fn {
 	case "IF":
@@ -1642,75 +1627,6 @@ func extractMySQLColNames(cols []*ast.ColumnName) []string {
 		out = append(out, strings.ToLower(c.Name.O))
 	}
 	return out
-}
-
-func renameSubquery(sub ir.Query, alias string) ir.Query {
-	attrs := make([]ir.Attr, len(sub.OutputAttrs()))
-	copy(attrs, sub.OutputAttrs())
-	if alias != "" {
-		for i := range attrs {
-			attrs[i].Table = alias
-		}
-	}
-	return &ir.Rename{Input: sub, Alias: alias, Attrs: attrs}
-}
-
-func buildNaturalJoinPred(leftAttrs, rightAttrs []ir.Attr) ir.Expr {
-	var preds []ir.Expr
-	for i, la := range leftAttrs {
-		for j, ra := range rightAttrs {
-			if la.Name != "" && la.Name == ra.Name {
-				preds = append(preds, &ir.BinaryExpr{
-					Op:    ir.BinEq,
-					Left:  &ir.ColRef{Index: i, Table: la.Table, Name: la.Name, Type: la.Type},
-					Right: &ir.ColRef{Index: len(leftAttrs) + j, Table: ra.Table, Name: ra.Name, Type: ra.Type},
-					Type:  schema.TypeBool,
-				})
-			}
-		}
-	}
-	return conjoin(preds)
-}
-
-func buildUsingPred(leftAttrs, rightAttrs []ir.Attr, cols []string) (ir.Expr, string) {
-	var preds []ir.Expr
-	for _, c := range cols {
-		li, ri := -1, -1
-		for i, a := range leftAttrs {
-			if a.Name == c {
-				li = i
-				break
-			}
-		}
-		for j, a := range rightAttrs {
-			if a.Name == c {
-				ri = j
-				break
-			}
-		}
-		if li == -1 || ri == -1 {
-			return nil, fmt.Sprintf("USING column %q not found on both sides of join", c)
-		}
-		la, ra := leftAttrs[li], rightAttrs[ri]
-		preds = append(preds, &ir.BinaryExpr{
-			Op:    ir.BinEq,
-			Left:  &ir.ColRef{Index: li, Table: la.Table, Name: la.Name, Type: la.Type},
-			Right: &ir.ColRef{Index: len(leftAttrs) + ri, Table: ra.Table, Name: ra.Name, Type: ra.Type},
-			Type:  schema.TypeBool,
-		})
-	}
-	return conjoin(preds), ""
-}
-
-func conjoin(preds []ir.Expr) ir.Expr {
-	if len(preds) == 0 {
-		return &ir.Literal{Type: schema.TypeBool, BoolVal: true}
-	}
-	cur := preds[0]
-	for _, p := range preds[1:] {
-		cur = &ir.BinaryExpr{Op: ir.BinAnd, Left: cur, Right: p, Type: schema.TypeBool}
-	}
-	return cur
 }
 
 func promoteNumType(a, b schema.DataType) schema.DataType {

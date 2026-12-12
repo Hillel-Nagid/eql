@@ -144,56 +144,27 @@ func (sc *Scope) ResolveColumn(table, col string) ResolveResult {
 	tl := strings.ToLower(table)
 	cl := strings.ToLower(col)
 
-	matches := findMatches(sc.Attrs, tl, cl)
-	if len(matches) == 1 {
-		idx := matches[0]
-		a := sc.Attrs[idx]
-		return ResolveResult{
-			Col: &ir.ColRef{
-				Index:      idx,
-				OuterDepth: 0,
-				Table:      a.Table,
-				Name:       a.Name,
-				Type:       a.Type,
-				BitWidth:   a.BitWidth,
-				Precision:  a.Precision,
-				Scale:      a.Scale,
-				Collation:  a.Collation,
-			},
-		}
-	}
-	if len(matches) > 1 {
-		return ResolveResult{Ambiguous: true}
-	}
-
-	// Not found in current scope: walk enclosing tuple-bearing scopes for correlated references.
 	depth := 0
-	for outer := sc.Outer; outer != nil; outer = outer.Outer {
-		if len(outer.Attrs) == 0 {
-			continue
-		}
-		depth++
-		om := findMatches(outer.Attrs, tl, cl)
-		if len(om) == 1 {
-			idx := om[0]
-			a := outer.Attrs[idx]
-			return ResolveResult{
-				Correlated: true,
-				Col: &ir.ColRef{
-					Index:      idx,
-					OuterDepth: depth,
-					Table:      a.Table,
-					Name:       a.Name,
-					Type:       a.Type,
-					BitWidth:   a.BitWidth,
-					Precision:  a.Precision,
-					Scale:      a.Scale,
-					Collation:  a.Collation,
-				},
+	for scope := sc; scope != nil; scope = scope.Outer {
+		if scope != sc {
+			if scope.Attrs == nil {
+				continue
 			}
+			depth++
 		}
-		if len(om) > 1 {
-			return ResolveResult{Ambiguous: true, Correlated: true}
+		matches := findMatches(scope.Attrs, tl, cl)
+		if len(matches) > 1 {
+			return ResolveResult{Ambiguous: true, Correlated: depth > 0}
+		}
+		if len(matches) == 1 {
+			i := matches[0]
+			ref := attrRef(i, scope.Attrs[i])
+			ref.OuterDepth = depth
+			return ResolveResult{Col: ref, Correlated: depth > 0}
+		}
+		// A local table alias shadows the outer one even for a missing column.
+		if tl != "" && hasQualifier(scope.Attrs, tl) {
+			break
 		}
 	}
 
@@ -206,10 +177,43 @@ func findMatches(attrs []ir.Attr, tableLower, colLower string) []int {
 		if a.Name != colLower {
 			continue
 		}
-		if tableLower != "" && a.Table != tableLower {
+		if !visibleAttr(a, tableLower) {
 			continue
 		}
 		out = append(out, i)
+	}
+	return out
+}
+
+func visibleAttr(a ir.Attr, table string) bool {
+	if table == "" {
+		return !a.QualifiedOnly
+	}
+	return a.Table == table
+}
+
+func hasQualifier(attrs []ir.Attr, name string) bool {
+	for _, a := range attrs {
+		if a.Table == name {
+			return true
+		}
+	}
+	return false
+}
+
+func attrRef(i int, a ir.Attr) *ir.ColRef {
+	return &ir.ColRef{
+		Index: i, Table: a.Table, Name: a.Name, Type: a.Type,
+		BitWidth: a.BitWidth, Precision: a.Precision, Scale: a.Scale, Collation: a.Collation,
+	}
+}
+
+func wildcardItems(attrs []ir.Attr, table string) []ir.ProjectItem {
+	var out []ir.ProjectItem
+	for i, a := range attrs {
+		if visibleAttr(a, table) {
+			out = append(out, ir.ProjectItem{Expr: attrRef(i, a), Alias: a.Name, Type: a.Type})
+		}
 	}
 	return out
 }

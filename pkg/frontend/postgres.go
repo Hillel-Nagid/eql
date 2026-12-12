@@ -287,7 +287,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 	var fromQ ir.Query
 	if len(st.GetFromClause()) == 0 {
 		// SELECT without FROM evaluates against a single 0-column row.
-		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: nil}
+		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: []ir.Attr{}}
 	} else {
 		for _, fn := range st.GetFromClause() {
 			var leftScope *Scope
@@ -305,8 +305,11 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			if fromQ == nil {
 				fromQ = nextQ
 			} else {
-				combined := append(slices.Clone(fromQ.OutputAttrs()), nextQ.OutputAttrs()...)
-				fromQ = &ir.Join{Type: ir.JoinCross, Left: fromQ, Right: nextQ, Lateral: isLat, Attrs: combined}
+				join := newJoin(l, fromQ, nextQ, ir.JoinCross, isLat)
+				if join == nil {
+					return nil
+				}
+				fromQ = join
 			}
 		}
 	}
@@ -346,24 +349,18 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 		// Check wildcard `*` or `t.*`.
 		if cr := rt.GetVal().GetColumnRef(); cr != nil && pgHasStar(cr) {
-			tblFilter := pgStarTable(cr)
-			matched := false
-			for i, a := range sc.Attrs {
-				if tblFilter != "" && a.Table != tblFilter {
-					continue
-				}
-				matched = true
-				items = append(items, ir.ProjectItem{
-					Expr:  &ir.ColRef{Index: i, Table: a.Table, Name: a.Name, Type: a.Type},
-					Alias: a.Name,
-					Type:  a.Type,
-				})
+			if len(cr.GetFields()) > 2 {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "SELECT *", "schema-qualified wildcards are not modeled", "")
+				return nil
 			}
-			if !matched {
+			tblFilter := pgStarTable(cr)
+			expanded := wildcardItems(sc.Attrs, tblFilter)
+			if len(expanded) == 0 {
 				l.addBlocking(CodeUnknownTable, CategorySchema, "SELECT *",
 					fmt.Sprintf("wildcard %s.* does not match any table in FROM", tblFilter), "")
 				return nil
 			}
+			items = append(items, expanded...)
 			continue
 		}
 		expr := l.lowerExpr(rt.GetVal(), sc, true)
@@ -485,7 +482,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 				keyRef = &ir.ColRef{Index: int(pos - 1), Name: it.Alias, Type: it.Type}
 			} else {
 				// First check bare output alias match in SELECT list.
-				if cr := sb.GetNode().GetColumnRef(); cr != nil {
+				if cr := sb.GetNode().GetColumnRef(); cr != nil && !pgHasStar(cr) {
 					parts := pgExtractStrings(cr.GetFields())
 					if len(parts) == 1 {
 						want := strings.ToLower(parts[0])
@@ -591,6 +588,10 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 
 func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 	if rv := n.GetRangeVar(); rv != nil {
+		if rv.GetSchemaname() != "" || rv.GetCatalogname() != "" {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "FROM", "schema-qualified tables are not modeled", "")
+			return nil
+		}
 		tblName := strings.ToLower(rv.GetRelname())
 		attrs, ok := sc.LookupTable(tblName)
 		if !ok {
@@ -607,6 +608,10 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			alias = strings.ToLower(rv.GetAlias().GetAliasname())
 		}
 		colAliases := pgExtractStrings(rv.GetAlias().GetColnames())
+		if len(colAliases) > len(attrs) {
+			l.addBlocking(CodeColumnCountMismatch, CategorySchema, "FROM", "too many table column aliases", "")
+			return nil
+		}
 		for i := range attrs {
 			attrs[i].Table = alias
 			if i < len(colAliases) {
@@ -655,47 +660,30 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			return nil
 		}
 
-		leftAttrs := leftQ.OutputAttrs()
-		rightAttrs := rightQ.OutputAttrs()
-		combined := make([]ir.Attr, 0, len(leftAttrs)+len(rightAttrs))
-		for _, a := range leftAttrs {
-			if jt == ir.JoinRight || jt == ir.JoinFull {
-				a.Nullable = true
-			}
-			combined = append(combined, a)
+		join := newJoin(l, leftQ, rightQ, jt, isLat)
+		if join == nil {
+			return nil
 		}
-		for _, a := range rightAttrs {
-			if jt == ir.JoinLeft || jt == ir.JoinFull {
-				a.Nullable = true
-			}
-			combined = append(combined, a)
-		}
-
-		joinScope := sc.Child()
-		joinScope.Attrs = combined
-
-		var onExpr ir.Expr
-		if je.GetIsNatural() {
-			onExpr = buildNaturalJoinPred(leftAttrs, rightAttrs)
-		} else if len(je.GetUsingClause()) > 0 {
+		var result ir.Query = join
+		if je.GetIsNatural() || len(je.GetUsingClause()) > 0 {
 			cols := pgExtractStrings(je.GetUsingClause())
-			for i := range cols {
-				cols[i] = strings.ToLower(cols[i])
-			}
-			var errMsg string
-			onExpr, errMsg = buildUsingPred(leftAttrs, rightAttrs, cols)
-			if errMsg != "" {
-				l.addBlocking(CodeUnknownColumn, CategorySchema, "JOIN USING", errMsg, "")
+			alias := strings.ToLower(je.GetJoinUsingAlias().GetAliasname())
+			result = mergeJoinKeys(l, dialect.Postgres, join, cols, alias)
+			if result == nil {
 				return nil
 			}
 		} else if je.GetQuals() != nil {
-			onExpr = l.lowerExpr(je.GetQuals(), joinScope, false)
-			if onExpr == nil {
+			joinScope := sc.Child()
+			joinScope.Attrs = join.Attrs
+			join.On = l.lowerExpr(je.GetQuals(), joinScope, false)
+			if join.On == nil {
 				return nil
 			}
 		}
-
-		return &ir.Join{Type: jt, Left: leftQ, Right: rightQ, On: onExpr, Lateral: isLat, Attrs: combined}
+		if alias := je.GetAlias(); alias != nil {
+			return renameRelation(l, result, strings.ToLower(alias.GetAliasname()), pgExtractStrings(alias.GetColnames()))
+		}
+		return result
 	}
 
 	if rs := n.GetRangeSubselect(); rs != nil {
@@ -721,17 +709,7 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 		if subQ == nil {
 			return nil
 		}
-		attrs := make([]ir.Attr, len(subQ.OutputAttrs()))
-		copy(attrs, subQ.OutputAttrs())
-		for i := range attrs {
-			if alias != "" {
-				attrs[i].Table = alias
-			}
-			if i < len(colAliases) {
-				attrs[i].Name = strings.ToLower(colAliases[i])
-			}
-		}
-		return &ir.Rename{Input: subQ, Alias: alias, Attrs: attrs}
+		return renameRelation(l, subQ, alias, colAliases)
 	}
 
 	if n.GetRangeFunction() != nil {
@@ -901,6 +879,9 @@ func (l *pgLowerer) extractPGParam(n *pg_query.Node) *ir.ParamRef {
 		return l.makePGParamRef(int(pr.GetNumber()))
 	}
 	if tc := n.GetTypeCast(); tc != nil {
+		if l.unsupportedTypeName(tc.GetTypeName()) {
+			return nil
+		}
 		p := l.extractPGParam(tc.GetArg())
 		if p != nil && tc.GetTypeName() != nil {
 			rawType := pgExtractTypeName(tc.GetTypeName())
@@ -949,7 +930,7 @@ func (l *pgLowerer) lowerGroupOrOrderExpr(n *pg_query.Node, sc *Scope, projItems
 		return nil
 	}
 	if !isOrderBy {
-		if cr := n.GetColumnRef(); cr != nil {
+		if cr := n.GetColumnRef(); cr != nil && !pgHasStar(cr) {
 			parts := pgExtractStrings(cr.GetFields())
 			if len(parts) == 1 {
 				res := sc.ResolveColumn("", parts[0])
@@ -974,8 +955,12 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 
 	if cr := n.GetColumnRef(); cr != nil {
 		parts := pgExtractStrings(cr.GetFields())
-		if len(parts) == 0 {
+		if len(parts) == 0 || pgHasStar(cr) {
 			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COLUMN_REF", "unexpected wildcard in expression", "")
+			return nil
+		}
+		if len(parts) > 2 {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COLUMN", "schema-qualified columns are not modeled", "")
 			return nil
 		}
 		var tbl, col string
@@ -1202,6 +1187,10 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 	}
 
 	if cc := n.GetCollateClause(); cc != nil {
+		if len(cc.GetCollname()) > 1 {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COLLATE", "schema-qualified collations are not modeled", "")
+			return nil
+		}
 		arg := l.lowerExpr(cc.GetArg(), sc, allowAgg)
 		if arg == nil {
 			return nil
@@ -1216,6 +1205,9 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 	}
 
 	if tc := n.GetTypeCast(); tc != nil {
+		if l.unsupportedTypeName(tc.GetTypeName()) {
+			return nil
+		}
 		rawType := pgExtractTypeName(tc.GetTypeName())
 		targetType := schema.NormalizeSQLType(rawType)
 		bw, prec, scale := schema.ParseNumericSpec(rawType)
@@ -1304,6 +1296,10 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 }
 
 func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) ir.Expr {
+	if len(ae.GetName()) > 1 {
+		l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "OPERATOR", "schema-qualified operators are not modeled", "")
+		return nil
+	}
 	opName := strings.Join(pgExtractStrings(ae.GetName()), "")
 
 	switch ae.GetKind() {
@@ -1638,6 +1634,10 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 
 func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg bool) ir.Expr {
 	parts := pgExtractStrings(fc.GetFuncname())
+	if len(parts) > 1 && (len(parts) != 2 || parts[0] != "pg_catalog") {
+		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "FUNC", "schema-qualified functions are not modeled", "")
+		return nil
+	}
 	if len(parts) == 0 {
 		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "FUNC", "empty function call", "")
 		return nil
@@ -2000,6 +2000,16 @@ func pgExtractIntConst(n *pg_query.Node) (int64, bool) {
 		return int64(ac.GetIval().GetIval()), true
 	}
 	return 0, false
+}
+
+func (l *pgLowerer) unsupportedTypeName(tn *pg_query.TypeName) bool {
+	parts := pgExtractStrings(tn.GetNames())
+	// The parser inserts pg_catalog on built-in types such as INT.
+	if len(parts) > 1 && (len(parts) != 2 || parts[0] != "pg_catalog") {
+		l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CAST", "schema-qualified types are not modeled", "")
+		return true
+	}
+	return false
 }
 
 func pgExtractTypeName(tn *pg_query.TypeName) string {

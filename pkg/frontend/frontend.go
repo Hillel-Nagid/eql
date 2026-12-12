@@ -10,8 +10,9 @@ import (
 
 // AnalyzeOptions configures static analysis and VeriEQL limitation checks.
 type AnalyzeOptions struct {
-	MaxBound           int  // Planned VeriEQL upper bound (used for Small-Scope Hypothesis checks)
-	StrictOrderBy      bool // If true, asymmetric top-level ORDER BY is treated as a blocking semantic mismatch
+	MaxBound       int             // Planned VeriEQL upper bound (used for Small-Scope Hypothesis checks)
+	StrictOrderBy  bool            // If true, asymmetric top-level ORDER BY is treated as a blocking semantic mismatch
+	BindParameters ParameterBinder // optional caller-supplied parameter contract and binding map
 }
 
 // AnalyzeSingle parses, schema-checks, and lowers a single SQL query into IR.
@@ -69,7 +70,13 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 	}
 
 	// 0. Unify symbolic parameter types across Q1 and Q2 before structural/SMT checks.
-	unifyParamTypes(pa.Q1.IR, pa.Q2.IR)
+	if err := unifyParamTypes(pa.Q1.IR, pa.Q2.IR, opts.BindParameters); err != nil {
+		pa.Issues = append(pa.Issues, Issue{
+			Code: "INVALID_PARAMETER_CONTRACT", Severity: SeverityBlocking, Category: CategorySemantics,
+			Query: "pair", Feature: "PARAMETERS", Message: err.Error(),
+		})
+		return pa
+	}
 
 	// 1. Output column count check (avoids VeriEQL's -1 mismatch hazard & short-circuits Z3).
 	c1, c2 := pa.Q1.Profile.OutputColumns, pa.Q2.Profile.OutputColumns

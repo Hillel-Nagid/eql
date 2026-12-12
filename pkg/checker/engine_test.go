@@ -1,12 +1,36 @@
 package checker
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 
 	"eql/pkg/dialect"
 	"eql/pkg/validator"
 )
+
+func TestDecimalDomainsStayExact(t *testing.T) {
+	skipIfNoZ3(t)
+	for _, d := range []dialect.Dialect{dialect.Postgres, dialect.MySQL} {
+		r := Check(t.Context(), Request{
+			Dialect: d, DDL: `CREATE TABLE t(x DECIMAL(20,2) NOT NULL CHECK (x=9007199254740993.00))`,
+			Q1: `SELECT x FROM t`, Q2: `SELECT x FROM t WHERE x=9007199254740992.00`, StrictNumeric: true, MaxBound: 1,
+		})
+		if r.Verdict != VerdictNotEquivalent {
+			t.Fatalf("%s: %+v", d, r)
+		}
+		req := Request{Dialect: d, DDL: `CREATE TABLE t(x DECIMAL(20,2))`, Q1: `SELECT x FROM t WHERE x=:x`, Q2: `SELECT x FROM t WHERE x=9007199254740993.00`, MaxBound: 1,
+			ParameterContract: &ParameterContract{Parameters: map[string]ParameterSpec{"x": {Type: "DECIMAL(20,2)", Nullable: new(false), Enum: []any{json.Number("9007199254740993.00")}}}},
+		}
+		if r = Check(t.Context(), req); r.Verdict != VerdictEquivalentBounded {
+			t.Fatalf("%s: %+v", d, r)
+		}
+		req.ParameterContract.Parameters["x"] = ParameterSpec{Type: "DECIMAL(20,2)", Nullable: new(false), Enum: []any{json.Number("1.234")}}
+		if r = Check(t.Context(), req); r.Verdict != VerdictInvalidQuery {
+			t.Fatalf("impossible typed domain %s: %+v", d, r)
+		}
+	}
+}
 
 func TestCandidateReplay(t *testing.T) {
 	skipIfNoZ3(t)

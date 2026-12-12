@@ -183,7 +183,7 @@ func parameterLiteral(tp schema.DataType, value any) (*ir.Literal, error) {
 		}
 		if tp == schema.TypeFloat {
 			if f, err := strconv.ParseFloat(fmt.Sprint(v), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-				lit.FloatVal = f
+				lit.Exact = fmt.Sprint(v)
 				return lit, nil
 			}
 		}

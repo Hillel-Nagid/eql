@@ -499,6 +499,10 @@ func mysqlCheckLit(e ast.ExprNode) (*CheckLiteral, bool) {
 	case *ast.UnaryOperationExpr:
 		if n.Op == opcode.Minus {
 			lit, ok := mysqlCheckLit(n.V)
+			if ok && lit.Exact != "" {
+				lit.Exact = negateNumber(lit.Exact)
+				return lit, true
+			}
 			if ok && lit.IsInt {
 				lit.IntVal = -lit.IntVal
 				return lit, true
@@ -513,14 +517,14 @@ func mysqlCheckLit(e ast.ExprNode) (*CheckLiteral, bool) {
 		case test_driver.KindInt64:
 			return &CheckLiteral{IsInt: true, IntVal: n.Datum.GetInt64()}, true
 		case test_driver.KindUint64:
+			if n.Datum.GetUint64() > 1<<63-1 {
+				return &CheckLiteral{IsInt: true, Exact: strconv.FormatUint(n.Datum.GetUint64(), 10)}, true
+			}
 			return &CheckLiteral{IsInt: true, IntVal: int64(n.Datum.GetUint64())}, true
 		case test_driver.KindFloat32, test_driver.KindFloat64:
 			return &CheckLiteral{IsFloat: true, FloatVal: n.Datum.GetFloat64()}, true
 		case test_driver.KindMysqlDecimal:
-			f, err := strconv.ParseFloat(n.Datum.GetMysqlDecimal().String(), 64)
-			if err == nil {
-				return &CheckLiteral{IsFloat: true, FloatVal: f}, true
-			}
+			return &CheckLiteral{IsFloat: true, Exact: n.Datum.GetMysqlDecimal().String()}, true
 		case test_driver.KindString:
 			return &CheckLiteral{IsString: true, StrVal: n.Datum.GetString()}, true
 		}
@@ -1109,6 +1113,13 @@ func pgColName(n *pg_query.Node) (string, bool) {
 	return "", false
 }
 
+func negateNumber(s string) string {
+	if strings.HasPrefix(s, "-") {
+		return s[1:]
+	}
+	return "-" + s
+}
+
 func pgCheckLit(n *pg_query.Node) (*CheckLiteral, bool) {
 	if n == nil {
 		return nil, false
@@ -1130,6 +1141,10 @@ func pgCheckLit(n *pg_query.Node) (*CheckLiteral, bool) {
 		op := strings.Join(pgStringNodes(ae.GetName()), "")
 		if op == "-" {
 			lit, ok := pgCheckLit(ae.GetRexpr())
+			if ok && lit.Exact != "" {
+				lit.Exact = negateNumber(lit.Exact)
+				return lit, true
+			}
 			if ok && lit.IsInt {
 				lit.IntVal = -lit.IntVal
 				return lit, true
@@ -1145,10 +1160,7 @@ func pgCheckLit(n *pg_query.Node) (*CheckLiteral, bool) {
 			return &CheckLiteral{IsInt: true, IntVal: int64(iv.GetIval())}, true
 		}
 		if fv := ac.GetFval(); fv != nil {
-			f, err := strconv.ParseFloat(fv.GetFval(), 64)
-			if err == nil {
-				return &CheckLiteral{IsFloat: true, FloatVal: f}, true
-			}
+			return &CheckLiteral{IsFloat: true, Exact: fv.GetFval()}, true
 		}
 		if sv := ac.GetSval(); sv != nil {
 			return &CheckLiteral{IsString: true, StrVal: sv.GetSval()}, true

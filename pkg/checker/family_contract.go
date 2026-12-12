@@ -133,7 +133,7 @@ func buildDomain(req Request, source map[string]*frontend.ParameterInput, d *smt
 			return fmt.Errorf("%s: length and element constraints require an array", name)
 		}
 		d.Inputs[name] = smt.Parameter{
-			ParamRef: p.ParamRef, MinLength: spec.MinLength, MaxLength: spec.MaxLength,
+			ParamRef: p.ParamRef, ExplicitType: spec.Type != "", MinLength: spec.MinLength, MaxLength: spec.MaxLength,
 			NonNullElements: spec.ElementNullable != nil && !*spec.ElementNullable,
 		}
 		var constraints []ir.Expr

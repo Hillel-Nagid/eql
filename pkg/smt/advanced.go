@@ -509,10 +509,22 @@ func (e *encoder) evalLateralJoin(j *ir.Join, left *SymRel) (*SymRel, error) {
 }
 
 // Apply the same SQL domains to columns, parameters and array elements.
+func (e *encoder) applyInputBounds(key string, del Term, col *SymVal) {
+	if e.req.Parameters != nil && e.req.Parameters.Inputs[key].ExplicitType {
+		e.constrainNumeric(del, col)
+		return
+	}
+	e.applyNumericBounds(del, col)
+}
+
 func (e *encoder) applyNumericBounds(del Term, col *SymVal) {
 	if !e.req.StrictNumeric && !e.req.CheckOverflow {
 		return
 	}
+	e.constrainNumeric(del, col)
+}
+
+func (e *encoder) constrainNumeric(del Term, col *SymVal) {
 	activeNonNull := And(Not(del), Not(col.IsNull))
 	if col.Type == schema.TypeInt && col.BitWidth > 0 {
 		minT, maxT, ok := intBitWidthBounds(col.BitWidth, col.Unsigned)

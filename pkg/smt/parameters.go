@@ -27,6 +27,7 @@ type Parameter struct {
 	ir.ParamRef
 	MinLength       int
 	MaxLength       *int
+	ExplicitType    bool
 	NonNullElements bool
 }
 

@@ -258,7 +258,7 @@ type encoder struct {
 	idToDate      map[int64]string
 	tsToID        map[string]int64
 	idToTimestamp map[int64]string
-	temporalErr   error
+	literalErr    error
 
 	// Universally quantified symbolic scalar parameters ($1, ?, sqlc.arg/narg) & arrays.
 	params     map[string]SymVal
@@ -324,7 +324,7 @@ func (e *encoder) internDate(s string) int64 {
 		e.idToDate[days] = t.UTC().Format("2006-01-02")
 		return days
 	}
-	e.temporalErr = fmt.Errorf("unsupported date literal %q", s)
+	e.literalErr = fmt.Errorf("unsupported date literal %q", s)
 	return 0
 }
 
@@ -339,7 +339,7 @@ func (e *encoder) internTimestamp(s string) int64 {
 		e.idToTimestamp[us] = s
 		return us
 	}
-	e.temporalErr = fmt.Errorf("unsupported timestamp literal %q", s)
+	e.literalErr = fmt.Errorf("unsupported timestamp literal %q", s)
 	return 0
 }
 
@@ -402,8 +402,8 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 	if err := e.encodeExcludedModels(); err != nil {
 		return nil, nil, err
 	}
-	if e.temporalErr != nil {
-		return nil, nil, e.temporalErr
+	if e.literalErr != nil {
+		return nil, nil, e.literalErr
 	}
 
 	// 5. Assert non-equivalence: NOT equiv(r1, r2) so SAT = counterexample, UNSAT = equivalent up to bound N.
@@ -832,6 +832,17 @@ func (e *encoder) evalCheckExpr(chk *schema.CheckExpr, tbl *schema.Table, row Sy
 			return nullValOfType(colType)
 		}
 		switch {
+		case lit.Exact != "":
+			tp := schema.TypeFloat
+			if lit.IsInt {
+				tp = schema.TypeInt
+			}
+			value, ok := exactNumber(lit.Exact, dataTypeToSort(tp))
+			if !ok {
+				e.literalErr = fmt.Errorf("invalid numeric CHECK literal %q", lit.Exact)
+				return nullValOfType(tp)
+			}
+			return SymVal{IsNull: False, Val: value, Type: tp}
 		case lit.IsBool:
 			return SymVal{IsNull: False, Val: BoolLit(lit.BoolVal), Type: schema.TypeBool}
 		case lit.IsInt:
@@ -2355,7 +2366,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 		ExplicitCase:  p.Collation != "",
 	}
 
-	e.applyNumericBounds(False, &sv)
+	e.applyInputBounds(key, False, &sv)
 	e.applyTemporalColumnBounds(schema.Column{Type: tp}, False, isNull, val)
 
 	e.params[key] = sv
@@ -2411,7 +2422,13 @@ func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullab
 				BitWidth: bitWidth,
 			}},
 		}
-		e.applyNumericBounds(del, &elems[i].Cols[0])
+		if e.req.Parameters != nil {
+			if p, ok := e.req.Parameters.Inputs[key]; ok {
+				el := &elems[i].Cols[0]
+				el.Precision, el.Scale, el.Unsigned = p.Precision, p.Scale, p.Unsigned
+			}
+		}
+		e.applyInputBounds(key, del, &elems[i].Cols[0])
 	}
 	arr := &SymArray{
 		Name:     key,

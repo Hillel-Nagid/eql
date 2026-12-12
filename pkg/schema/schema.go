@@ -114,6 +114,7 @@ const (
 
 // CheckLiteral holds a typed constant inside a CHECK constraint.
 type CheckLiteral struct {
+	Exact    string  `json:"exact,omitempty"` // base-ten numeric text when binary64 is not lossless
 	IsInt    bool    `json:"is_int,omitempty"`
 	IntVal   int64   `json:"int_val,omitempty"`
 	IsFloat  bool    `json:"is_float,omitempty"`

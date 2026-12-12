@@ -56,6 +56,8 @@ func (sc *Scope) LookupTable(name string) ([]ir.Attr, bool) {
 		out[i] = ir.Attr{
 			Table:     lower,
 			Name:      strings.ToLower(c.Name),
+			Label:     c.Name,
+			RawType:   c.RawType,
 			Type:      c.Type,
 			Nullable:  c.Nullable,
 			BitWidth:  c.BitWidth,
@@ -65,6 +67,62 @@ func (sc *Scope) LookupTable(name string) ([]ir.Attr, bool) {
 		}
 	}
 	return out, true
+}
+
+// Projected columns retain the metadata that callers observe. A derived table
+// must not erase precision, widths or nullability on a direct column reference.
+func projectAttrs(items []ir.ProjectItem, input []ir.Attr) []ir.Attr {
+	attrs := make([]ir.Attr, len(items))
+	for i, item := range items {
+		a := ir.Attr{Nullable: true, Type: item.Type}
+		switch x := item.Expr.(type) {
+		case *ir.ColRef:
+			if x.OuterDepth == 0 && x.Index >= 0 && x.Index < len(input) {
+				a = input[x.Index]
+			}
+		case *ir.CastExpr:
+			a.BitWidth, a.Precision, a.Scale = x.BitWidth, x.Precision, x.Scale
+			a.Nullable = expressionNullable(x.Arg, input)
+		default:
+			a.Nullable = expressionNullable(item.Expr, input)
+		}
+		a.Name = item.Alias
+		if item.Label != "" {
+			a.Label = item.Label
+		} else if a.Label == "" {
+			a.Label = item.Alias
+		}
+		attrs[i] = a
+	}
+	return attrs
+}
+
+func expressionNullable(e ir.Expr, input []ir.Attr) bool {
+	switch x := e.(type) {
+	case *ir.ColRef:
+		if x.OuterDepth == 0 && x.Index >= 0 && x.Index < len(input) {
+			return input[x.Index].Nullable
+		}
+	case *ir.Literal:
+		return x.IsNull
+	case *ir.ParamRef:
+		return x.Nullable
+	case *ir.AggExpr:
+		return x.Func != ir.AggCount
+	case *ir.WindowExpr:
+		return x.Func != ir.WinRowNumber && x.Func != ir.WinRank && x.Func != ir.WinDenseRank && x.Func != ir.WinCount
+	case *ir.ExistsExpr:
+		return false
+	case *ir.CoalesceExpr:
+		for _, arg := range x.Args {
+			if !expressionNullable(arg, input) {
+				return false
+			}
+		}
+	case *ir.UnaryExpr:
+		return (x.Op == ir.UnaryNeg || x.Op == ir.UnaryAbs || x.Op == ir.UnaryNot) && expressionNullable(x.Arg, input)
+	}
+	return true
 }
 
 // ResolveResult captures column resolution outcome, including outer-scope correlation.

@@ -11,6 +11,8 @@ import (
 type Attr struct {
 	Table     string          // qualifier / alias (lowercased), may be empty for computed columns
 	Name      string          // column name or alias (lowercased)
+	Label     string          // case-preserving output label for application contracts
+	RawType   string          // database type when known, including domains and string types
 	Type      schema.DataType // logical data type
 	Nullable  bool            // conservative nullability hint
 	BitWidth  int             // optional integer bit width (16/32/64)
@@ -58,6 +60,7 @@ func (f *Filter) OutputAttrs() []Attr { return f.Input.OutputAttrs() }
 type ProjectItem struct {
 	Expr  Expr
 	Alias string
+	Label string
 	Type  schema.DataType
 }
 
@@ -569,7 +572,7 @@ func writeQuery(b *strings.Builder, q Query) {
 	}
 	switch n := q.(type) {
 	case *Scan:
-		fmt.Fprintf(b, "Scan(%s)", n.Table)
+		fmt.Fprintf(b, "Scan(%q)", n.Table)
 	case *Values:
 		b.WriteString("Values(")
 		for i, row := range n.Rows {
@@ -660,7 +663,7 @@ func writeQuery(b *strings.Builder, q Query) {
 			if i > 0 {
 				b.WriteString(",")
 			}
-			fmt.Fprintf(b, "%s=", c.Name)
+			fmt.Fprintf(b, "%q=", c.Name)
 			writeQuery(b, c.Query)
 		}
 		b.WriteString("],")
@@ -712,7 +715,7 @@ func writeExpr(b *strings.Builder, e Expr) {
 			fmt.Fprintf(b, "$%d", n.Index)
 		}
 	case *ParamRef:
-		fmt.Fprintf(b, "PARAM(%s:%s:%v)", n.Name, n.Type, n.Nullable)
+		fmt.Fprintf(b, "PARAM(%q:%s:%v:%v:%d:%d:%d:%q)", n.Name, n.Type, n.Nullable, n.IsArray, n.BitWidth, n.Precision, n.Scale, n.Collation)
 	case *ArrayAnyExpr:
 		quant := "ANY"
 		if n.All {
@@ -720,9 +723,9 @@ func writeExpr(b *strings.Builder, e Expr) {
 		}
 		fmt.Fprintf(b, "%s_%s(", n.Op, quant)
 		writeExpr(b, n.Elem)
-		fmt.Fprintf(b, ",%s)", n.ArrayParam)
+		fmt.Fprintf(b, ",%q:%s:%v)", n.ArrayParam, n.ElemType, n.Nullable)
 	case *ArrayCardinalityExpr:
-		fmt.Fprintf(b, "ARR_CARD(%s,nullEmpty=%v)", n.ArrayParam, n.NullOnEmpty)
+		fmt.Fprintf(b, "ARR_CARD(%q:%s:%v,nullEmpty=%v)", n.ArrayParam, n.ElemType, n.Nullable, n.NullOnEmpty)
 	case *FuncExpr:
 		fmt.Fprintf(b, "UF_%s(", n.Name)
 		for i, a := range n.Args {

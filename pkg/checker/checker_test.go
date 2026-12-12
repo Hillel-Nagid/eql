@@ -60,8 +60,8 @@ func TestCheckerEndToEndLLMLoop(t *testing.T) {
 		if res.Verdict != checker.VerdictEquivalentBounded || res.VerifiedBound != 3 {
 			t.Fatalf("expected EQUIVALENT_BOUNDED at bound 3, got %+v", res)
 		}
-		if res.NextAction != checker.ActionAcceptRewrite {
-			t.Fatalf("expected ActionAcceptRewrite, got %s", res.NextAction)
+		if res.NextAction != checker.ActionBenchmark || res.SafeToAutoAccept {
+			t.Fatalf("expected a separate performance check, got %s", res.NextAction)
 		}
 	})
 

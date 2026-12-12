@@ -25,6 +25,7 @@ type mysqlLowerer struct {
 	namedWindows map[string]*ast.WindowSpec
 	paramMeta    map[int]ParamMeta
 	paramSeq     int
+	params       []*ir.ParamRef
 }
 
 func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
@@ -86,10 +87,11 @@ func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 
 func (l *mysqlLowerer) finish(q ir.Query) *SingleAnalysis {
 	return &SingleAnalysis{
-		QueryID: l.queryID,
-		IR:      q,
-		Profile: l.profile,
-		Issues:  l.issues,
+		QueryID:    l.queryID,
+		IR:         q,
+		Profile:    l.profile,
+		Issues:     l.issues,
+		Parameters: parameters(l.params),
 	}
 }
 
@@ -399,6 +401,7 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		items = append(items, ir.ProjectItem{
 			Expr:  expr,
 			Alias: alias,
+			Label: f.AsName.O,
 			Type:  expr.ExprType(),
 		})
 	}
@@ -521,11 +524,8 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		}
 	}
 
+	outAttrs := projectAttrs(items, sc.Attrs)
 	if isAggQuery {
-		outAttrs := make([]ir.Attr, len(items))
-		for i, it := range items {
-			outAttrs[i] = ir.Attr{Name: it.Alias, Type: it.Type, Nullable: true}
-		}
 		cur = &ir.Aggregate{
 			Input:    cur,
 			GroupBy:  groupExprs,
@@ -535,18 +535,6 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 			Attrs:    outAttrs,
 		}
 	} else {
-		outAttrs := make([]ir.Attr, len(items))
-		for i, it := range items {
-			tbl := ""
-			nullable := true
-			if cr, ok := it.Expr.(*ir.ColRef); ok {
-				tbl = cr.Table
-				if cr.Index >= 0 && cr.Index < len(sc.Attrs) {
-					nullable = sc.Attrs[cr.Index].Nullable
-				}
-			}
-			outAttrs[i] = ir.Attr{Table: tbl, Name: it.Alias, Type: it.Type, Nullable: nullable}
-		}
 		cur = &ir.Project{
 			Input:    cur,
 			Items:    items,
@@ -813,7 +801,8 @@ func (l *mysqlLowerer) lowerLimit(lim *ast.Limit, input ir.Query) ir.Query {
 	}
 }
 
-func (l *mysqlLowerer) makeMySQLParamRef(pm *test_driver.ParamMarkerExpr) *ir.ParamRef {
+func (l *mysqlLowerer) makeMySQLParamRef(pm *test_driver.ParamMarkerExpr) (ref *ir.ParamRef) {
+	defer func() { l.params = append(l.params, ref) }()
 	l.paramSeq++
 	idx := l.paramSeq
 	if pm != nil && pm.Order > 0 {

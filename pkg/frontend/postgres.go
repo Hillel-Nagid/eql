@@ -21,6 +21,7 @@ type pgLowerer struct {
 	inAgg        bool
 	namedWindows map[string]*pg_query.WindowDef
 	paramMeta    map[int]ParamMeta
+	params       []*ir.ParamRef
 }
 
 func analyzePostgres(queryID, sql string, s *schema.Schema) *SingleAnalysis {
@@ -74,10 +75,11 @@ func analyzePostgres(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 
 func (l *pgLowerer) finish(q ir.Query) *SingleAnalysis {
 	return &SingleAnalysis{
-		QueryID: l.queryID,
-		IR:      q,
-		Profile: l.profile,
-		Issues:  l.issues,
+		QueryID:    l.queryID,
+		IR:         q,
+		Profile:    l.profile,
+		Issues:     l.issues,
+		Parameters: parameters(l.params),
 	}
 }
 
@@ -384,6 +386,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		items = append(items, ir.ProjectItem{
 			Expr:  expr,
 			Alias: alias,
+			Label: rt.GetName(),
 			Type:  expr.ExprType(),
 		})
 	}
@@ -518,11 +521,8 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 
+	outAttrs := projectAttrs(items, sc.Attrs)
 	if isAggQuery {
-		outAttrs := make([]ir.Attr, len(items))
-		for i, it := range items {
-			outAttrs[i] = ir.Attr{Name: it.Alias, Type: it.Type, Nullable: true}
-		}
 		cur = &ir.Aggregate{
 			Input:    cur,
 			GroupBy:  groupExprs,
@@ -532,18 +532,6 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			Attrs:    outAttrs,
 		}
 	} else {
-		outAttrs := make([]ir.Attr, len(items))
-		for i, it := range items {
-			tbl := ""
-			nullable := true
-			if cr, ok := it.Expr.(*ir.ColRef); ok {
-				tbl = cr.Table
-				if cr.Index >= 0 && cr.Index < len(sc.Attrs) {
-					nullable = sc.Attrs[cr.Index].Nullable
-				}
-			}
-			outAttrs[i] = ir.Attr{Table: tbl, Name: it.Alias, Type: it.Type, Nullable: nullable}
-		}
 		cur = &ir.Project{
 			Input:    cur,
 			Items:    items,
@@ -911,7 +899,8 @@ func (l *pgLowerer) extractPGParam(n *pg_query.Node) *ir.ParamRef {
 	return nil
 }
 
-func (l *pgLowerer) makePGParamRef(num int) *ir.ParamRef {
+func (l *pgLowerer) makePGParamRef(num int) (ref *ir.ParamRef) {
+	defer func() { l.params = append(l.params, ref) }()
 	l.profile.HasSymbolicParams = true
 	if m, ok := l.paramMeta[num]; ok {
 		return &ir.ParamRef{

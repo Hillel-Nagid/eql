@@ -15,26 +15,31 @@ import (
 // extracted from two full WITH queries, or two standalone subqueries checked against
 // the base schema augmented with optional virtual context tables (representing upstream CTEs).
 type FragmentRequest struct {
-	Dialect       dialect.Dialect `json:"dialect"`
-	Schema        *schema.Schema  `json:"schema,omitempty"`
-	DDL           string          `json:"ddl,omitempty"`
-	ContextDDL    string          `json:"context_ddl,omitempty"`    // optional CREATE TABLE DDL for abstract upstream CTEs/subqueries
-	ContextTables []schema.Table  `json:"context_tables,omitempty"` // optional structured virtual tables
-	Q1            string          `json:"q1"`
-	Q2            string          `json:"q2"`
-	TargetCTE     string          `json:"target_cte,omitempty"` // if set, extracts and verifies this CTE from Q1 and Q2
-	MaxBound      int             `json:"max_bound,omitempty"`
-	AutoBound     bool            `json:"auto_bound,omitempty"`
-	TimeoutPerN   time.Duration   `json:"timeout_per_n,omitempty"`
-	StrictNumeric bool            `json:"strict_numeric,omitempty"`
-	StrictOrderBy bool            `json:"strict_order_by,omitempty"`
-	Minimize      bool            `json:"minimize_counterexample,omitempty"`
-	ValidateDSN   string          `json:"validate_dsn,omitempty"`
-	Z3Binary      string          `json:"z3_binary,omitempty"`
+	Dialect             dialect.Dialect      `json:"dialect"`
+	Schema              *schema.Schema       `json:"schema,omitempty"`
+	DDL                 string               `json:"ddl,omitempty"`
+	ContextDDL          string               `json:"context_ddl,omitempty"`    // optional CREATE TABLE DDL for abstract upstream CTEs/subqueries
+	ContextTables       []schema.Table       `json:"context_tables,omitempty"` // optional structured virtual tables
+	Q1                  string               `json:"q1"`
+	Q2                  string               `json:"q2"`
+	TargetCTE           string               `json:"target_cte,omitempty"` // if set, extracts and verifies this CTE from Q1 and Q2
+	ApplicationContract *ApplicationContract `json:"application_contract,omitempty"`
+	MaxBound            int                  `json:"max_bound,omitempty"`
+	AutoBound           bool                 `json:"auto_bound,omitempty"`
+	TimeoutPerN         time.Duration        `json:"timeout_per_n,omitempty"`
+	StrictNumeric       bool                 `json:"strict_numeric,omitempty"`
+	StrictOrderBy       bool                 `json:"strict_order_by,omitempty"`
+	Minimize            bool                 `json:"minimize_counterexample,omitempty"`
+	ValidateDSN         string               `json:"validate_dsn,omitempty"`
+	Z3Binary            string               `json:"z3_binary,omitempty"`
 }
 
 // CheckFragment verifies equivalence of a targeted CTE or subquery fragment.
-func CheckFragment(ctx context.Context, req FragmentRequest) Result {
+func CheckFragment(ctx context.Context, req FragmentRequest) (res Result) {
+	defer func() {
+		res.assess("fragment")
+		res.Summary = "Fragment only (downstream SQL not checked): " + res.Summary
+	}()
 	start := time.Now()
 	d, err := dialect.Parse(string(req.Dialect))
 	if err != nil {
@@ -142,7 +147,7 @@ func CheckFragment(ctx context.Context, req FragmentRequest) Result {
 		q1, q2 = ext1, ext2
 	}
 
-	res := Check(ctx, Request{
+	res = Check(ctx, Request{
 		Dialect:                d,
 		Schema:                 merged,
 		DDL:                    mergedDDL,
@@ -153,6 +158,7 @@ func CheckFragment(ctx context.Context, req FragmentRequest) Result {
 		TimeoutPerN:            req.TimeoutPerN,
 		StrictNumeric:          req.StrictNumeric,
 		StrictOrderBy:          req.StrictOrderBy,
+		ApplicationContract:    req.ApplicationContract,
 		MinimizeCounterexample: req.Minimize,
 		ValidateDSN:            req.ValidateDSN,
 		Z3Binary:               req.Z3Binary,
@@ -165,17 +171,15 @@ func CheckFragment(ctx context.Context, req FragmentRequest) Result {
 // query, preserving any preceding CTE definitions that `target` may depend on.
 func extractCTEQuery(sql, targetCTE string) (string, bool) {
 	s := strings.TrimSpace(sql)
-	if len(s) < 5 || !strings.EqualFold(s[:4], "WITH") || isSQLIdentOrDigit(s[4]) {
-		return "", false
-	}
-
 	// Scan CTE definitions inside top-level WITH clause.
 	type cteSpan struct {
-		name string
-		raw  string // full `name [(cols)] AS (...)`
-		body string // inner query inside parens
+		name       string
+		reference  string
+		raw        string // full `name [(cols)] AS (...)`
+		body       string // inner query inside parens
+		hasColumns bool
 	}
-	i := 4
+	i := 0
 	n := len(s)
 	skipWS := func() {
 		for i < n {
@@ -203,6 +207,12 @@ func extractCTEQuery(sql, targetCTE string) (string, bool) {
 		}
 	}
 
+	skipWS()
+	// sqlc -- name: annotations and application tracing comments can precede WITH.
+	if i+4 >= n || !strings.EqualFold(s[i:i+4], "WITH") || isSQLIdentOrDigit(s[i+4]) {
+		return "", false
+	}
+	i += 4
 	skipWS()
 	// Optional RECURSIVE keyword
 	if i+9 <= n && strings.EqualFold(s[i:i+9], "RECURSIVE") && (i+9 == n || !isSQLIdentOrDigit(s[i+9])) {
@@ -237,9 +247,11 @@ func extractCTEQuery(sql, targetCTE string) (string, bool) {
 		if name == "" {
 			break
 		}
+		reference := s[cteStart:i]
 		skipWS()
 		// Optional column list (c1, c2)
-		if i < n && s[i] == '(' {
+		hasColumns := i < n && s[i] == '('
+		if hasColumns {
 			end := findMatchingParen(s, i)
 			if end < 0 {
 				return "", false
@@ -272,7 +284,7 @@ func extractCTEQuery(sql, targetCTE string) (string, bool) {
 		}
 		body := strings.TrimSpace(s[bodyStart:bodyEnd])
 		raw := strings.TrimSpace(s[cteStart : bodyEnd+1])
-		ctes = append(ctes, cteSpan{name: name, raw: raw, body: body})
+		ctes = append(ctes, cteSpan{name: name, reference: reference, raw: raw, body: body, hasColumns: hasColumns})
 		i = bodyEnd + 1
 		skipWS()
 		if i < n && s[i] == ',' {
@@ -291,6 +303,14 @@ func extractCTEQuery(sql, targetCTE string) (string, bool) {
 	}
 	if targetIdx < 0 {
 		return "", false
+	}
+	if ctes[targetIdx].hasColumns {
+		// Keep the target declaration so projection aliases and arity are checked.
+		var defs []string
+		for _, c := range ctes[:targetIdx+1] {
+			defs = append(defs, c.raw)
+		}
+		return "WITH " + strings.Join(defs, ", ") + " SELECT * FROM " + ctes[targetIdx].reference, true
 	}
 	if targetIdx == 0 {
 		return ctes[0].body, true

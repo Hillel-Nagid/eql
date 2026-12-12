@@ -3,6 +3,8 @@ package checker
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"eql/pkg/dialect"
@@ -20,8 +22,13 @@ const (
 )
 
 // Check executes the complete static + incremental bounded VeriEQL verification pipeline.
-func Check(ctx context.Context, req Request) Result {
+func Check(ctx context.Context, req Request) (res Result) {
 	start := time.Now()
+	defer func() {
+		checkCardinality(ctx, req, &res)
+		res.assess("query")
+		res.TotalElapsedMS = time.Since(start).Milliseconds()
+	}()
 
 	if req.MaxBound <= 0 {
 		req.MaxBound = DefaultMaxBound
@@ -39,7 +46,7 @@ func Check(ctx context.Context, req Request) Result {
 		req.Dialect = dialect.Postgres
 	}
 
-	res := Result{
+	res = Result{
 		Dialect:        req.Dialect,
 		RequestedBound: req.MaxBound,
 		EffectiveBound: req.MaxBound,
@@ -69,7 +76,18 @@ func Check(ctx context.Context, req Request) Result {
 			return res
 		}
 	} else if s != nil {
-		s.Normalize()
+		// Do not mutate shared catalog snapshots when checking many candidates.
+		cp := &schema.Schema{Tables: slices.Clone(s.Tables), Constraints: slices.Clone(s.Constraints)}
+		for i := range cp.Tables {
+			cp.Tables[i].Columns = slices.Clone(cp.Tables[i].Columns)
+		}
+		if err := cp.Normalize(); err != nil {
+			res.Verdict, res.NextAction = VerdictInvalidQuery, ActionFixQueryOrSchema
+			res.Summary = "Invalid schema: " + err.Error()
+			res.BlockingIssues = []frontend.Issue{{Code: frontend.CodeMissingSchema, Category: frontend.CategorySchema, Severity: frontend.SeverityBlocking, Query: "schema", Message: res.Summary}}
+			return res
+		}
+		s = cp
 	}
 
 	for _, w := range ddlWarnings {
@@ -90,6 +108,23 @@ func Check(ctx context.Context, req Request) Result {
 		StrictOrderBy: req.StrictOrderBy,
 	})
 	res.RecommendedMinBound = pa.RecommendedMinBound
+	if req.StaticOnly || req.ApplicationContract != nil {
+		res.Inspection = inspectPair(pa, s)
+	}
+	if req.ApplicationContract != nil {
+		res.ApplicationStatus = "inconclusive"
+		if res.Inspection.Original != nil && res.Inspection.Candidate != nil {
+			res.ContractDifferences = req.ApplicationContract.differences(res.Inspection.Original, res.Inspection.Candidate)
+			if len(res.ContractDifferences) > 0 {
+				res.ApplicationStatus = "changed"
+				res.Verdict, res.NextAction = VerdictInvalidQuery, ActionFixQueryOrSchema
+				res.Summary = "Application contract mismatch: " + strings.Join(res.ContractDifferences, "; ")
+				res.BlockingIssues = []frontend.Issue{{Code: "APPLICATION_CONTRACT_MISMATCH", Severity: frontend.SeverityBlocking, Category: frontend.CategorySemantics, Query: "pair", Message: res.Summary}}
+				return res
+			}
+			res.ApplicationStatus = "preserved"
+		}
+	}
 
 	// 2b. Adaptive cardinality bound (AutoBound): raise effective bound to cover LIMIT/HAVING/window thresholds.
 	effectiveBound := req.MaxBound
@@ -131,7 +166,10 @@ func Check(ctx context.Context, req Request) Result {
 	}
 
 	blocking := pa.BlockingIssues()
-	if len(blocking) > 0 {
+	if !pa.CanVerify() {
+		if len(blocking) == 0 {
+			blocking = append(blocking, frontend.Issue{Code: frontend.CodeUnsupportedExpr, Severity: frontend.SeverityBlocking, Category: frontend.CategoryUnsupported, Query: "pair", Message: "incomplete relational lowering"})
+		}
 		res.BlockingIssues = blocking
 		if hasUnsupportedOnly(blocking) {
 			res.Verdict = VerdictUnsupported
@@ -147,9 +185,9 @@ func Check(ctx context.Context, req Request) Result {
 	}
 
 	// 3. Canonical structural identity fast-path (unbounded equivalence without Z3).
-	if pa.StructurallyIdentical {
+	if pa.StructurallyIdentical && (len(res.Caveats) == 0 || req.Q1 == req.Q2) {
 		res.Verdict = VerdictEquivalent
-		res.NextAction = ActionAcceptRewrite
+		res.NextAction = ActionBenchmark
 		res.Method = "canonical_ir"
 		res.VerifiedBound = effectiveBound
 		res.Summary = "Queries are structurally identical after canonical IR lowering (provably equivalent for all cardinalities)."
@@ -160,7 +198,7 @@ func Check(ctx context.Context, req Request) Result {
 	// Optional static-only precheck mode.
 	if req.StaticOnly {
 		res.Verdict = VerdictUnknown
-		res.NextAction = ActionRetryOrFallback
+		res.NextAction = ActionCheck
 		res.Summary = fmt.Sprintf("Static pre-check passed (%s semantics); SMT verification skipped (static_only=true).", res.Semantics)
 		res.TotalElapsedMS = time.Since(start).Milliseconds()
 		return res
@@ -201,6 +239,14 @@ func Check(ctx context.Context, req Request) Result {
 
 			switch out.Status {
 			case smt.StatusUnsat:
+				if len(excluded) > 0 {
+					// A live result verifies one concrete execution, not every
+					// interpretation of a lossy encoding of that execution.
+					res.Verdict, res.NextAction = VerdictUnknown, ActionDifferentialTest
+					res.Summary = "No further witness after live refinement; excluded inputs prevent a formal proof."
+					res.require("REFINED_SEARCH_ONLY")
+					return res
+				}
 				res.VerifiedBound = bound
 				goto nextBound
 
@@ -296,8 +342,8 @@ func Check(ctx context.Context, req Request) Result {
 	}
 
 	res.Verdict = VerdictEquivalentBounded
-	res.NextAction = ActionAcceptRewrite
-	res.Summary = fmt.Sprintf("Equivalent for all valid %s databases with 0..%d rows per table under %s semantics.",
+	res.NextAction = ActionBenchmark
+	res.Summary = fmt.Sprintf("No difference in the %s model with 0..%d rows per table under %s semantics.",
 		req.Dialect, effectiveBound, res.Semantics)
 	if res.CEGARFilteredCount > 0 {
 		res.Summary += fmt.Sprintf(" (%d spurious SMT model(s) filtered by live DB.)", res.CEGARFilteredCount)

@@ -92,6 +92,9 @@ func projectAttrs(items []ir.ProjectItem, input []ir.Attr) []ir.Attr {
 		default:
 			a.Nullable = expressionNullable(item.Expr, input)
 		}
+		// USING hides the original keys only inside the join. Once selected
+		// explicitly (including via t.*), they are ordinary output columns.
+		a.QualifiedOnly = false
 		a.Name = item.Alias
 		if item.Label != "" {
 			a.Label = item.Label

@@ -132,6 +132,7 @@ func renameRelation(l comparisonLowerer, q ir.Query, alias string, columns []str
 		a.Table = alias
 		if i < len(columns) {
 			a.Name = strings.ToLower(columns[i])
+			a.Label = columns[i]
 		}
 		attrs[i] = a
 	}

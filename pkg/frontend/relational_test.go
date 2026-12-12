@@ -56,3 +56,36 @@ func TestPostgresQualifiedNames(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectedUsingKeysAndColumnLabels(t *testing.T) {
+	for _, d := range []dialect.Dialect{dialect.Postgres, dialect.MySQL} {
+		s := testSchema(t, d)
+		for _, q := range []string{
+			`SELECT id FROM (SELECT u.id FROM users u JOIN depts d USING(id)) AS j`,
+			`WITH j AS (SELECT u.* FROM users u JOIN depts d USING(id)) SELECT id FROM j`,
+		} {
+			a := AnalyzeSingle(d, "q", q, s)
+			if a.HasBlocking() || a.IR == nil || len(a.IR.OutputAttrs()) != 1 || a.IR.OutputAttrs()[0].QualifiedOnly {
+				t.Errorf("%s lost projected key in %s: %+v", d, q, a.Issues)
+			}
+		}
+		alias := `"UserKey"`
+		if d == dialect.MySQL {
+			alias = "`UserKey`"
+		}
+		queries := []string{
+			`SELECT * FROM (SELECT id AS ` + alias + ` FROM users) AS j`,
+			`WITH j(` + alias + `) AS (SELECT id FROM users) SELECT * FROM j`,
+		}
+		if d == dialect.Postgres {
+			queries = append(queries, `SELECT * FROM users AS j("UserKey")`,
+				`SELECT * FROM (SELECT id FROM users) AS j("UserKey")`)
+		}
+		for _, q := range queries {
+			a := AnalyzeSingle(d, "q", q, s)
+			if a.HasBlocking() || a.IR == nil || len(a.IR.OutputAttrs()) == 0 || a.IR.OutputAttrs()[0].Label != "UserKey" {
+				t.Errorf("%s lost output label in %s: %+v", d, q, a.Issues)
+			}
+		}
+	}
+}

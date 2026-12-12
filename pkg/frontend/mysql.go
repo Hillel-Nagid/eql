@@ -192,6 +192,7 @@ func (l *mysqlLowerer) lowerWithClause(wc *ast.WithClause, sc *Scope) ([]ir.CTE,
 			}
 			for i, cn := range cte.ColNameList {
 				attrs[i].Name = strings.ToLower(cn.O)
+				attrs[i].Label = cn.O
 			}
 		}
 		for i := range attrs {

@@ -162,6 +162,7 @@ func (l *pgLowerer) lowerWithClause(wc *pg_query.WithClause, sc *Scope) ([]ir.CT
 			}
 			for i, col := range aliasCols {
 				attrs[i].Name = strings.ToLower(col)
+				attrs[i].Label = col
 			}
 		}
 		for i := range attrs {
@@ -599,6 +600,7 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			attrs[i].Table = alias
 			if i < len(colAliases) {
 				attrs[i].Name = strings.ToLower(colAliases[i])
+				attrs[i].Label = colAliases[i]
 			}
 		}
 		return &ir.Scan{Table: tblName, Alias: alias, Attrs: attrs}

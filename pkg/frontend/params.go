@@ -405,6 +405,8 @@ func isISOTimestamp(s string) bool {
 type Parameter struct {
 	ir.ParamRef
 	LimitOrOffset bool
+	incompatible  bool
+	usedAsScalar  bool
 }
 
 // InferParams infers types separately so a rewrite cannot narrow the original
@@ -435,6 +437,7 @@ func InferParams(q ir.Query) map[string]*Parameter {
 	recordUse := func(name string, nullable, array bool) {
 		pi := info[strings.ToLower(name)]
 		pi.Nullable = pi.Nullable || nullable
+		pi.usedAsScalar = pi.usedAsScalar || !array
 		pi.IsArray = pi.IsArray || array
 	}
 
@@ -575,6 +578,20 @@ func InferParams(q ir.Query) map[string]*Parameter {
 			return
 		}
 		switch n := q.(type) {
+		case *ir.ArrayScan:
+			for _, input := range n.Inputs {
+				if p := input.Param; p != nil {
+					key := strings.ToLower(p.Name)
+					if prev := info[key]; prev != nil && prev.Type != schema.TypeUnknown && (prev.Type != p.Type || prev.BitWidth > 0 && p.BitWidth > 0 && prev.BitWidth != p.BitWidth) {
+						prev.incompatible = true
+					}
+					record(p.Name, p.Type, p.BitWidth, p.Precision, p.Scale, p.Collation)
+					recordUse(p.Name, p.Nullable, true)
+				}
+				for _, el := range input.Elements {
+					collectExpr(el)
+				}
+			}
 		case *ir.Values:
 			for _, row := range n.Rows {
 				for _, e := range row {
@@ -733,6 +750,8 @@ func applyParams(q ir.Query, info map[string]*Parameter) {
 			return
 		}
 		switch n := q.(type) {
+		case *ir.ArrayScan:
+			n.WalkInputs(applyExpr)
 		case *ir.Values:
 			for _, row := range n.Rows {
 				for _, e := range row {
@@ -797,6 +816,13 @@ type ParameterBinder func(source, rewrite map[string]*Parameter) error
 
 func unifyParamTypes(q1, q2 ir.Query, bind ParameterBinder) error {
 	source, rewrite := InferParams(q1), InferParams(q2)
+	for _, params := range []map[string]*Parameter{source, rewrite} {
+		for name, p := range params {
+			if p.incompatible || p.IsArray && p.usedAsScalar {
+				return fmt.Errorf("incompatible array parameter %q", name)
+			}
+		}
+	}
 	if bind != nil {
 		if err := bind(source, rewrite); err != nil {
 			return err
@@ -809,6 +835,9 @@ func unifyParamTypes(q1, q2 ir.Query, bind ParameterBinder) error {
 	}
 	for name, p := range rewrite {
 		if original := source[p.Name]; original != nil {
+			if p.IsArray && p.Type != schema.TypeUnknown && p.Type != original.Type {
+				return fmt.Errorf("incompatible array element types for parameter %q", name)
+			}
 			if p.IsArray != original.IsArray {
 				return fmt.Errorf("parameter %q cannot be bound as both scalar and array", p.Name)
 			}

@@ -712,11 +712,8 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 		return renameRelation(l, subQ, alias, colAliases)
 	}
 
-	if n.GetRangeFunction() != nil {
-		l.addBlocking(CodeSetReturningFunc, CategoryUnsupported, "SET_RETURNING_FUNCTION",
-			"set-returning functions in FROM (e.g. UNNEST, GENERATE_SERIES, JSONB_EACH) are not supported by VeriEQL",
-			"verify queries using set-returning functions against Postgres directly")
-		return nil
+	if rf := n.GetRangeFunction(); rf != nil {
+		return l.lowerPGUnnest(rf, sc)
 	}
 	if n.GetRangeTableSample() != nil {
 		l.addBlocking(CodeTableSampleUnsupported, CategoryUnsupported, "TABLESAMPLE",
@@ -2032,7 +2029,8 @@ func pgIsLateralNode(n *pg_query.Node) bool {
 	if rs := n.GetRangeSubselect(); rs != nil {
 		return rs.GetLateral()
 	}
-	return false
+	// PostgreSQL table functions are implicitly lateral.
+	return n.GetRangeFunction() != nil
 }
 
 // PG18 FRAMEOPTION_* bitmask constants from parsenodes.h.

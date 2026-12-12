@@ -477,6 +477,8 @@ func (e *encoder) collectNeededTables() []string {
 			return
 		}
 		switch n := q.(type) {
+		case *ir.ArrayScan:
+			n.WalkInputs(walkExpr)
 		case *ir.Scan:
 			if _, ok := e.req.Schema.TableByName(n.Table); ok {
 				seen[strings.ToLower(n.Table)] = true
@@ -938,6 +940,9 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 			return nil, fmt.Errorf("unknown relation %q", n.Table)
 		}
 		return &SymRel{Attrs: n.Attrs, Rows: baseRel.Rows}, nil
+
+	case *ir.ArrayScan:
+		return e.evalArrayScan(n)
 
 	case *ir.Values:
 		rows := make([]SymTuple, len(n.Rows))

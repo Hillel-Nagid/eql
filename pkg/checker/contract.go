@@ -18,9 +18,9 @@ type ApplicationContract struct {
 }
 
 type Signature struct {
-	Columns    []OutputColumn       `json:"columns"`
-	Parameters []frontend.Parameter `json:"parameters,omitempty"`
-	Ordered    bool                 `json:"ordered"`
+	Columns    []OutputColumn             `json:"columns"`
+	Parameters []frontend.DriverParameter `json:"parameters,omitempty"`
+	Ordered    bool                       `json:"ordered"`
 }
 
 type OutputColumn struct {

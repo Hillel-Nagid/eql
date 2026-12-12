@@ -119,12 +119,12 @@ type SingleAnalysis struct {
 	IR         ir.Query
 	Profile    QueryProfile
 	Issues     []Issue
-	Parameters []Parameter
+	Parameters []DriverParameter
 }
 
-// Parameter describes the original driver-facing binding before the verifier
+// DriverParameter describes the original driver-facing binding before the verifier
 // aligns parameters between two queries.
-type Parameter struct {
+type DriverParameter struct {
 	Index     int             `json:"index"`
 	Name      string          `json:"name"`
 	Nullable  bool            `json:"nullable"`
@@ -135,11 +135,11 @@ type Parameter struct {
 	Scale     int             `json:"scale,omitempty"`
 }
 
-func parameters(refs []*ir.ParamRef) []Parameter {
-	var params []Parameter
+func parameters(refs []*ir.ParamRef) []DriverParameter {
+	var params []DriverParameter
 	seen := make(map[int]int)
 	for _, p := range refs {
-		item := Parameter{p.Index, p.Name, p.Nullable, p.IsArray, p.Type, p.BitWidth, p.Precision, p.Scale}
+		item := DriverParameter{p.Index, p.Name, p.Nullable, p.IsArray, p.Type, p.BitWidth, p.Precision, p.Scale}
 		if i, ok := seen[p.Index]; ok {
 			if params[i].Type == schema.TypeUnknown || item.Array {
 				params[i] = item
@@ -149,7 +149,7 @@ func parameters(refs []*ir.ParamRef) []Parameter {
 		seen[p.Index] = len(params)
 		params = append(params, item)
 	}
-	slices.SortFunc(params, func(a, b Parameter) int { return a.Index - b.Index })
+	slices.SortFunc(params, func(a, b DriverParameter) int { return a.Index - b.Index })
 	return params
 }
 

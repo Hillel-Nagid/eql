@@ -585,6 +585,21 @@ func writeQuery(b *strings.Builder, q Query) {
 	switch n := q.(type) {
 	case *Scan:
 		fmt.Fprintf(b, "Scan(%q)", n.Table)
+	case *ArrayScan:
+		fmt.Fprintf(b, "ArrayScan(ord=%t", n.Ordinality)
+		for i, input := range n.Inputs {
+			fmt.Fprintf(b, ",%s:%d[", n.Attrs[i].Type, n.Attrs[i].BitWidth)
+			if input.Param != nil {
+				b.WriteString("array=")
+				writeExpr(b, input.Param)
+			}
+			for _, elem := range input.Elements {
+				writeExpr(b, elem)
+				b.WriteString(";")
+			}
+			b.WriteString("]")
+		}
+		b.WriteString(")")
 	case *Values:
 		b.WriteString("Values(")
 		for i, row := range n.Rows {

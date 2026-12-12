@@ -10,16 +10,25 @@ import (
 // Explanation separates the observable difference from repair advice. Q1 and
 // Q2 are indexed exactly like the result rows, including repeated occurrences.
 type Explanation struct {
-	Classification string           `json:"classification"`
-	Reason         string           `json:"reason"`
-	Repair         string           `json:"repair"`
-	Locations      []ClauseLocation `json:"locations,omitempty"`
-	Q1             []RowTrace       `json:"q1_provenance,omitempty"`
-	Q2             []RowTrace       `json:"q2_provenance,omitempty"`
-	Rejected       []RejectedRow    `json:"rejected,omitempty"`
-	Witness        []WitnessRow     `json:"witness,omitempty"`
-	Limitations    []string         `json:"limitations,omitempty"`
-	modelRows      [2][][]any
+	Classification  string           `json:"classification"`
+	ReasonCode      string           `json:"reason_code"`
+	FirstDivergence *TraceDifference `json:"first_divergence,omitempty"`
+	Reason          string           `json:"reason"`
+	Repair          string           `json:"repair"`
+	Locations       []ClauseLocation `json:"locations,omitempty"`
+	Q1              []RowTrace       `json:"q1_provenance,omitempty"`
+	Q2              []RowTrace       `json:"q2_provenance,omitempty"`
+	Rejected        []RejectedRow    `json:"rejected,omitempty"`
+	Witness         []WitnessRow     `json:"witness,omitempty"`
+	Limitations     []string         `json:"limitations,omitempty"`
+	modelRows       [2][][]any
+}
+
+// TraceDifference reports the first visible difference in the operator lists
+// of a witness and its counterpart. It is not a claim of causal attribution.
+type TraceDifference struct {
+	Q1 string `json:"q1"`
+	Q2 string `json:"q2"`
 }
 
 type ClauseLocation struct {
@@ -87,6 +96,7 @@ func (ce *Counterexample) RefreshExplanation() {
 }
 
 func (x *Explanation) classify(ce *Counterexample) {
+	defer x.compareTraces()
 	x.Reason = ce.DiffSummary
 	if ce.Q1Overflow != ce.Q2Overflow {
 		x.Classification = "overflow"
@@ -196,6 +206,67 @@ func (x *Explanation) classify(ce *Counterexample) {
 				x.Classification = "outer_join"
 				x.Repair = "Preserve unmatched rows; check outer-join direction and ON versus WHERE placement."
 			}
+		}
+	}
+}
+
+func (x *Explanation) compareTraces() {
+	x.ReasonCode = strings.ToUpper(x.Classification)
+	if x.Classification == "null_semantics" {
+		x.ReasonCode = "NULL_REJECTION"
+	}
+	var traces [2]*RowTrace
+	for _, w := range x.Witness {
+		side, rows := 0, x.Q1
+		if w.Query == "q2" {
+			side, rows = 1, x.Q2
+		}
+		if traces[side] == nil && w.Row < len(rows) {
+			traces[side] = &rows[w.Row]
+		}
+	}
+	for side, trace := range traces {
+		if trace != nil || traces[1-side] == nil {
+			continue
+		}
+		// Missing row: compare against an observed rejection of its input.
+		for _, r := range x.Rejected {
+			if r.Query != [2]string{"q1", "q2"}[side] ||
+				!slices.ContainsFunc(r.Sources, func(ref RowRef) bool {
+					return slices.Contains(traces[1-side].Sources, ref)
+				}) {
+				continue
+			}
+			if x.Classification == "null_semantics" && !r.Unknown {
+				continue
+			}
+			traces[side] = &r.RowTrace
+			break
+		}
+	}
+	if traces[0] == nil || traces[1] == nil {
+		return
+	}
+	left, right := traces[0].Operators, traces[1].Operators
+	for len(left) > 0 && len(right) > 0 && left[0] == right[0] {
+		left, right = left[1:], right[1:]
+	}
+	if len(left)+len(right) == 0 {
+		return
+	}
+	next := func(ops []string) string {
+		if len(ops) == 0 {
+			return "OUTPUT"
+		}
+		return ops[0]
+	}
+	x.FirstDivergence = &TraceDifference{Q1: next(left), Q2: next(right)}
+	if x.Classification == "multiplicity" {
+		switch {
+		case slices.Contains(left, "DISTINCT") != slices.Contains(right, "DISTINCT"):
+			x.ReasonCode = "DUPLICATE_ELIMINATION"
+		case strings.HasSuffix(next(left), " JOIN") || strings.HasSuffix(next(right), " JOIN"):
+			x.ReasonCode = "JOIN_FANOUT"
 		}
 	}
 }

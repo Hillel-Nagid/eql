@@ -70,7 +70,7 @@ func TestLineageNullSubqueryRejection(t *testing.T) {
 		`SELECT id FROM a WHERE NOT EXISTS (SELECT id FROM b WHERE b.id = a.id)`,
 		`SELECT id FROM a WHERE id NOT IN (SELECT id FROM b)`, 1)
 	x := ce.Explanation
-	if x.Classification != "null_semantics" || !slices.ContainsFunc(x.Rejected, func(r smt.RejectedRow) bool {
+	if x.Classification != "null_semantics" || x.ReasonCode != "NULL_REJECTION" || x.FirstDivergence == nil || !slices.ContainsFunc(x.Rejected, func(r smt.RejectedRow) bool {
 		return r.Query == "q2" && r.Unknown && slices.Contains(r.Operators, "NOT IN") &&
 			slices.Contains(r.Sources, smt.RowRef{Table: "b", Row: 0})
 	}) {
@@ -83,6 +83,7 @@ func TestLineageDuplicateAndOrder(t *testing.T) {
 		`SELECT k FROM t`, `SELECT DISTINCT k FROM t`, 2)
 	x := ce.Explanation
 	if x.Classification != "multiplicity" || len(x.Witness) != 3 ||
+		x.ReasonCode != "DUPLICATE_ELIMINATION" || x.FirstDivergence == nil || x.FirstDivergence.Q2 != "DISTINCT" ||
 		x.Q1[0].Sources[0] == x.Q1[1].Sources[0] || len(x.Rejected) != 1 || x.Rejected[0].Operator != "DISTINCT" {
 		t.Fatalf("expected two distinct contributing input slots: %+v", x)
 	}

@@ -671,6 +671,11 @@ func applyParams(q ir.Query, info map[string]*Parameter) {
 			}
 		case *ir.UnaryExpr:
 			applyExpr(n.Arg)
+			if p, ok := n.Arg.(*ir.ParamRef); ok && p.IsArray && (n.Op == ir.UnaryIsNull || n.Op == ir.UnaryIsNotNull) {
+				// NULL array and empty array are distinct. Cardinality is NULL
+				// exactly for the former, and uses the same slots as ANY/ALL.
+				n.Arg = &ir.ArrayCardinalityExpr{ArrayParam: p.Name, ElemType: p.Type, Nullable: p.Nullable}
+			}
 		case *ir.BinaryExpr:
 			applyExpr(n.Left)
 			applyExpr(n.Right)

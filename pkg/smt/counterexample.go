@@ -83,45 +83,7 @@ func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel)
 		})
 	}
 
-	if len(e.paramOrder) > 0 || len(e.arrayOrder) > 0 {
-		ce.Params = make(map[string]any, len(e.paramOrder)+len(e.arrayOrder))
-		for _, pname := range e.paramOrder {
-			pv := e.params[pname]
-			isNull := !isConstTerm(pv.IsNull) && vals[pv.IsNull.Raw].BoolVal
-			if pv.IsNull.Raw == "true" {
-				isNull = true
-			}
-			if isNull {
-				ce.Params[pname] = nil
-			} else {
-				ce.Params[pname] = e.decodeScalar(vals[pv.Val.Raw], pv.Type)
-			}
-		}
-		for _, aname := range e.arrayOrder {
-			arr := e.arrays[aname]
-			isNull := !isConstTerm(arr.IsNull) && vals[arr.IsNull.Raw].BoolVal
-			if arr.IsNull.Raw == "true" {
-				isNull = true
-			}
-			if isNull {
-				ce.Params[aname] = nil
-				continue
-			}
-			items := make([]any, 0, len(arr.Elems))
-			for _, el := range arr.Elems {
-				if vals[el.Del.Raw].BoolVal {
-					continue
-				}
-				elNull := !isConstTerm(el.Cols[0].IsNull) && vals[el.Cols[0].IsNull.Raw].BoolVal
-				if elNull {
-					items = append(items, nil)
-				} else {
-					items = append(items, e.decodeScalar(vals[el.Cols[0].Val.Raw], arr.ElemType))
-				}
-			}
-			ce.Params[aname] = items
-		}
-	}
+	ce.Params = e.decodeParameters(vals)
 
 	ce.Q1Result = e.decodeQueryOutput(vals, r1, e.q1OutSym)
 	ce.Q2Result = e.decodeQueryOutput(vals, r2, e.q2OutSym)
@@ -142,6 +104,10 @@ func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel)
 	}
 	ce.Q1Error, ce.Q1Overflow = decodeError(e.q1ErrVar, &ce.Q1Result)
 	ce.Q2Error, ce.Q2Overflow = decodeError(e.q2ErrVar, &ce.Q2Result)
+	if e.rewriteLimitErrorVar != "" && vals[e.rewriteLimitErrorVar].BoolVal {
+		ce.Q2Error = "negative LIMIT/OFFSET"
+		ce.Q2Result.Rows = nil
+	}
 	if ce.Q1Error != ce.Q2Error {
 		ce.DiffSummary = fmt.Sprintf("runtime error mismatch: q1=%s, q2=%s", resultStatus(ce.Q1Error), resultStatus(ce.Q2Error))
 	} else {

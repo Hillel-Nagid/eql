@@ -75,6 +75,8 @@ type VerifyRequest struct {
 	CheckOverflow    bool
 	ExcludedModels   []ExcludedDB
 	Timeout          time.Duration
+	Parameters       *ParameterDomain
+	ArrayBound       int
 }
 
 // VerifyOutcome is the result of running VeriEQL at a single bound N.
@@ -166,30 +168,7 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 			}
 		}
 	}
-	for _, pname := range enc.paramOrder {
-		pv := enc.params[pname]
-		if !isConstTerm(pv.IsNull) {
-			evalVars = append(evalVars, pv.IsNull.Raw)
-		}
-		if !isConstTerm(pv.Val) {
-			evalVars = append(evalVars, pv.Val.Raw)
-		}
-	}
-	for _, aname := range enc.arrayOrder {
-		arr := enc.arrays[aname]
-		if !isConstTerm(arr.IsNull) {
-			evalVars = append(evalVars, arr.IsNull.Raw)
-		}
-		for _, el := range arr.Elems {
-			evalVars = append(evalVars, el.Del.Raw)
-			if !isConstTerm(el.Cols[0].IsNull) {
-				evalVars = append(evalVars, el.Cols[0].IsNull.Raw)
-			}
-			if !isConstTerm(el.Cols[0].Val) {
-				evalVars = append(evalVars, el.Cols[0].Val.Raw)
-			}
-		}
-	}
+	evalVars = append(evalVars, enc.parameterVars()...)
 	q1Vars := enc.bindOutputVars("q1", r1)
 	q2Vars := enc.bindOutputVars("q2", r2)
 	evalVars = append(evalVars, q1Vars...)
@@ -199,6 +178,9 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 	}
 	if enc.q2ErrVar != "" {
 		evalVars = append(evalVars, enc.q2ErrVar)
+	}
+	if enc.rewriteLimitErrorVar != "" {
+		evalVars = append(evalVars, enc.rewriteLimitErrorVar)
 	}
 
 	scriptStr := enc.sc.Render(evalVars)
@@ -225,11 +207,14 @@ type encoder struct {
 	cteEnv     map[string]*SymRel
 	outerRows  []SymTuple
 
-	curQuery int
-	active   Term // execution guard including outer rows and conditional branches
-	errors   [2]Term
-	q1ErrVar string
-	q2ErrVar string
+	curQuery             int
+	active               Term // execution guard including outer rows and conditional branches
+	errors               [2]Term
+	q1ErrVar             string
+	q2ErrVar             string
+	rewriteLimitErrors   []Term
+	rewriteLimitErrorVar string
+	parameterPredicate   bool
 
 	// String IDs are identities, not order keys.
 	strToID       map[string]int64
@@ -352,6 +337,9 @@ func parseSQLDateOrTimestamp(s string) (time.Time, bool) {
 }
 
 func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
+	if err := e.encodeParameters(); err != nil {
+		return nil, nil, err
+	}
 	// 1. Discover referenced base tables (+ transitive FK target tables).
 	needed := e.collectNeededTables()
 	e.tableOrder = needed
@@ -405,6 +393,12 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 			Eq(q1Err, q2Err),
 			Implies(Eq(q1Err, Zero), eqFormula),
 		)
+	}
+	if len(e.rewriteLimitErrors) > 0 {
+		invalid := e.sc.DeclareConst("out_q2_invalid_limit", SortBool)
+		e.sc.Assert(Eq(invalid, Or(e.rewriteLimitErrors...)))
+		e.rewriteLimitErrorVar = invalid.Raw
+		eqFormula = And(Not(invalid), eqFormula)
 	}
 	e.sc.Assert(Not(eqFormula))
 	e.emitStringAxioms()
@@ -1475,6 +1469,16 @@ func (e *encoder) comesBefore(delA Term, keysA []SymVal, delB Term, keysB []SymV
 	return Or(activeBeforeDel, And(bothActive, lexLt))
 }
 
+func (e *encoder) checkLimitInput(v SymVal, value Term) {
+	negative := And(Not(v.IsNull), Lt(value, Zero))
+	if e.curQuery == 1 {
+		e.sc.Assert(Not(negative))
+	} else {
+		// A rewrite cannot remove a valid source input by using it in LIMIT.
+		e.rewriteLimitErrors = append(e.rewriteLimitErrors, negative)
+	}
+}
+
 func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 	in, err := e.evalQuery(lim.Input)
 	if err != nil {
@@ -1489,7 +1493,7 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 		}
 		ovInt := ToInt(ov.Val)
 		// SQL requires OFFSET >= 0 when non-NULL; NULL OFFSET behaves like 0 in Postgres.
-		e.sc.Assert(Implies(Not(ov.IsNull), Gte(ovInt, Zero)))
+		e.checkLimitInput(ov, ovInt)
 		offsetTerm = e.sc.Bind("soff", Ite(ov.IsNull, Zero, ovInt))
 	}
 
@@ -1503,7 +1507,7 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 		}
 		cvInt := ToInt(cv.Val)
 		// SQL requires LIMIT >= 0 when non-NULL; NULL LIMIT means unlimited.
-		e.sc.Assert(Implies(Not(cv.IsNull), Gte(cvInt, Zero)))
+		e.checkLimitInput(cv, cvInt)
 		countTerm = e.sc.Bind("slim", cvInt)
 		countIsNull = cv.IsNull
 		hasCount = true
@@ -1602,6 +1606,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		}
 
 	case *ir.ParamRef:
+		if n.IsArray {
+			return SymVal{}, fmt.Errorf("array parameter %q cannot be modeled as a scalar", n.Name)
+		}
 		return e.getOrCreateParam(n), nil
 
 	case *ir.ArrayAnyExpr:
@@ -2119,7 +2126,7 @@ func alignTemporalVals(l, r SymVal) (Term, Term) {
 func (e *encoder) symValEqVal(a, b SymVal) Term {
 	if a.Type == schema.TypeString || b.Type == schema.TypeString {
 		c := e.collation(a, b)
-		if !c.identity {
+		if !e.parameterPredicate && !c.identity {
 			return Eq(e.stringKey(c, a.Val), e.stringKey(c, b.Val))
 		}
 		return Eq(a.Val, b.Val)
@@ -2183,7 +2190,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 		tp = schema.TypeInt
 	}
 	valSort := dataTypeToSort(tp)
-	san := sanitizeSMT(key)
+	san := fmt.Sprintf("%x", key)
 	var isNull Term
 	if !p.Nullable {
 		isNull = False
@@ -2231,14 +2238,23 @@ func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullab
 		tp = schema.TypeInt
 	}
 	valSort := dataTypeToSort(tp)
-	san := sanitizeSMT(key)
+	san := fmt.Sprintf("%x", key)
 	var arrNull Term = False
 	if nullable {
 		arrNull = e.sc.DeclareConst("arrnull_"+san, SortBool)
 	}
-	elems := make([]SymTuple, e.req.Bound)
+	bound := e.req.ArrayBound
+	if bound <= 0 {
+		bound = DefaultArrayBound
+	}
+	if e.req.Parameters != nil {
+		if p, ok := e.req.Parameters.Inputs[key]; ok && p.MaxLength != nil {
+			bound = *p.MaxLength
+		}
+	}
+	elems := make([]SymTuple, bound)
 	zeroVal := defaultZeroForSort(valSort)
-	for i := 0; i < e.req.Bound; i++ {
+	for i := range elems {
 		del := e.sc.DeclareConst(fmt.Sprintf("arrdel_%s_%d", san, i), SortBool)
 		isNull := e.sc.DeclareConst(fmt.Sprintf("arrelnull_%s_%d", san, i), SortBool)
 		val := e.sc.DeclareConst(fmt.Sprintf("arrelval_%s_%d", san, i), valSort)

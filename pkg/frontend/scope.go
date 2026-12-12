@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"eql/pkg/ir"
@@ -396,64 +397,20 @@ func ValidateGroupByExpr(e ir.Expr, groupBy []ir.Expr) (badCol string, ok bool) 
 }
 
 func matchesAnyGroupBy(e ir.Expr, groupBy []ir.Expr) bool {
-	if len(groupBy) == 0 {
-		return false
-	}
-	var target string
-	{
-		var sb strings.Builder
-		writeExprKey(&sb, e)
-		target = sb.String()
-	}
 	for _, g := range groupBy {
-		var sb strings.Builder
-		writeExprKey(&sb, g)
-		if sb.String() == target {
+		if sameExpr(e, g) {
 			return true
 		}
 	}
 	return false
 }
 
-func writeExprKey(b *strings.Builder, e ir.Expr) {
-	if e == nil {
-		return
+// Within a single scope column identity is positional. For compounds compare
+// the full expression, not a node-kind fallback which conflates e.g. two CASEs.
+func sameExpr(a, b ir.Expr) bool {
+	if ca, ok := a.(*ir.ColRef); ok {
+		cb, ok := b.(*ir.ColRef)
+		return ok && ca.Index == cb.Index && ca.OuterDepth == cb.OuterDepth
 	}
-	switch n := e.(type) {
-	case *ir.ColRef:
-		fmt.Fprintf(b, "$%d", n.Index)
-	case *ir.Literal:
-		if n.IsNull {
-			b.WriteString("NULL")
-		} else {
-			fmt.Fprintf(b, "L(%s:%d:%g:%q:%v:%q)", n.Type, n.IntVal, n.FloatVal, n.Exact, n.BoolVal, n.StrVal)
-		}
-	case *ir.UnaryExpr:
-		fmt.Fprintf(b, "%s(", n.Op)
-		writeExprKey(b, n.Arg)
-		b.WriteString(")")
-	case *ir.BinaryExpr:
-		fmt.Fprintf(b, "(%s ", n.Op)
-		writeExprKey(b, n.Left)
-		b.WriteString(" ")
-		writeExprKey(b, n.Right)
-		b.WriteString(")")
-	case *ir.CastExpr:
-		b.WriteString("CAST(")
-		writeExprKey(b, n.Arg)
-		fmt.Fprintf(b, ",%s)", n.TargetType)
-	case *ir.ParamRef:
-		fmt.Fprintf(b, "P(%s)", n.Name)
-	case *ir.FuncExpr:
-		fmt.Fprintf(b, "UF(%s:", n.Name)
-		for i, a := range n.Args {
-			if i > 0 {
-				b.WriteString(",")
-			}
-			writeExprKey(b, a)
-		}
-		b.WriteString(")")
-	default:
-		fmt.Fprintf(b, "%T", e)
-	}
+	return reflect.DeepEqual(a, b)
 }

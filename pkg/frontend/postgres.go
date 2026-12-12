@@ -279,20 +279,9 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		return l.lowerValues(st.GetValuesLists(), "", nil, baseScope)
 	}
 
-	// Check DISTINCT vs DISTINCT ON.
-	isDistinct := false
-	if len(st.GetDistinctClause()) > 0 {
-		// In pg_query, plain SELECT DISTINCT has a single nil/empty Node in DistinctClause;
-		// SELECT DISTINCT ON (expr, ...) has non-empty expression nodes.
-		if len(st.GetDistinctClause()) == 1 && st.GetDistinctClause()[0].GetNode() == nil {
-			isDistinct = true
-		} else {
-			l.addBlocking(CodeDistinctOn, CategoryUnsupported, "DISTINCT ON",
-				"PostgreSQL DISTINCT ON (...) is not supported by VeriEQL (row selection depends on ORDER BY tie-breaking)",
-				"rewrite DISTINCT ON using GROUP BY + MIN/MAX or verify against Postgres directly")
-			return nil
-		}
-	}
+	// Plain DISTINCT has one empty node; DISTINCT ON lists its key expressions.
+	distinct := st.GetDistinctClause()
+	isDistinct := len(distinct) == 1 && distinct[0].GetNode() == nil
 
 	sc := baseScope.Child()
 	var fromQ ir.Query
@@ -454,6 +443,14 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 
+	var distinctKeys []ir.Expr
+	if len(distinct) > 0 && !isDistinct {
+		distinctKeys = l.distinctKeys(distinct, sc, &items, isAggQuery, groupExprs)
+		if distinctKeys == nil {
+			return nil
+		}
+	}
+
 	// Pre-resolve ORDER BY keys so non-projected FROM columns or aggregates can be
 	// carried as hidden columns through Project/Aggregate -> Sort -> Limit, then stripped.
 	var sortKeys []ir.OrderKey
@@ -493,8 +490,11 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 						want := strings.ToLower(parts[0])
 						for i := 0; i < origProjCount; i++ {
 							if items[i].Alias == want {
+								if keyRef != nil && !sameExpr(items[keyRef.Index].Expr, items[i].Expr) {
+									l.addBlocking(CodeAmbiguousColumn, CategorySchema, "ORDER BY", fmt.Sprintf("ambiguous name %q", want), "")
+									return nil
+								}
 								keyRef = &ir.ColRef{Index: i, Name: items[i].Alias, Type: items[i].Type}
-								break
 							}
 						}
 					}
@@ -549,6 +549,12 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 
+	if len(distinctKeys) > 0 {
+		cur = l.distinctOn(cur, distinctKeys, sortKeys, items)
+		if cur == nil {
+			return nil
+		}
+	}
 	if len(sortKeys) > 0 {
 		cur = &ir.Sort{Input: cur, Keys: sortKeys}
 	}
@@ -560,7 +566,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 
-	if len(items) > origProjCount {
+	if len(cur.OutputAttrs()) > origProjCount {
 		curAttrs := cur.OutputAttrs()
 		stripItems := make([]ir.ProjectItem, origProjCount)
 		stripAttrs := make([]ir.Attr, origProjCount)

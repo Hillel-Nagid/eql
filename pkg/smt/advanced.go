@@ -428,9 +428,9 @@ func (e *encoder) keysStrictlyBefore(keysA, keysB []SymVal, spec []ir.OrderKey) 
 		a, b := keysA[k], keysB[k]
 		var aLtB Term
 		if spec[k].Desc {
-			aLtB = Gt(a.Val, b.Val)
+			aLtB = e.lessThan(b, a)
 		} else {
-			aLtB = Lt(a.Val, b.Val)
+			aLtB = e.lessThan(a, b)
 		}
 		bothNonNull := And(Not(a.IsNull), Not(b.IsNull))
 		bothNull := And(a.IsNull, b.IsNull)
@@ -441,7 +441,7 @@ func (e *encoder) keysStrictlyBefore(keysA, keysB []SymVal, spec []ir.OrderKey) 
 			nullOrder = And(Not(a.IsNull), b.IsNull)
 		}
 		strictLt := Or(nullOrder, And(bothNonNull, aLtB))
-		equal := Or(bothNull, And(bothNonNull, Eq(a.Val, b.Val)))
+		equal := Or(bothNull, And(bothNonNull, e.symValEqVal(a, b)))
 		lexLt = Or(strictLt, And(equal, lexLt))
 	}
 	return lexLt

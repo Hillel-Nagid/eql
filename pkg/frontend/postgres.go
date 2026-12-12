@@ -1196,12 +1196,7 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			return nil
 		}
 		collName := strings.Join(pgExtractStrings(cc.GetCollname()), ".")
-		if col, ok := arg.(*ir.ColRef); ok && collName != "" {
-			cp := *col
-			cp.Collation = collName
-			return &cp
-		}
-		return arg
+		return &ir.FuncExpr{Name: "collate:" + collName, Args: []ir.Expr{arg}, Type: arg.ExprType(), StrictNull: true}
 	}
 
 	if tc := n.GetTypeCast(); tc != nil {
@@ -1545,6 +1540,13 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 				return &ir.UnaryExpr{Op: ir.UnaryNot, Arg: res, Type: schema.TypeBool}
 			}
 			return res
+		case "^@":
+			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
+			if left == nil || right == nil {
+				return nil
+			}
+			return &ir.FuncExpr{Name: "starts_with", Args: []ir.Expr{left, right}, Type: schema.TypeBool, StrictNull: true}
 		case "||":
 			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
 			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)

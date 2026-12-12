@@ -1104,6 +1104,13 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 			Op: mysqlComparison(n.Op), All: n.All,
 		})
 
+	case *ast.SetCollationExpr:
+		arg := l.lowerExpr(n.Expr, sc, allowAgg)
+		if arg == nil {
+			return nil
+		}
+		return &ir.FuncExpr{Name: "collate:" + n.Collate, Args: []ir.Expr{arg}, Type: arg.ExprType(), StrictNull: true}
+
 	case *ast.PatternLikeOrIlikeExpr:
 		lhs := l.lowerExpr(n.Expr, sc, allowAgg)
 		pat := l.lowerExpr(n.Pattern, sc, allowAgg)
@@ -1113,6 +1120,9 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		ufName := "like"
 		if !n.IsLike {
 			ufName = "ilike"
+		}
+		if n.EscapeExplicit && n.Escape != '\\' {
+			ufName = fmt.Sprintf("%s_escape_%d", ufName, n.Escape)
 		}
 		recordUF(&l.profile, ufName)
 		res := ir.Expr(&ir.FuncExpr{

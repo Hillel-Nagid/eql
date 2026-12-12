@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,18 +15,19 @@ import (
 
 // SymVal is a symbolic SQL value with 3-valued NULL tracking and optional numeric/collation metadata.
 type SymVal struct {
-	IsNull        Term
-	Val           Term
-	Type          schema.DataType
-	BitWidth      int
-	Unsigned      bool
-	Precision     int
-	Scale         int
-	HasFixedScale bool
-	ScaledInt     Term   // underlying exact integer when HasFixedScale is true (val * 10^Scale == to_real(ScaledInt))
-	Collation     string // optional column collation
-	CaseSensitive bool   // effective case sensitivity for TypeString
-	ExplicitCase  bool   // true when CaseSensitive comes from a schema column/collation rather than a bare literal
+	IsNull          Term
+	Val             Term
+	Type            schema.DataType
+	BitWidth        int
+	Unsigned        bool
+	Precision       int
+	Scale           int
+	HasFixedScale   bool
+	ScaledInt       Term   // underlying exact integer when HasFixedScale is true (val * 10^Scale == to_real(ScaledInt))
+	Collation       string // optional column collation
+	CaseSensitive   bool   // effective case sensitivity for TypeString
+	ExplicitCase    bool   // true when CaseSensitive comes from a schema column/collation rather than a bare literal
+	ExplicitCollate bool   // expression-level COLLATE takes precedence over column defaults
 }
 
 // SymArray models a bounded symbolic SQL array parameter (e.g. $1::uuid[] or sqlc.slice).
@@ -231,12 +231,12 @@ type encoder struct {
 	q1ErrVar string
 	q2ErrVar string
 
-	// Interned string, date, and timestamp literals so Z3 operates purely over Ints.
-	strToID    map[string]int64
-	idToStr    map[int64]string
-	strLowerID map[int64]int64 // maps interned string ID -> interned lowercase ID
-	usedStrCI  bool
-	nextStr    int64
+	// String IDs are identities, not order keys.
+	strToID       map[string]int64
+	idToStr       map[int64]string
+	stringKeys    map[string]stringCollation
+	usedTextBytes bool
+	nextStr       int64
 
 	dateToID      map[string]int64
 	idToDate      map[int64]string
@@ -271,7 +271,7 @@ func newEncoder(req VerifyRequest) *encoder {
 		cteEnv:        make(map[string]*SymRel),
 		strToID:       make(map[string]int64),
 		idToStr:       make(map[int64]string),
-		strLowerID:    make(map[int64]int64),
+		stringKeys:    make(map[string]stringCollation),
 		nextStr:       1,
 		dateToID:      make(map[string]int64),
 		idToDate:      make(map[int64]string),
@@ -291,43 +291,7 @@ func (e *encoder) internString(s string) int64 {
 	e.nextStr++
 	e.strToID[s] = id
 	e.idToStr[id] = s
-
-	lower := strings.ToLower(s)
-	if lower == s {
-		e.strLowerID[id] = id
-	} else {
-		lid := e.internString(lower)
-		e.strLowerID[id] = lid
-	}
 	return id
-}
-
-func (e *encoder) strCI(t Term) Term {
-	// Fast-path: if t is a known interned literal ID, fold directly to its lowercased ID!
-	if iv, err := strconv.ParseInt(t.Raw, 10, 64); err == nil {
-		if lid, ok := e.strLowerID[iv]; ok {
-			return IntLit(lid)
-		}
-	}
-	e.usedStrCI = true
-	e.sc.DeclareFun("str_ci", []Sort{SortInt}, SortInt)
-	return ApplyFun("str_ci", SortInt, t)
-}
-
-func (e *encoder) emitStrCIAxioms() {
-	if !e.usedStrCI {
-		return
-	}
-	e.sc.DeclareFun("str_ci", []Sort{SortInt}, SortInt)
-	ids := make([]int64, 0, len(e.strLowerID))
-	for id := range e.strLowerID {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		lid := e.strLowerID[id]
-		e.sc.Assert(Eq(ApplyFun("str_ci", SortInt, IntLit(id)), IntLit(lid)))
-	}
 }
 
 func (e *encoder) internDate(s string) int64 {
@@ -443,7 +407,7 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 		)
 	}
 	e.sc.Assert(Not(eqFormula))
-	e.emitStrCIAxioms()
+	e.emitStringAxioms()
 
 	return r1, r2, nil
 }
@@ -1271,7 +1235,7 @@ func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (Sy
 		if a.Distinct {
 			var dupEarlier []Term
 			for k := 0; k < i; k++ {
-				dupEarlier = append(dupEarlier, And(member[k], Not(vals[k].IsNull), Eq(vals[k].Val, v.Val)))
+				dupEarlier = append(dupEarlier, And(member[k], Not(vals[k].IsNull), e.symValEqVal(vals[k], v)))
 			}
 			active = And(active, Not(Or(dupEarlier...)))
 		}
@@ -1321,12 +1285,13 @@ func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (Sy
 			v := e.coerceType(vals[i], a.Type)
 			var better Term
 			if a.Func == ir.AggMin {
-				better = Lt(v.Val, res.Val)
+				better = e.lessThan(v, res)
 			} else {
-				better = Gt(v.Val, res.Val)
+				better = e.lessThan(res, v)
 			}
 			take := And(effActive[i], Or(res.IsNull, better))
-			res = e.bindVal("mm", iteSymVal(take, SymVal{IsNull: False, Val: v.Val, Type: a.Type}, res))
+			v.IsNull = False
+			res = e.bindVal("mm", iteSymVal(take, v, res))
 		}
 		return res, nil
 
@@ -1506,28 +1471,7 @@ func (e *encoder) comesBefore(delA Term, keysA []SymVal, delB Term, keysB []SymV
 	activeBeforeDel := And(Not(delA), delB)
 	bothActive := And(Not(delA), Not(delB))
 
-	// Lexicographic key comparison from last key backwards.
-	lexLt := False
-	for k := len(spec) - 1; k >= 0; k-- {
-		a, b := keysA[k], keysB[k]
-		var aLtB Term
-		if spec[k].Desc {
-			aLtB = Gt(a.Val, b.Val)
-		} else {
-			aLtB = Lt(a.Val, b.Val)
-		}
-		bothNonNull := And(Not(a.IsNull), Not(b.IsNull))
-		bothNull := And(a.IsNull, b.IsNull)
-		var nullOrder Term
-		if spec[k].NullsFirst {
-			nullOrder = And(a.IsNull, Not(b.IsNull))
-		} else {
-			nullOrder = And(Not(a.IsNull), b.IsNull)
-		}
-		strictLt := Or(nullOrder, And(bothNonNull, aLtB))
-		equal := Or(bothNull, And(bothNonNull, Eq(a.Val, b.Val)))
-		lexLt = Or(strictLt, And(equal, lexLt))
-	}
+	lexLt := e.keysStrictlyBefore(keysA, keysB, spec)
 	return Or(activeBeforeDel, And(bothActive, lexLt))
 }
 
@@ -1888,17 +1832,13 @@ func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataTy
 	case ir.BinNeq:
 		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Not(e.symValEqVal(l, r)), Type: schema.TypeBool}
 	case ir.BinLt:
-		lv, rv := alignTemporalVals(l, r)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Lt(lv, rv), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: e.lessThan(l, r), Type: schema.TypeBool}
 	case ir.BinLte:
-		lv, rv := alignTemporalVals(l, r)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Lte(lv, rv), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Not(e.lessThan(r, l)), Type: schema.TypeBool}
 	case ir.BinGt:
-		lv, rv := alignTemporalVals(l, r)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gt(lv, rv), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: e.lessThan(r, l), Type: schema.TypeBool}
 	case ir.BinGte:
-		lv, rv := alignTemporalVals(l, r)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gte(lv, rv), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Not(e.lessThan(l, r)), Type: schema.TypeBool}
 
 	case ir.BinAdd:
 		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Add(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
@@ -2079,17 +2019,18 @@ func (e *encoder) bindOutputVars(prefix string, rel *SymRel) []string {
 
 func (e *encoder) bindVal(prefix string, v SymVal) SymVal {
 	return SymVal{
-		IsNull:        e.sc.Bind(prefix+"n", v.IsNull),
-		Val:           e.sc.Bind(prefix+"v", v.Val),
-		Type:          v.Type,
-		BitWidth:      v.BitWidth,
-		Precision:     v.Precision,
-		Scale:         v.Scale,
-		HasFixedScale: v.HasFixedScale,
-		ScaledInt:     v.ScaledInt,
-		Collation:     v.Collation,
-		CaseSensitive: v.CaseSensitive,
-		ExplicitCase:  v.ExplicitCase,
+		IsNull:          e.sc.Bind(prefix+"n", v.IsNull),
+		Val:             e.sc.Bind(prefix+"v", v.Val),
+		Type:            v.Type,
+		BitWidth:        v.BitWidth,
+		Precision:       v.Precision,
+		Scale:           v.Scale,
+		HasFixedScale:   v.HasFixedScale,
+		ScaledInt:       v.ScaledInt,
+		Collation:       v.Collation,
+		CaseSensitive:   v.CaseSensitive,
+		ExplicitCase:    v.ExplicitCase,
+		ExplicitCollate: v.ExplicitCollate,
 	}
 }
 
@@ -2111,12 +2052,13 @@ func (e *encoder) coerceType(v SymVal, target schema.DataType) SymVal {
 		return SymVal{IsNull: v.IsNull, Val: v.Val, Type: schema.TypeTimestamp}
 	default:
 		return SymVal{
-			IsNull:        v.IsNull,
-			Val:           v.Val,
-			Type:          target,
-			Collation:     v.Collation,
-			CaseSensitive: v.CaseSensitive,
-			ExplicitCase:  v.ExplicitCase,
+			IsNull:          v.IsNull,
+			Val:             v.Val,
+			Type:            target,
+			Collation:       v.Collation,
+			CaseSensitive:   v.CaseSensitive,
+			ExplicitCase:    v.ExplicitCase,
+			ExplicitCollate: v.ExplicitCollate,
 		}
 	}
 }
@@ -2148,18 +2090,19 @@ func iteSymVal(cond Term, a, b SymVal) SymVal {
 	cs := a.CaseSensitive
 	ec := a.ExplicitCase
 	coll := a.Collation
-	if !ec && b.ExplicitCase {
+	if !ec && b.ExplicitCase || !a.ExplicitCollate && b.ExplicitCollate {
 		cs = b.CaseSensitive
 		ec = b.ExplicitCase
 		coll = b.Collation
 	}
 	return SymVal{
-		IsNull:        Ite(cond, a.IsNull, b.IsNull),
-		Val:           Ite(cond, a.Val, b.Val),
-		Type:          tp,
-		Collation:     coll,
-		CaseSensitive: cs,
-		ExplicitCase:  ec,
+		IsNull:          Ite(cond, a.IsNull, b.IsNull),
+		Val:             Ite(cond, a.Val, b.Val),
+		Type:            tp,
+		Collation:       coll,
+		CaseSensitive:   cs,
+		ExplicitCase:    ec,
+		ExplicitCollate: a.ExplicitCollate || b.ExplicitCollate,
 	}
 }
 
@@ -2173,20 +2116,11 @@ func alignTemporalVals(l, r SymVal) (Term, Term) {
 	return l.Val, r.Val
 }
 
-func (e *encoder) effectiveCaseSensitive(a, b SymVal) bool {
-	if a.ExplicitCase {
-		return a.CaseSensitive
-	}
-	if b.ExplicitCase {
-		return b.CaseSensitive
-	}
-	return e.req.Dialect.CaseSensitiveStrings()
-}
-
 func (e *encoder) symValEqVal(a, b SymVal) Term {
 	if a.Type == schema.TypeString || b.Type == schema.TypeString {
-		if !e.effectiveCaseSensitive(a, b) {
-			return Eq(e.strCI(a.Val), e.strCI(b.Val))
+		c := e.collation(a, b)
+		if !c.identity {
+			return Eq(e.stringKey(c, a.Val), e.stringKey(c, b.Val))
 		}
 		return Eq(a.Val, b.Val)
 	}
@@ -2397,6 +2331,9 @@ func (e *encoder) evalFuncExpr(fn *ir.FuncExpr, row SymTuple) (SymVal, error) {
 }
 
 func (e *encoder) applyFuncExprVals(fn *ir.FuncExpr, args []SymVal) SymVal {
+	if v, ok := e.textFunction(fn, args); ok {
+		return v
+	}
 	retType := fn.Type
 	if retType == schema.TypeUnknown {
 		retType = schema.TypeString

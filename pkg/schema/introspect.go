@@ -3,8 +3,8 @@ package schema
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -37,17 +37,23 @@ func IntrospectDB(ctx context.Context, d dialect.Dialect, dsn, schemaName string
 
 // IntrospectSQLDB extracts a normalized Schema from an existing *sql.DB connection.
 func IntrospectSQLDB(ctx context.Context, db *sql.DB, d dialect.Dialect, schemaName string) (*Schema, []string, error) {
-	switch d {
-	case dialect.Postgres:
-		return introspectPostgres(ctx, db, schemaName)
-	case dialect.MySQL:
-		return introspectMySQL(ctx, db, schemaName)
-	default:
+	if !d.Valid() {
 		return nil, nil, fmt.Errorf("unsupported dialect %q", d)
 	}
+	// Keep all catalog reads on one connection and transaction. MySQL's
+	// information_schema can still reflect concurrent DDL.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin schema introspection: %w", err)
+	}
+	defer tx.Rollback()
+	if d == dialect.Postgres {
+		return introspectPostgres(ctx, tx, schemaName)
+	}
+	return introspectMySQL(ctx, tx, schemaName)
 }
 
-func introspectPostgres(ctx context.Context, db *sql.DB, schemaName string) (*Schema, []string, error) {
+func introspectPostgres(ctx context.Context, db *sql.Tx, schemaName string) (*Schema, []string, error) {
 	if schemaName == "" {
 		schemaName = "public"
 	}
@@ -60,7 +66,11 @@ func introspectPostgres(ctx context.Context, db *sql.DB, schemaName string) (*Sc
 			c.relname AS table_name,
 			a.attname AS column_name,
 			pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type,
-			NOT a.attnotnull AS is_nullable,
+			NOT a.attnotnull OR EXISTS (
+				SELECT 1 FROM pg_catalog.pg_constraint nn
+				WHERE nn.conrelid = c.oid AND nn.contype = 'n'
+				  AND a.attnum = ANY(nn.conkey) AND NOT (nn.convalidated AND nn.conenforced)
+			) AS is_nullable,
 			COALESCE(coll.collname, '') AS collation_name,
 			a.attidentity::text AS identity_kind,
 			COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') AS default_expr
@@ -126,16 +136,18 @@ func introspectPostgres(ctx context.Context, db *sql.DB, schemaName string) (*Sc
 			con.contype::text,
 			c.relname AS table_name,
 			COALESCE(rc.relname, '') AS ref_table,
+			COALESCE(rc.relnamespace = n.oid, false) AS local_ref,
+			con.convalidated AND con.conenforced AND NOT con.conperiod AS usable,
 			COALESCE((
-				SELECT string_agg(a.attname, ',' ORDER BY k.ord)
+				SELECT json_agg(a.attname ORDER BY k.ord)
 				FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
 				JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
-			), '') AS cols,
+			), '[]') AS cols,
 			COALESCE((
-				SELECT string_agg(a.attname, ',' ORDER BY k.ord)
+				SELECT json_agg(a.attname ORDER BY k.ord)
 				FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
 				JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
-			), '') AS ref_cols,
+			), '[]') AS ref_cols,
 			pg_catalog.pg_get_constraintdef(con.oid) AS condef,
 			COALESCE(i.indnullsnotdistinct, false) AS nulls_not_distinct
 		FROM pg_catalog.pg_constraint con
@@ -144,8 +156,7 @@ func introspectPostgres(ctx context.Context, db *sql.DB, schemaName string) (*Sc
 		LEFT JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid
 		LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = con.conindid
 		WHERE n.nspname = $1
-		  AND con.convalidated
-		  AND con.contype IN ('p', 'u', 'f', 'c')
+		  AND con.contype IN ('p', 'u', 'f', 'c', 'n')
 		ORDER BY c.relname, con.conname
 	`, schemaName)
 	if err != nil {
@@ -154,17 +165,29 @@ func introspectPostgres(ctx context.Context, db *sql.DB, schemaName string) (*Sc
 	defer conRows.Close()
 
 	for conRows.Next() {
-		var name, contype, tblName, refTable, colsCSV, refColsCSV, condef string
-		var nullsNotDistinct bool
-		if err := conRows.Scan(&name, &contype, &tblName, &refTable, &colsCSV, &refColsCSV, &condef, &nullsNotDistinct); err != nil {
+		var name, contype, tblName, refTable, condef string
+		var colsJSON, refColsJSON []byte
+		var localRef, usable, nullsNotDistinct bool
+		if err := conRows.Scan(&name, &contype, &tblName, &refTable, &localRef, &usable, &colsJSON, &refColsJSON, &condef, &nullsNotDistinct); err != nil {
 			return nil, nil, fmt.Errorf("scan pg_constraint: %w", err)
 		}
 		if _, ok := tblIndex[tblName]; !ok {
 			continue
 		}
-		cols := splitCSV(colsCSV)
-		refCols := splitCSV(refColsCSV)
+		if !usable {
+			warnings = append(warnings, fmt.Sprintf("skipped NOT VALID, NOT ENFORCED or temporal constraint %q on %s", name, tblName))
+			continue
+		}
+		var cols, refCols []string
+		if err := json.Unmarshal(colsJSON, &cols); err != nil {
+			return nil, warnings, fmt.Errorf("decode columns of %q: %w", name, err)
+		}
+		if err := json.Unmarshal(refColsJSON, &refCols); err != nil {
+			return nil, warnings, fmt.Errorf("decode referenced columns of %q: %w", name, err)
+		}
 		switch contype {
+		case "n":
+			s.Constraints = append(s.Constraints, Constraint{Kind: ConstraintNotNull, Name: name, Table: tblName, Columns: cols})
 		case "p":
 			if len(cols) > 0 {
 				s.Constraints = append(s.Constraints, Constraint{
@@ -185,7 +208,9 @@ func introspectPostgres(ctx context.Context, db *sql.DB, schemaName string) (*Sc
 				})
 			}
 		case "f":
-			if _, ok := tblIndex[refTable]; ok && len(cols) > 0 && len(cols) == len(refCols) {
+			if _, ok := tblIndex[refTable]; !localRef || !ok {
+				warnings = append(warnings, fmt.Sprintf("skipped foreign key %q on %s referencing a table outside the schema", name, tblName))
+			} else {
 				s.Constraints = append(s.Constraints, Constraint{
 					Kind:       ConstraintForeignKey,
 					Name:       name,
@@ -218,40 +243,51 @@ func introspectPostgres(ctx context.Context, db *sql.DB, schemaName string) (*Sc
 			ic.relname AS index_name,
 			tc.relname AS table_name,
 			i.indnullsnotdistinct,
-			string_agg(a.attname, ',' ORDER BY k.ord) AS cols
+			json_agg(a.attname ORDER BY k.ord) AS cols,
+			i.indisvalid AND i.indisready AND i.indislive AND i.indpred IS NULL
+				AND i.indexprs IS NULL AND bool_and(op.opcdefault AND i.indcollation[k.ord-1] = a.attcollation) AS usable
 		FROM pg_catalog.pg_index i
 		JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
 		JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
 		JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace
 		JOIN unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) ON k.ord <= i.indnkeyatts
-		JOIN pg_catalog.pg_attribute a ON a.attrelid = tc.oid AND a.attnum = k.attnum
+		LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = tc.oid AND a.attnum = k.attnum
+		JOIN pg_catalog.pg_opclass op ON op.oid = i.indclass[k.ord-1]
 		WHERE n.nspname = $1
 		  AND i.indisunique
 		  AND NOT i.indisprimary
-		  AND i.indpred IS NULL
-		  AND i.indexprs IS NULL
-		  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = i.indexrelid)
-		GROUP BY ic.relname, tc.relname, i.indnullsnotdistinct
+		  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con
+		                  WHERE con.conindid = i.indexrelid AND con.contype IN ('p','u','x'))
+		GROUP BY ic.relname, tc.relname, i.indnullsnotdistinct, i.indisvalid, i.indisready,
+		         i.indislive, (i.indpred IS NULL), (i.indexprs IS NULL)
 		ORDER BY tc.relname, ic.relname
 	`, schemaName)
-	if err == nil {
-		defer idxRows.Close()
-		for idxRows.Next() {
-			var idxName, tblName, colsCSV string
-			var nullsNotDistinct bool
-			if err := idxRows.Scan(&idxName, &tblName, &nullsNotDistinct, &colsCSV); err == nil {
-				cols := splitCSV(colsCSV)
-				if _, ok := tblIndex[tblName]; ok && len(cols) > 0 {
-					s.Constraints = append(s.Constraints, Constraint{
-						Kind:             ConstraintUnique,
-						Name:             idxName,
-						Table:            tblName,
-						Columns:          cols,
-						NullsNotDistinct: nullsNotDistinct,
-					})
-				}
-			}
+	if err != nil {
+		return nil, warnings, fmt.Errorf("query pg_index: %w", err)
+	}
+	defer idxRows.Close()
+	for idxRows.Next() {
+		var con Constraint
+		var cols []byte
+		var usable bool
+		if err := idxRows.Scan(&con.Name, &con.Table, &con.NullsNotDistinct, &cols, &usable); err != nil {
+			return nil, warnings, fmt.Errorf("scan pg_index: %w", err)
 		}
+		if _, ok := tblIndex[con.Table]; !ok {
+			continue
+		}
+		if !usable {
+			warnings = append(warnings, fmt.Sprintf("skipped unsupported or invalid unique index %q on %s", con.Name, con.Table))
+			continue
+		}
+		if err := json.Unmarshal(cols, &con.Columns); err != nil {
+			return nil, warnings, fmt.Errorf("decode index %q: %w", con.Name, err)
+		}
+		con.Kind = ConstraintUnique
+		s.Constraints = append(s.Constraints, con)
+	}
+	if err := idxRows.Err(); err != nil {
+		return nil, warnings, fmt.Errorf("read pg_index: %w", err)
 	}
 
 	if err := s.Normalize(); err != nil {
@@ -260,9 +296,12 @@ func introspectPostgres(ctx context.Context, db *sql.DB, schemaName string) (*Sc
 	return s, warnings, nil
 }
 
-func introspectMySQL(ctx context.Context, db *sql.DB, schemaName string) (*Schema, []string, error) {
+func introspectMySQL(ctx context.Context, db *sql.Tx, schemaName string) (*Schema, []string, error) {
 	if schemaName == "" {
-		if err := db.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&schemaName); err != nil || schemaName == "" {
+		if err := db.QueryRowContext(ctx, "SELECT COALESCE(DATABASE(), '')").Scan(&schemaName); err != nil {
+			return nil, nil, fmt.Errorf("query active MySQL database: %w", err)
+		}
+		if schemaName == "" {
 			return nil, nil, fmt.Errorf("could not determine active MySQL database (pass --db-schema)")
 		}
 	}
@@ -329,136 +368,101 @@ func introspectMySQL(ctx context.Context, db *sql.DB, schemaName string) (*Schem
 		return nil, nil, err
 	}
 
-	// 2. PK, UNIQUE, and FK constraints from KEY_COLUMN_USAGE + TABLE_CONSTRAINTS.
-	type conKey struct {
-		table string
-		name  string
-	}
-	type conAccum struct {
-		kind     string
-		refTable string
-		cols     []string
-		refCols  []string
-	}
-	acc := make(map[conKey]*conAccum)
-	var accOrder []conKey
-
+	// KEY_COLUMN_USAGE omits functional key parts. Read every unique key part
+	// from STATISTICS and reject the entire key if any part isn't a plain column.
 	kcuRows, err := db.QueryContext(ctx, `
-		SELECT
-			tc.TABLE_NAME,
-			tc.CONSTRAINT_NAME,
-			tc.CONSTRAINT_TYPE,
-			kcu.COLUMN_NAME,
-			COALESCE(kcu.REFERENCED_TABLE_NAME, ''),
-			COALESCE(kcu.REFERENCED_COLUMN_NAME, '')
-		FROM information_schema.TABLE_CONSTRAINTS tc
-		JOIN information_schema.KEY_COLUMN_USAGE kcu
-		  ON tc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA
-		 AND tc.TABLE_NAME = kcu.TABLE_NAME
-		 AND tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
-		WHERE tc.CONSTRAINT_SCHEMA = ?
-		  AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
-		ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
-	`, schemaName)
+		SELECT TABLE_NAME, INDEX_NAME AS key_name, SEQ_IN_INDEX AS pos,
+		       IF(INDEX_NAME = 'PRIMARY', 'primary_key', 'unique') AS kind,
+		       COALESCE(COLUMN_NAME, ''), COLUMN_NAME IS NOT NULL AND SUB_PART IS NULL,
+		       '', ''
+		FROM information_schema.STATISTICS
+		WHERE TABLE_SCHEMA = ? AND NON_UNIQUE = 0
+		UNION ALL
+		SELECT TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION, 'foreign_key',
+		       COLUMN_NAME, REFERENCED_TABLE_SCHEMA = TABLE_SCHEMA,
+		       REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+		FROM information_schema.KEY_COLUMN_USAGE
+		WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL
+		ORDER BY TABLE_NAME, key_name, kind, pos
+	`, schemaName, schemaName)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query MySQL key constraints: %w", err)
 	}
 	defer kcuRows.Close()
 
+	var key Constraint
+	var skipped bool
+	finishKey := func() {
+		if key.Table == "" {
+			return
+		}
+		if _, ok := tblIndex[key.Table]; !ok {
+			return
+		}
+		if _, ok := tblIndex[key.RefTable]; key.Kind == ConstraintForeignKey && (!ok || skipped) {
+			warnings = append(warnings, fmt.Sprintf("skipped foreign key %q on %s referencing a table outside the schema", key.Name, key.Table))
+		} else if skipped {
+			warnings = append(warnings, fmt.Sprintf("skipped expression or prefix key %q on %s", key.Name, key.Table))
+		} else {
+			s.Constraints = append(s.Constraints, key)
+		}
+	}
 	for kcuRows.Next() {
-		var tblName, conName, conType, colName, refTbl, refCol string
-		if err := kcuRows.Scan(&tblName, &conName, &conType, &colName, &refTbl, &refCol); err != nil {
+		var part Constraint
+		var pos int
+		var colName, refCol string
+		var usable bool
+		if err := kcuRows.Scan(&part.Table, &part.Name, &pos, &part.Kind, &colName, &usable, &part.RefTable, &refCol); err != nil {
 			return nil, nil, fmt.Errorf("scan MySQL constraint: %w", err)
 		}
-		if _, ok := tblIndex[tblName]; !ok {
-			continue
+		if part.Table != key.Table || part.Name != key.Name || part.Kind != key.Kind {
+			finishKey()
+			key, skipped = part, false
 		}
-		k := conKey{table: tblName, name: conName}
-		a, exists := acc[k]
-		if !exists {
-			a = &conAccum{kind: conType, refTable: refTbl}
-			acc[k] = a
-			accOrder = append(accOrder, k)
-		}
-		a.cols = append(a.cols, colName)
+		skipped = skipped || !usable || pos != len(key.Columns)+1
+		key.Columns = append(key.Columns, colName)
 		if refCol != "" {
-			a.refCols = append(a.refCols, refCol)
+			key.RefColumns = append(key.RefColumns, refCol)
 		}
 	}
 	if err := kcuRows.Err(); err != nil {
 		return nil, nil, err
 	}
-
-	sort.Slice(accOrder, func(i, j int) bool {
-		if accOrder[i].table != accOrder[j].table {
-			return accOrder[i].table < accOrder[j].table
-		}
-		return accOrder[i].name < accOrder[j].name
-	})
-	for _, k := range accOrder {
-		a := acc[k]
-		switch a.kind {
-		case "PRIMARY KEY":
-			s.Constraints = append(s.Constraints, Constraint{
-				Kind:    ConstraintPrimaryKey,
-				Name:    k.name,
-				Table:   k.table,
-				Columns: a.cols,
-			})
-		case "UNIQUE":
-			s.Constraints = append(s.Constraints, Constraint{
-				Kind:    ConstraintUnique,
-				Name:    k.name,
-				Table:   k.table,
-				Columns: a.cols,
-			})
-		case "FOREIGN KEY":
-			if _, ok := tblIndex[a.refTable]; ok && len(a.cols) == len(a.refCols) && len(a.cols) > 0 {
-				s.Constraints = append(s.Constraints, Constraint{
-					Kind:       ConstraintForeignKey,
-					Name:       k.name,
-					Table:      k.table,
-					Columns:    a.cols,
-					RefTable:   a.refTable,
-					RefColumns: a.refCols,
-				})
-			}
-		}
-	}
+	finishKey()
 
 	// 3. CHECK constraints (MySQL 8.0.16+).
 	chkRows, err := db.QueryContext(ctx, `
-		SELECT tc.TABLE_NAME, tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE
+		SELECT tc.TABLE_NAME, tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE, tc.ENFORCED
 		FROM information_schema.TABLE_CONSTRAINTS tc
 		JOIN information_schema.CHECK_CONSTRAINTS cc
 		  ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
 		 AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
 		WHERE tc.CONSTRAINT_SCHEMA = ?
 		  AND tc.CONSTRAINT_TYPE = 'CHECK'
-		  AND tc.ENFORCED = 'YES'
 		ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME
 	`, schemaName)
-	if err == nil {
-		defer chkRows.Close()
-		for chkRows.Next() {
-			var tblName, conName, clause string
-			if err := chkRows.Scan(&tblName, &conName, &clause); err != nil {
-				continue
-			}
-			if _, ok := tblIndex[tblName]; !ok {
-				continue
-			}
-			if ce, ok := parseMySQLCheckDef(clause); ok {
-				s.Constraints = append(s.Constraints, Constraint{
-					Kind:  ConstraintCheck,
-					Name:  conName,
-					Table: tblName,
-					Check: ce,
-				})
-			} else {
-				warnings = append(warnings, fmt.Sprintf("skipped unsupported MySQL CHECK constraint %q on %s: %s", conName, tblName, clause))
-			}
+	if err != nil {
+		return nil, warnings, fmt.Errorf("query MySQL CHECK constraints: %w", err)
+	}
+	defer chkRows.Close()
+	for chkRows.Next() {
+		var tblName, conName, clause, enforced string
+		if err := chkRows.Scan(&tblName, &conName, &clause, &enforced); err != nil {
+			return nil, warnings, fmt.Errorf("scan MySQL CHECK: %w", err)
 		}
+		if _, ok := tblIndex[tblName]; !ok {
+			continue
+		}
+		if enforced != "YES" {
+			warnings = append(warnings, fmt.Sprintf("skipped NOT ENFORCED CHECK %q on %s", conName, tblName))
+		} else if ce, ok := parseMySQLCheckDef(clause); ok {
+			s.Constraints = append(s.Constraints, Constraint{Kind: ConstraintCheck, Name: conName, Table: tblName, Check: ce})
+		} else {
+			warnings = append(warnings, fmt.Sprintf("skipped unsupported MySQL CHECK constraint %q on %s: %s", conName, tblName, clause))
+		}
+	}
+	if err := chkRows.Err(); err != nil {
+		return nil, warnings, fmt.Errorf("read MySQL CHECK constraints: %w", err)
 	}
 
 	if err := s.Normalize(); err != nil {
@@ -498,18 +502,4 @@ func parseMySQLCheckDef(clause string) (*CheckExpr, bool) {
 		return nil, false
 	}
 	return lowerMySQLCheckExpr(sel.Where)
-}
-
-func splitCSV(s string) []string {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	parts := strings.Split(s, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if t := strings.TrimSpace(p); t != "" {
-			out = append(out, t)
-		}
-	}
-	return out
 }

@@ -36,6 +36,7 @@ type DMLRequest struct {
 // CheckDML never executes SQL. Only generated SELECTs and the pre-state
 // constraints are passed to the relational checker.
 func CheckDML(ctx context.Context, req DMLRequest) (res Result) {
+	defer func() { res.assess("dml_state") }()
 	start := time.Now()
 	defer func() { res.TotalElapsedMS = time.Since(start).Milliseconds() }()
 	if req.Dialect == "" {
@@ -47,8 +48,8 @@ func CheckDML(ctx context.Context, req DMLRequest) (res Result) {
 	unsupported := func(id, msg string) Result {
 		return translationFailure(req.Dialect, req.MaxBound, id, "UNSUPPORTED_DML", frontend.CategoryUnsupported, msg)
 	}
-	if req.Dialect != dialect.Postgres {
-		return unsupported("pair", "DML state verification supports PostgreSQL only")
+	if !req.Dialect.Valid() {
+		return unsupported("pair", "DML state verification supports PostgreSQL and MySQL only")
 	}
 	if req.ValidateDSN != "" || req.LiveValidator != nil {
 		return unsupported("pair", "live validation is not supported for DML state verification")
@@ -64,7 +65,7 @@ func CheckDML(ctx context.Context, req DMLRequest) (res Result) {
 		if len(warnings) != 0 {
 			return unsupported("schema", warnings[0])
 		}
-		if err := checkDMLDDL(req.DDL); err != nil {
+		if err := checkDMLDDL(req.Dialect, req.DDL); err != nil {
 			return unsupported("schema", err.Error())
 		}
 	} else {
@@ -83,23 +84,27 @@ func CheckDML(ctx context.Context, req DMLRequest) (res Result) {
 	var queries [2]string
 	for i, sql := range []string{req.Q1, req.Q2} {
 		id := fmt.Sprintf("q%d", i+1)
-		stmt, err := parseStatement(sql)
+		name, render, err := parseDML(req.Dialect, sql)
 		if err != nil {
 			return translationFailure(req.Dialect, req.MaxBound, id, frontend.CodeSyntaxError, frontend.CategorySyntax, err.Error())
 		}
-		relation := dmlRelation(stmt)
-		if !simpleRelation(relation) {
+		if render == nil {
 			return unsupported(id, "expected an unqualified single-table UPDATE, DELETE or INSERT")
 		}
-		if i > 0 && target != relation.Relname {
+		if i > 0 && target != name {
 			return unsupported("pair", "both statements must modify the same table")
 		}
-		target = relation.Relname
+		target = name
 		t, ok := s.TableByName(target)
 		if !ok {
 			return translationFailure(req.Dialect, req.MaxBound, id, frontend.CodeUnknownTable, frontend.CategorySchema, "unknown target table "+target)
 		}
-		queries[i], err = postStateSQL(stmt, relation, t, s)
+		for _, c := range s.Constraints {
+			if c.Kind == schema.ConstraintForeignKey && (strings.EqualFold(c.Table, t.Name) || strings.EqualFold(c.RefTable, t.Name)) {
+				return unsupported(id, "foreign keys on the target table are unsupported")
+			}
+		}
+		queries[i], err = render(t, s)
 		if err != nil {
 			return unsupported(id, err.Error())
 		}
@@ -120,7 +125,10 @@ func CheckDML(ctx context.Context, req DMLRequest) (res Result) {
 
 // The general schema reader intentionally discards some DDL. In particular a
 // stored generated column could change even though it isn't a SET target.
-func checkDMLDDL(ddl string) error {
+func checkDMLDDL(d dialect.Dialect, ddl string) error {
+	if d == dialect.MySQL {
+		return checkMySQLStateDDL(ddl)
+	}
 	tree, err := pg.Parse(ddl, pg.ParseDefault)
 	if err != nil {
 		return err
@@ -152,14 +160,29 @@ func checkDMLDDL(ddl string) error {
 	return nil
 }
 
-func dmlRelation(stmt *pg.Node) *pg.RangeVar {
+type stateRenderer func(*schema.Table, *schema.Schema) (string, error)
+
+func parseDML(d dialect.Dialect, sql string) (string, stateRenderer, error) {
+	if d == dialect.MySQL {
+		return parseMySQLDML(sql)
+	}
+	stmt, err := parseStatement(sql)
+	if err != nil {
+		return "", nil, err
+	}
+	relation := stmt.GetInsertStmt().GetRelation()
 	if u := stmt.GetUpdateStmt(); u != nil {
-		return u.Relation
+		relation = u.Relation
 	}
 	if d := stmt.GetDeleteStmt(); d != nil {
-		return d.Relation
+		relation = d.Relation
 	}
-	return stmt.GetInsertStmt().GetRelation()
+	if !simpleRelation(relation) {
+		return "", nil, nil
+	}
+	return relation.Relname, func(t *schema.Table, s *schema.Schema) (string, error) {
+		return postStateSQL(stmt, relation, t, s)
+	}, nil
 }
 
 func postStateSQL(stmt *pg.Node, relation *pg.RangeVar, t *schema.Table, s *schema.Schema) (string, error) {
@@ -173,11 +196,6 @@ func postStateSQL(stmt *pg.Node, relation *pg.RangeVar, t *schema.Table, s *sche
 	for _, c := range t.Columns {
 		col := pg.MakeColumnRefNode([]*pg.Node{pg.MakeStrNode(c.Name)}, -1)
 		base.TargetList = append(base.TargetList, pg.MakeResTargetNodeWithNameAndVal(c.Name, col, -1))
-	}
-	for _, c := range s.Constraints {
-		if c.Kind == schema.ConstraintForeignKey && (strings.EqualFold(c.Table, t.Name) || strings.EqualFold(c.RefTable, t.Name)) {
-			return "", fmt.Errorf("foreign keys on the target table are unsupported")
-		}
 	}
 	switch {
 	case stmt.GetUpdateStmt() != nil:

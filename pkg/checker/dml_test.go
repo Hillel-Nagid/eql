@@ -89,7 +89,7 @@ func TestDMLValidation(t *testing.T) {
 	for _, req := range []DMLRequest{
 		{DDL: dmlDDL, Q1: q, Q2: q, LiveValidator: alwaysSpuriousValidator{}},
 		{DDL: dmlDDL, Q1: q, Q2: q, ValidateDSN: "never-connect"},
-		{DDL: dmlDDL, Q1: q, Q2: q, Dialect: dialect.MySQL},
+		{DDL: dmlDDL, Q1: q, Q2: "DELETE FROM t LIMIT 1", Dialect: dialect.MySQL},
 		{DDL: dmlDDL, Q1: q, Q2: "DELETE FROM sink"},
 	} {
 		if r := CheckDML(context.Background(), req); r.Verdict != VerdictUnsupported {
@@ -110,5 +110,21 @@ func TestDMLValidation(t *testing.T) {
 	r := CheckDML(context.Background(), DMLRequest{Schema: s, Q1: q, Q2: q, StaticOnly: true})
 	if r.Verdict != VerdictEquivalent || len(s.Constraints) > 0 {
 		t.Fatalf("expected an unchanged schema and a canonical same-state result: %+v, %+v", s, r)
+	}
+}
+
+func TestMySQLState(t *testing.T) {
+	for _, tc := range []struct {
+		a, b      string
+		different bool
+	}{
+		{"UPDATE t SET x=1 WHERE x>1", "UPDATE t SET x=1 WHERE 1<x", false},
+		{"DELETE FROM t WHERE x=1", "DELETE FROM t WHERE x<>1", true},
+		{"INSERT INTO t(x,y) VALUES (1,2)", "INSERT INTO t(y,x) VALUES (2,1)", false},
+	} {
+		r := CheckDML(t.Context(), DMLRequest{Dialect: dialect.MySQL, DDL: "CREATE TABLE t(x INT, y INT)", Q1: tc.a, Q2: tc.b})
+		if r.Scope != "dml_state" || r.Verdict != VerdictNotEquivalent && r.Verdict != VerdictEquivalent && r.Verdict != VerdictEquivalentBounded || (r.Verdict == VerdictNotEquivalent) != tc.different {
+			t.Fatalf("%s: %+v", tc.a, r)
+		}
 	}
 }

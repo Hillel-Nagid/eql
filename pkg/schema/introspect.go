@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -491,7 +492,18 @@ func parsePGCheckDef(condef string) (*CheckExpr, bool) {
 	return nil, false
 }
 
+var mysqlCatalogText = regexp.MustCompile(`(?i)_utf8mb4\\'([^'\\]*)\\'`)
+
 func parseMySQLCheckDef(clause string) (*CheckExpr, bool) {
+	// MySQL 8.0 escapes the delimiters of charset-prefixed literals in
+	// CHECK_CLAUSE. Only undo this for simple, unambiguous literal bodies.
+	if strings.Contains(clause, `\'`) {
+		rest := mysqlCatalogText.ReplaceAllString(clause, "")
+		if strings.ContainsAny(rest, `'\`) {
+			return nil, false
+		}
+		clause = mysqlCatalogText.ReplaceAllString(clause, "'$1'")
+	}
 	p := parser.New()
 	stmts, _, err := p.Parse("SELECT 1 FROM _t WHERE "+clause, "", "")
 	if err != nil || len(stmts) == 0 {

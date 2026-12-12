@@ -214,6 +214,17 @@ func (s *ddlState) dropKey(table, name string, kind ConstraintKind, cascade bool
 		return
 	}
 	drop := *k
+	// Dropping a primary key does not drop the NOT NULL attributes it
+	// installed. Keep them unless a subsequent migration drops them too.
+	if drop.Kind == ConstraintPrimaryKey {
+		for _, name := range drop.Columns {
+			if !slices.ContainsFunc(s.keys, func(key ddlConstraint) bool {
+				return key.Table == drop.Table && key.Kind == ConstraintNotNull && slices.Contains(key.Columns, name)
+			}) {
+				s.add(Constraint{Table: drop.Table, Kind: ConstraintNotNull, Columns: []string{name}})
+			}
+		}
+	}
 	if drop.Kind == ConstraintNotNull {
 		if t, ok := s.TableByName(table); ok {
 			if col, _, ok := t.ColumnByName(drop.Columns[0]); ok {

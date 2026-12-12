@@ -1024,17 +1024,26 @@ func lowerPGCheckExpr(n *pg_query.Node) (*CheckExpr, bool) {
 					return &CheckExpr{Op: flipCheckOp(op), Column: rCol, Literal: lit}, true
 				}
 			}
-		case pg_query.A_Expr_Kind_AEXPR_IN:
+		case pg_query.A_Expr_Kind_AEXPR_IN, pg_query.A_Expr_Kind_AEXPR_OP_ANY, pg_query.A_Expr_Kind_AEXPR_OP_ALL:
 			col, ok := pgColName(ae.GetLexpr())
 			if !ok {
 				return nil, false
 			}
-			lst := ae.GetRexpr().GetList()
-			if lst == nil {
+			items := ae.GetRexpr().GetList().GetItems()
+			if ae.GetKind() != pg_query.A_Expr_Kind_AEXPR_IN {
+				// pg_get_constraintdef rewrites IN to equality ANY and NOT IN to <> ALL.
+				op := strings.Join(pgStringNodes(ae.GetName()), "")
+				if ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_OP_ANY && op != "=" ||
+					ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_OP_ALL && op != "<>" {
+					return nil, false
+				}
+				items = ae.GetRexpr().GetAArrayExpr().GetElements()
+			}
+			if len(items) == 0 {
 				return nil, false
 			}
 			var lits []CheckLiteral
-			for _, item := range lst.GetItems() {
+			for _, item := range items {
 				lit, ok := pgCheckLit(item)
 				if !ok {
 					return nil, false
@@ -1102,6 +1111,19 @@ func pgColName(n *pg_query.Node) (string, bool) {
 
 func pgCheckLit(n *pg_query.Node) (*CheckLiteral, bool) {
 	if n == nil {
+		return nil, false
+	}
+	if cast := n.GetTypeCast(); cast != nil {
+		tn := cast.GetTypeName()
+		if len(tn.GetTypmods()) != 0 || len(tn.GetArrayBounds()) != 0 {
+			return nil, false
+		}
+		name := strings.Join(pgStringNodes(tn.GetNames()), ".")
+		lit, ok := pgCheckLit(cast.GetArg())
+		if ok && ((name == "text" || name == "pg_catalog.text") && lit.IsString ||
+			(name == "numeric" || name == "pg_catalog.numeric") && lit.IsInt) {
+			return lit, true
+		}
 		return nil, false
 	}
 	if ae := n.GetAExpr(); ae != nil && ae.GetLexpr() == nil {

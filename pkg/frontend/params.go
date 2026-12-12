@@ -462,9 +462,17 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 	}
 
 	var collectExpr func(ex ir.Expr)
+	var collectOutput func(ex ir.Expr)
 	var collectQuery func(q ir.Query)
 
 	collectExpr = func(ex ir.Expr) {
+		if ex != nil && ir.IsCollection(ex.ExprType()) {
+			arrayErr = fmt.Errorf("ordered collection results support projection and NULL tests only")
+			return
+		}
+		collectOutput(ex)
+	}
+	collectOutput = func(ex ir.Expr) {
 		if ex == nil {
 			return
 		}
@@ -487,7 +495,11 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 			collectExpr(n.Left)
 			collectExpr(n.Right)
 		case *ir.UnaryExpr:
-			collectExpr(n.Arg)
+			if n.Op == ir.UnaryIsNull || n.Op == ir.UnaryIsNotNull {
+				collectOutput(n.Arg)
+			} else {
+				collectExpr(n.Arg)
+			}
 		case *ir.CaseExpr:
 			for _, w := range n.Whens {
 				collectExpr(w.Cond)
@@ -540,6 +552,11 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 			}
 			collectExpr(n.Expr)
 		case *ir.InSubqueryExpr:
+			for _, attr := range n.Subquery.OutputAttrs() {
+				if ir.IsCollection(attr.Type) {
+					arrayErr = fmt.Errorf("IN with collection results is not supported")
+				}
+			}
 			for _, e := range n.Exprs {
 				collectExpr(e)
 			}
@@ -550,6 +567,10 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 			collectQuery(n.Subquery)
 		case *ir.AggExpr:
 			collectExpr(n.Arg)
+			collectExpr(n.Filter)
+			for _, key := range n.OrderBy {
+				collectExpr(key.Expr)
+			}
 		case *ir.ArrayAnyExpr:
 			if n.ElemType == schema.TypeUnknown && n.Elem != nil {
 				n.ElemType = n.Elem.ExprType()
@@ -598,7 +619,7 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 		case *ir.Project:
 			collectQuery(n.Input)
 			for _, it := range n.Items {
-				collectExpr(it.Expr)
+				collectOutput(it.Expr)
 			}
 		case *ir.Rename:
 			collectQuery(n.Input)
@@ -613,9 +634,15 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 			}
 			collectExpr(n.Having)
 			for _, it := range n.Items {
-				collectExpr(it.Expr)
+				collectOutput(it.Expr)
 			}
 		case *ir.SetOp:
+			for i, attr := range n.Left.OutputAttrs() {
+				r := n.Right.OutputAttrs()[i].Type
+				if (ir.IsCollection(attr.Type) || ir.IsCollection(r)) && attr.Type != r {
+					arrayErr = fmt.Errorf("incompatible collection results in set operation")
+				}
+			}
 			collectQuery(n.Left)
 			collectQuery(n.Right)
 		case *ir.With:
@@ -732,6 +759,10 @@ func applyParams(q ir.Query, info map[string]*ParameterInput) {
 			applyQuery(n.Subquery)
 		case *ir.AggExpr:
 			applyExpr(n.Arg)
+			applyExpr(n.Filter)
+			for _, key := range n.OrderBy {
+				applyExpr(key.Expr)
+			}
 		case *ir.FuncExpr:
 			for _, a := range n.Args {
 				applyExpr(a)

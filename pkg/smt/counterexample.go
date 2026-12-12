@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"eql/pkg/ir"
 	"eql/pkg/schema"
 )
 
@@ -140,6 +141,8 @@ func (e *encoder) decodeQueryOutput(vals map[string]ModelVal, rel *SymRel, bound
 		for c := range br.valVar {
 			if vals[br.nullVar[c]].BoolVal {
 				row[c] = nil
+			} else if ir.IsCollection(br.types[c]) {
+				row[c] = e.decodeCollection(vals, vals[br.valVar[c]].IntVal)
 			} else {
 				row[c] = e.decodeScalar(vals[br.valVar[c]], br.types[c])
 			}

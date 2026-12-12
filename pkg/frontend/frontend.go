@@ -106,6 +106,18 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 		return pa
 	}
 
+	for i, a := range pa.Q1.IR.OutputAttrs() {
+		b := pa.Q2.IR.OutputAttrs()[i]
+		if (ir.IsCollection(a.Type) || ir.IsCollection(b.Type)) && a.Type != b.Type {
+			pa.Issues = append(pa.Issues, Issue{
+				Code: CodeUnsupportedExpr, Severity: SeverityBlocking, Category: CategoryUnsupported,
+				Query: "pair", Feature: "COLLECTION",
+				Message: fmt.Sprintf("cannot compare unlike collection result types %s and %s", a.Type, b.Type),
+			})
+			return pa
+		}
+	}
+
 	// 2. Bag vs List semantics & asymmetric ORDER BY detection.
 	ord1, ord2 := pa.Q1.Profile.HasOrderBy, pa.Q2.Profile.HasOrderBy
 	lim1, lim2 := pa.Q1.Profile.HasLimit, pa.Q2.Profile.HasLimit

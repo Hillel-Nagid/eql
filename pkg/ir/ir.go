@@ -533,6 +533,8 @@ type AggExpr struct {
 	Star     bool
 	Distinct bool
 	Type     schema.DataType
+	OrderBy  []OrderKey
+	Filter   Expr // exclude rows, including for aggregates which retain NULLs
 }
 
 func (*AggExpr) isExpr()                 {}
@@ -907,6 +909,15 @@ func writeExpr(b *strings.Builder, e Expr) {
 			b.WriteString("*")
 		} else {
 			writeExpr(b, n.Arg)
+		}
+		for _, key := range n.OrderBy {
+			b.WriteString(",order=")
+			writeExpr(b, key.Expr)
+			fmt.Fprintf(b, ":%v:%v", key.Desc, key.NullsFirst)
+		}
+		if n.Filter != nil {
+			b.WriteString(",filter=")
+			writeExpr(b, n.Filter)
 		}
 		b.WriteString(")")
 	}

@@ -1806,6 +1806,16 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 		}
 		wf, arg, resType, offset, fallback = w.Func, w.Arg, w.Type, w.Offset, w.Default
 		l.issues = append(l.issues, windowTiesIssue(l.queryID, fn))
+	case "JSON_ARRAYAGG":
+		if len(n.Args) != 1 || n.Distinct {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "expected a single JSON_ARRAYAGG argument", "")
+			return nil
+		}
+		wf, resType = ir.WindowFunc(ir.AggJSON), ir.TypeJSON
+		arg = l.lowerExpr(n.Args[0], sc, false)
+		if arg == nil {
+			return nil
+		}
 	case "ROW_NUMBER":
 		wf = ir.WinRowNumber
 		resType = schema.TypeInt
@@ -1901,6 +1911,10 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 	}
 
 	var frame *ir.WindowFrame
+	if ir.IsCollection(resType) && (!validCollectionOrder(orderBy) || arg.ExprType() == schema.TypeUnknown) {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "JSON_ARRAYAGG requires a typed argument and numeric or temporal ORDER BY in OVER", "")
+		return nil
+	}
 	if frameClause != nil {
 		if frameClause.Type == ast.Groups {
 			l.addBlocking(CodeWindowFunction, CategoryUnsupported, "GROUPS FRAME",

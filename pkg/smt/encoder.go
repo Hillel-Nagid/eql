@@ -173,10 +173,15 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 		}
 	}
 	evalVars = append(evalVars, enc.parameterVars()...)
-	q1Vars := enc.bindOutputVars("q1", r1)
-	q2Vars := enc.bindOutputVars("q2", r2)
-	evalVars = append(evalVars, q1Vars...)
-	evalVars = append(evalVars, q2Vars...)
+	enc.q1OutSym = enc.bindOutputVars("q1", r1.Rows, &evalVars)
+	enc.q2OutSym = enc.bindOutputVars("q2", r2.Rows, &evalVars)
+	for i := range enc.collections {
+		list := &enc.collections[i]
+		list.bound = enc.bindOutputVars(fmt.Sprintf("seq%d", i), list.rows, &evalVars)
+	}
+	if enc.tieVar != "" {
+		evalVars = append(evalVars, enc.tieVar)
+	}
 	if enc.q1ErrVar != "" {
 		evalVars = append(evalVars, enc.q1ErrVar)
 	}
@@ -190,6 +195,25 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 
 	scriptStr := enc.sc.Render(evalVars)
 	res := eng.Solver.Solve(ctx, scriptStr, req.Timeout)
+	if res.Status == StatusSat && enc.tieVar != "" && res.Values[enc.tieVar].BoolVal {
+		// An ordering tie with unequal payloads is not a counterexample.
+		// Try to find a deterministic witness before returning inconclusive.
+		enc.sc.Assert(Not(Var(enc.tieVar, SortBool)))
+		remaining := req.Timeout
+		if remaining > 0 {
+			remaining -= res.Elapsed
+			if remaining <= 0 {
+				return VerifyOutcome{Bound: req.Bound, Status: StatusTimeout, Elapsed: res.Elapsed}
+			}
+		}
+		again := eng.Solver.Solve(ctx, enc.sc.Render(evalVars), remaining)
+		again.Elapsed += res.Elapsed
+		res = again
+		if res.Status == StatusUnsat {
+			res.Status = StatusUnknown
+			res.ErrMsg = "aggregate ORDER BY can tie on different values; add a unique tie-breaker"
+		}
+	}
 
 	out := VerifyOutcome{
 		Bound:        req.Bound,
@@ -241,6 +265,10 @@ type encoder struct {
 	paramOrder []string
 	arrays     map[string]*SymArray
 	arrayOrder []string
+
+	collections []orderedCollection
+	ties        []Term
+	tieVar      string
 
 	q1OutSym []boundRow
 	q2OutSym []boundRow
@@ -403,7 +431,14 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 		e.rewriteLimitErrorVar = invalid.Raw
 		eqFormula = And(Not(invalid), eqFormula)
 	}
-	e.sc.Assert(Not(eqFormula))
+	if len(e.ties) > 0 {
+		tie := e.sc.DeclareConst("ambiguous_aggregate_order", SortBool)
+		e.sc.Assert(Eq(tie, Or(e.ties...)))
+		e.tieVar = tie.Raw
+		e.sc.Assert(Or(tie, Not(eqFormula)))
+	} else {
+		e.sc.Assert(Not(eqFormula))
+	}
 	e.emitStringAxioms()
 
 	return r1, r2, nil
@@ -466,6 +501,10 @@ func (e *encoder) collectNeededTables() []string {
 			walk(n.Subquery)
 		case *ir.AggExpr:
 			walkExpr(n.Arg)
+			walkExpr(n.Filter)
+			for _, k := range n.OrderBy {
+				walkExpr(k.Expr)
+			}
 		case *ir.FuncExpr:
 			for _, a := range n.Args {
 				walkExpr(a)
@@ -1256,6 +1295,9 @@ func (e *encoder) evalGroup(agg *ir.Aggregate, rep SymTuple, rows []SymTuple, me
 }
 
 func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (SymVal, error) {
+	if ir.IsCollection(a.Type) {
+		return e.evalCollection(a, rows, member)
+	}
 	n := len(rows)
 	if a.Func == ir.AggCount && a.Star {
 		terms := make([]Term, n)
@@ -1485,11 +1527,7 @@ func (e *encoder) evalSort(s *ir.Sort) (*SymRel, error) {
 
 	// Precompute sort keys for every row, then run a comparator sorting network
 	// that moves active rows to the front in dialect-accurate key order (respecting NULLS FIRST/LAST).
-	type sortable struct {
-		row  SymTuple
-		keys []SymVal
-	}
-	items := make([]sortable, n)
+	keys := make([][]SymVal, n)
 	for i, r := range in.Rows {
 		ks := make([]SymVal, len(s.Keys))
 		for k, key := range s.Keys {
@@ -1499,32 +1537,25 @@ func (e *encoder) evalSort(s *ir.Sort) (*SymRel, error) {
 			}
 			ks[k] = e.bindVal("sk", v)
 		}
-		items[i] = sortable{row: r, keys: ks}
+		keys[i] = ks
 	}
+	rows := slices.Clone(in.Rows)
+	e.sortRows(rows, keys, s.Keys)
+	for i := range rows {
+		rows[i].why = derive("ORDER BY", rows[i].why)
+	}
+	return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
+}
 
+func (e *encoder) sortRows(rows []SymTuple, keys [][]SymVal, spec []ir.OrderKey) {
 	// Bubble/insertion comparator network: O(N^2) compare-swaps (tiny for bounded N).
-	for i := 0; i < n; i++ {
-		for j := i + 1; j < n; j++ {
-			swap := e.sc.Bind("swp", e.comesBefore(items[j].row.Del, items[j].keys, items[i].row.Del, items[i].keys, s.Keys))
-			newI := sortable{
-				row:  e.iteTuple(swap, items[j].row, items[i].row),
-				keys: e.iteVals(swap, items[j].keys, items[i].keys),
-			}
-			newJ := sortable{
-				row:  e.iteTuple(swap, items[i].row, items[j].row),
-				keys: e.iteVals(swap, items[i].keys, items[j].keys),
-			}
-			items[i] = newI
-			items[j] = newJ
+	for i := range rows {
+		for j := i + 1; j < len(rows); j++ {
+			swap := e.sc.Bind("swp", e.comesBefore(rows[j].Del, keys[j], rows[i].Del, keys[i], spec))
+			rows[i], rows[j] = e.iteTuple(swap, rows[j], rows[i]), e.iteTuple(swap, rows[i], rows[j])
+			keys[i], keys[j] = e.iteVals(swap, keys[j], keys[i]), e.iteVals(swap, keys[i], keys[j])
 		}
 	}
-
-	outRows := make([]SymTuple, n)
-	for i := 0; i < n; i++ {
-		outRows[i] = items[i].row
-		outRows[i].why = derive("ORDER BY", items[i].row.why)
-	}
-	return &SymRel{Attrs: in.Attrs, Rows: outRows}, nil
 }
 
 // comesBefore returns true iff row A strictly precedes row B under OrderKeys
@@ -2085,13 +2116,12 @@ func (e *encoder) rowMultiplicityStrict(target SymTuple, rows []SymTuple) Term {
 	return e.sc.Bind("muls", Add(terms...))
 }
 
-func (e *encoder) bindOutputVars(prefix string, rel *SymRel) []string {
-	var vars []string
-	bound := make([]boundRow, len(rel.Rows))
-	for i, r := range rel.Rows {
+func (e *encoder) bindOutputVars(prefix string, rows []SymTuple, vars *[]string) []boundRow {
+	bound := make([]boundRow, len(rows))
+	for i, r := range rows {
 		dv := e.sc.DeclareConst(fmt.Sprintf("out_%s_del_%d", prefix, i), SortBool)
 		e.sc.Assert(Eq(dv, r.Del))
-		vars = append(vars, dv.Raw)
+		*vars = append(*vars, dv.Raw)
 
 		br := boundRow{
 			delVar:  dv.Raw,
@@ -2104,19 +2134,14 @@ func (e *encoder) bindOutputVars(prefix string, rel *SymRel) []string {
 			e.sc.Assert(Eq(nv, col.IsNull))
 			vv := e.sc.DeclareConst(fmt.Sprintf("out_%s_val_%d_%d", prefix, i, c), col.Val.Sort)
 			e.sc.Assert(Eq(vv, col.Val))
-			vars = append(vars, nv.Raw, vv.Raw)
+			*vars = append(*vars, nv.Raw, vv.Raw)
 			br.nullVar[c] = nv.Raw
 			br.valVar[c] = vv.Raw
 			br.types[c] = col.Type
 		}
 		bound[i] = br
 	}
-	if prefix == "q1" {
-		e.q1OutSym = bound
-	} else {
-		e.q2OutSym = bound
-	}
-	return vars
+	return bound
 }
 
 func (e *encoder) bindVal(prefix string, v SymVal) SymVal {

@@ -1307,6 +1307,18 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 	if fc := n.GetFuncCall(); fc != nil {
 		return l.lowerPGFuncCall(fc, sc, allowAgg)
 	}
+	if ja := n.GetJsonArrayAgg(); ja != nil {
+		c := ja.GetConstructor()
+		if c.GetOutput() != nil || c.GetOver() != nil || ja.GetAbsentOnNull() ||
+			ja.GetArg().GetFormat().GetFormatType() == pg_query.JsonFormatType_JS_FORMAT_JSON {
+			l.addBlocking(CodeUnsupportedAggregate, CategoryUnsupported, "JSON_ARRAYAGG",
+				"only ordered JSON_ARRAYAGG with NULL ON NULL and default JSON format is supported", "")
+			return nil
+		}
+		return l.lowerPGCollection("JSON_AGG", &pg_query.FuncCall{
+			Args: []*pg_query.Node{ja.GetArg().GetRawExpr()}, AggFilter: c.GetAggFilter(), AggOrder: c.GetAggOrder(),
+		}, sc, allowAgg)
+	}
 
 	if sl := n.GetSubLink(); sl != nil {
 		return l.lowerPGSubLink(sl, sc, allowAgg)
@@ -1757,6 +1769,9 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 	if fc.GetOver() != nil {
 		return l.lowerPGWindowFunc(fn, fc, sc, allowAgg)
 	}
+	if ir.IsCollection(collectionType(fn)) {
+		return l.lowerPGCollection(fn, fc, sc, allowAgg)
+	}
 	if len(fc.GetAggOrder()) > 0 || fc.GetAggWithinGroup() {
 		l.addBlocking(CodeUnsupportedAggregate, CategoryUnsupported, fn,
 			fmt.Sprintf("ordered-set aggregate %s(... ORDER BY ...) is not supported by VeriEQL", fn), "")
@@ -1856,7 +1871,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		}
 
 	case "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
-		"STRING_AGG", "ARRAY_AGG", "JSON_AGG", "JSONB_AGG", "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG",
+		"STRING_AGG", "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG",
 		"BIT_AND", "BIT_OR", "BIT_XOR", "PERCENTILE_CONT", "PERCENTILE_DISC", "MODE":
 		l.addBlocking(CodeUnsupportedAggregate, CategoryUnsupported, fn,
 			fmt.Sprintf("aggregate function %s is not supported by VeriEQL", fn),
@@ -2242,6 +2257,17 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 		}
 		wf, arg, resType, offset, fallback = w.Func, w.Arg, w.Type, w.Offset, w.Default
 		l.issues = append(l.issues, windowTiesIssue(l.queryID, fn))
+	case "ARRAY_AGG", "JSON_AGG", "JSONB_AGG":
+		if len(fc.GetArgs()) != 1 || filterPred != nil || len(fc.GetAggOrder()) > 0 ||
+			fc.GetAggDistinct() || fc.GetAggWithinGroup() || fc.GetFuncVariadic() {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "expected a single argument with ordering in OVER", "")
+			return nil
+		}
+		wf, resType = ir.WindowFunc(fn), collectionType(fn)
+		arg = l.lowerExpr(fc.GetArgs()[0], sc, false)
+		if arg == nil {
+			return nil
+		}
 	case "ROW_NUMBER":
 		wf = ir.WinRowNumber
 		resType = schema.TypeInt
@@ -2352,6 +2378,10 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 	}
 
 	var frame *ir.WindowFrame
+	if ir.IsCollection(resType) && (!validCollectionOrder(orderBy) || arg.ExprType() == schema.TypeUnknown) {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "collection windows require a typed argument and numeric or temporal ORDER BY", "")
+		return nil
+	}
 	if frameOpts&pgFrameNonDefault != 0 {
 		var ok bool
 		frame, ok = l.lowerPGWindowFrame(frameOpts, startOff, endOff)

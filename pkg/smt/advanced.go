@@ -294,7 +294,8 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 		}
 		return out, nil
 
-	case ir.WinCount, ir.WinSum, ir.WinAvg, ir.WinMin, ir.WinMax, ir.WinFirstValue, ir.WinLastValue:
+	case ir.WinCount, ir.WinSum, ir.WinAvg, ir.WinMin, ir.WinMax, ir.WinFirstValue, ir.WinLastValue,
+		ir.WindowFunc(ir.AggArray), ir.WindowFunc(ir.AggJSON), ir.WindowFunc(ir.AggJSONB):
 		// Build equivalent AggExpr and invoke evalAggFunc over each row's window frame!
 		var af ir.AggFunc
 		switch w.Func {
@@ -308,6 +309,8 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 			af = ir.AggMin
 		case ir.WinMax:
 			af = ir.AggMax
+		default:
+			af = ir.AggFunc(w.Func)
 		}
 		aggExpr := &ir.AggExpr{
 			Func:     af,
@@ -315,6 +318,18 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 			Star:     w.Star,
 			Distinct: w.Distinct,
 			Type:     w.Type,
+		}
+		if ir.IsCollection(w.Type) {
+			aggExpr.OrderBy = w.OrderBy
+			if w.Frame != nil && w.Frame.Mode == ir.FrameRows {
+				// ROWS can split peers even when the frame itself has no
+				// ties. Require deterministic positions within the partition.
+				for i, row := range rows {
+					for j, prev := range rows[:i] {
+						e.ties = append(e.ties, And(Not(row.Del), Not(prev.Del), samePart[i][j], eqOrd[i][j]))
+					}
+				}
+			}
 		}
 
 		// Determine effective SQL frame.

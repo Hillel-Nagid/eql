@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -82,7 +83,27 @@ func (s ResultSet) values() [][]any {
 // only known SQL runtime failures may be compared as query outcomes.
 func QueryPair(ctx context.Context, tx *sql.Tx, pair [2]BoundQuery, maxRows, maxBytes int) ([2]ResultSet, error) {
 	var results [2]ResultSet
+	checked := make(map[mysqlTable]bool)
 	for i, q := range pair {
+		// A repeatable-read transaction cannot give a snapshot of a
+		// nontransactional MySQL table. Unknown view sources are unsafe too.
+		for _, t := range q.mysqlTables {
+			if checked[t] {
+				continue
+			}
+			var engine sql.NullString
+			err := tx.QueryRowContext(ctx, `SELECT ENGINE FROM information_schema.tables WHERE table_schema=COALESCE(NULLIF(?, ''), DATABASE()) AND table_name=?`, t.schema, t.name).Scan(&engine)
+			if err == sql.ErrNoRows && t.mayBeCTE {
+				continue
+			}
+			if err != nil {
+				return results, fmt.Errorf("cannot verify snapshot for %s: %w", t.name, err)
+			}
+			if !strings.EqualFold(engine.String, "InnoDB") {
+				return results, fmt.Errorf("snapshot requires an InnoDB table: %s", t.name)
+			}
+			checked[t] = true
+		}
 		if _, err := tx.ExecContext(ctx, "SAVEPOINT eql_query"); err != nil {
 			return results, fmt.Errorf("savepoint: %w", err)
 		}
@@ -107,6 +128,9 @@ func QueryPair(ctx context.Context, tx *sql.Tx, pair [2]BoundQuery, maxRows, max
 func runtimeError(err error) bool {
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) {
+		if strings.Contains(strings.ToLower(pg.Where), "parameter $") {
+			return false
+		}
 		switch pg.Code {
 		case "21000", "22003", "22012":
 			return true
@@ -185,6 +209,12 @@ type Mismatch struct {
 func Compare(a, b ResultSet, ordered bool) (*Mismatch, error) {
 	if a.Err != nil && b.Err != nil {
 		return nil, fmt.Errorf("both queries failed: q1: %v; q2: %v", a.Err, b.Err)
+	}
+	for _, err := range []error{a.Err, b.Err} {
+		// The legacy CompareOutcomes API also accepts plain runtime errors.
+		if err != nil && !runtimeError(err) && err.Error() != "integer out of range" && err.Error() != "division by zero" {
+			return nil, fmt.Errorf("unclassified query failure: %w", err)
+		}
 	}
 	if a.Err != nil {
 		return &Mismatch{Kind: "runtime_error", Q1Err: a.Err.Error()}, nil

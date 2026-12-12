@@ -20,13 +20,22 @@ import (
 type BoundQuery struct {
 	SQL  string
 	Args []any
+
+	mysqlTables []mysqlTable
 }
 
 type marker struct{ start, end, index int }
 
+type mysqlTable struct {
+	schema, name string
+	mayBeCTE     bool
+}
+
 type mysqlVisitor struct {
 	isolated bool
 	markers  []marker
+	tables   []mysqlTable
+	ctes     []string
 	err      error
 }
 
@@ -38,6 +47,11 @@ func (v *mysqlVisitor) Enter(n ast.Node) (ast.Node, bool) {
 		if v.isolated && x.Schema.O != "" {
 			v.err = fmt.Errorf("qualified relation outside isolated database")
 		}
+		if !v.isolated {
+			v.tables = append(v.tables, mysqlTable{schema: x.Schema.O, name: x.Name.O})
+		}
+	case *ast.CommonTableExpression:
+		v.ctes = append(v.ctes, x.Name.L)
 	case *ast.SelectStmt:
 		if x.SelectIntoOpt != nil || x.LockInfo != nil {
 			v.err = fmt.Errorf("SELECT INTO and locking reads are not supported")
@@ -50,13 +64,16 @@ func (v *mysqlVisitor) Enter(n ast.Node) (ast.Node, bool) {
 
 func (v *mysqlVisitor) Leave(n ast.Node) (ast.Node, bool) { return n, v.err == nil }
 
-func mysqlMarkers(query string, isolated bool) ([]marker, error) {
+func mysqlMarkers(query string, isolated bool, result *BoundQuery) ([]marker, error) {
 	if strings.Contains(query, "/*!") || strings.Contains(strings.ToUpper(query), "/*M!") {
 		return nil, fmt.Errorf("executable comments are not supported")
 	}
-	stmts, _, err := parser.New().Parse(query, "", "")
+	stmts, warnings, err := parser.New().Parse(query, "", "")
 	if err != nil {
 		return nil, err
+	}
+	if len(warnings) > 0 {
+		return nil, fmt.Errorf("cannot safely parse MySQL query: %v", warnings)
 	}
 	if len(stmts) != 1 {
 		return nil, fmt.Errorf("expected one SELECT")
@@ -68,6 +85,10 @@ func mysqlMarkers(query string, isolated bool) ([]marker, error) {
 	}
 	v := mysqlVisitor{isolated: isolated}
 	stmts[0].Accept(&v)
+	for i, t := range v.tables {
+		v.tables[i].mayBeCTE = t.schema == "" && slices.Contains(v.ctes, strings.ToLower(t.name))
+	}
+	result.mysqlTables = v.tables
 	slices.SortFunc(v.markers, func(a, b marker) int { return a.start - b.start })
 	for i := range v.markers {
 		v.markers[i].index = i + 1
@@ -144,7 +165,7 @@ func bind(d dialect.Dialect, q string, params map[string]any, used map[string]bo
 	if d == dialect.Postgres {
 		markers, err = postgresMarkers(query, isolated)
 	} else {
-		markers, err = mysqlMarkers(query, isolated)
+		markers, err = mysqlMarkers(query, isolated, &result)
 		if err == nil && len(markers) != len(meta) {
 			err = fmt.Errorf("ambiguous MySQL parameter positions")
 		}

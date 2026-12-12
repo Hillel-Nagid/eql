@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -116,5 +117,55 @@ func TestMySQL80Catalog(t *testing.T) {
 			!slices.Equal(c.RefColumns, []string{"b", "a"})) {
 			t.Fatalf("wrong foreign key: %+v", c)
 		}
+	}
+}
+
+func TestDDLCatalogParity(t *testing.T) {
+	for _, d := range []dialect.Dialect{dialect.Postgres, dialect.MySQL} {
+		t.Run(string(d), func(t *testing.T) {
+			db, ns := catalogFixture(t, d)
+			table := ns + ".parity"
+			stmts := []string{
+				`CREATE TABLE ` + table + ` (id int, n numeric(12,3), label text,
+				   PRIMARY KEY(id), CONSTRAINT chk_num CHECK (n>=0), CONSTRAINT chk_label CHECK (label IN ('one','two')))`,
+				`ALTER TABLE ` + table + ` ADD COLUMN a int, ADD COLUMN b bigint NOT NULL`,
+				`CREATE UNIQUE INDEX u ON ` + table + `(a,b)`,
+			}
+			if d == dialect.MySQL {
+				stmts = append(stmts, `ALTER TABLE `+table+` DROP PRIMARY KEY`)
+			} else {
+				stmts = append(stmts, `ALTER TABLE `+table+` DROP CONSTRAINT parity_pkey`)
+			}
+			for _, stmt := range stmts {
+				execDDL(t, db, stmt)
+			}
+			cat, cw, err := IntrospectSQLDB(t.Context(), db, d, ns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ddl, dw := mustParse(t, d, strings.Join(stmts, ";\n"))
+			if len(dw)+len(cw) != 0 {
+				t.Fatalf("DDL warnings=%v; catalog warnings=%v", dw, cw)
+			}
+			if cat.Namespace != ddl.Namespace || cat.Dialect != ddl.Dialect || len(cat.Tables) != 1 ||
+				len(cat.Tables[0].Columns) != len(ddl.Tables[0].Columns) || len(cat.Constraints) != len(ddl.Constraints) {
+				t.Fatalf("DDL=%+v; catalog=%+v", ddl, cat)
+			}
+			for i, got := range ddl.Tables[0].Columns {
+				want := cat.Tables[0].Columns[i]
+				if got.Name != want.Name || got.Type != want.Type || got.Nullable != want.Nullable ||
+					got.BitWidth != want.BitWidth || got.Precision != want.Precision || got.Scale != want.Scale ||
+					got.IsCaseSensitive(d) != want.IsCaseSensitive(d) {
+					t.Errorf("DDL column=%+v; catalog=%+v", got, want)
+				}
+			}
+			for _, got := range ddl.Constraints {
+				if !slices.ContainsFunc(cat.Constraints, func(want Constraint) bool {
+					return got.Kind == want.Kind && slices.Equal(got.Columns, want.Columns) && reflect.DeepEqual(got.Check, want.Check)
+				}) {
+					t.Errorf("no catalog match for %+v", got)
+				}
+			}
+		})
 	}
 }

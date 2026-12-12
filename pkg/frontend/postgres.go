@@ -366,31 +366,16 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 	origProjCount := len(items)
 
 	var groupExprs, allowed []ir.Expr
+	var sets groupingSets
 	var havingExpr ir.Expr
 	if isAggQuery {
 		l.profile.HasAggregates = true
-		if hasGroupBy {
-			for _, gn := range st.GetGroupClause() {
-				if gn.GetGroupingSet() != nil {
-					l.addBlocking(CodeGroupingSets, CategoryUnsupported, "GROUPING SETS / ROLLUP / CUBE",
-						"GROUP BY ROLLUP / CUBE / GROUPING SETS is not supported by VeriEQL",
-						"expand grouping sets into explicit UNION ALL of GROUP BY queries")
-					return nil
-				}
-				ge := l.lowerGroupOrOrderExpr(gn, sc, items, false)
-				if ge == nil {
-					return nil
-				}
-				if ContainsAgg(ge) {
-					l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
-						"aggregate functions cannot appear in GROUP BY", "")
-					return nil
-				}
-				groupExprs = append(groupExprs, ge)
-			}
+		groupExprs, sets = l.lowerGroupingSets(st, sc, items)
+		if sets == nil {
+			return nil
 		}
 
-		allowed = append(slices.Clone(groupExprs), sc.groupDependencies(fromQ, groupExprs, dialect.Postgres)...)
+		allowed = append(slices.Clone(groupExprs), sc.groupDependencies(fromQ, sets.commonKeys(groupExprs), dialect.Postgres)...)
 		for _, it := range items {
 			if bad, ok := ValidateGroupByExpr(it.Expr, allowed); !ok {
 				l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
@@ -403,6 +388,10 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		if hasHaving {
 			havingExpr = l.lowerExpr(st.GetHavingClause(), sc, true)
 			if havingExpr == nil {
+				return nil
+			}
+			if hasWindow(havingExpr) {
+				l.addBlocking(CodeWindowFunction, CategorySchema, "HAVING", "window functions are not allowed in HAVING", "")
 				return nil
 			}
 			if bad, ok := ValidateGroupByExpr(havingExpr, allowed); !ok {
@@ -476,8 +465,12 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 							"for SELECT DISTINCT, ORDER BY expressions must appear in the select list", "")
 						return nil
 					}
-					expr := l.lowerExpr(sb.GetNode(), sc, isAggQuery)
+					expr := l.lowerExpr(sb.GetNode(), sc, true)
 					if expr == nil {
+						return nil
+					}
+					if !isAggQuery && ContainsAgg(expr) {
+						l.addBlocking(CodeInvalidGroupBy, CategoryUnsupported, "ORDER BY", "aggregation only in ORDER BY is not supported", "")
 						return nil
 					}
 					if isAggQuery {
@@ -503,13 +496,19 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 
 	outAttrs := projectAttrs(items, sc.Attrs)
 	if isAggQuery {
-		cur = &ir.Aggregate{
+		agg := &ir.Aggregate{
 			Input:    cur,
 			GroupBy:  groupExprs,
 			Having:   havingExpr,
 			Items:    items,
 			Distinct: isDistinct,
 			Attrs:    outAttrs,
+		}
+		var err error
+		cur, err = sc.groupedQuery(agg, sets)
+		if err != nil {
+			l.addBlocking(CodeGroupingSets, CategoryUnsupported, "GROUP BY", err.Error(), "")
+			return nil
 		}
 	} else {
 		cur = &ir.Project{
@@ -1269,6 +1268,13 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Precision: prec, Scale: scale}
 	}
 
+	if g := n.GetGroupingFunc(); g != nil {
+		if !allowAgg || l.inAgg || len(g.GetArgs()) == 0 || len(g.GetArgs()) > 31 {
+			l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUPING", "GROUPING requires 1 to 31 grouping expressions in a grouped query", "")
+			return nil
+		}
+		return sc.grouping(len(g.GetArgs()), func(i int) ir.Expr { return l.lowerExpr(g.GetArgs()[i], sc, false) })
+	}
 	if fc := n.GetFuncCall(); fc != nil {
 		return l.lowerPGFuncCall(fc, sc, allowAgg)
 	}

@@ -440,17 +440,13 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 
 	// GROUP BY / HAVING / Aggregation / Projection + ORDER BY (supporting non-projected sort keys).
 	hasGroupBy := st.GroupBy != nil && len(st.GroupBy.Items) > 0
-	if st.GroupBy != nil && st.GroupBy.Rollup {
-		l.addBlocking(CodeGroupingSets, CategoryUnsupported, "WITH ROLLUP",
-			"GROUP BY ... WITH ROLLUP is not supported by VeriEQL",
-			"expand ROLLUP into explicit UNION ALL of GROUP BY queries")
-		return nil
-	}
+	rollup := hasGroupBy && st.GroupBy.Rollup
 	hasHaving := st.Having != nil && st.Having.Expr != nil
 	isAggQuery := hasGroupBy || hasAgg || hasHaving
 	origProjCount := len(items)
 
 	var groupExprs, allowed []ir.Expr
+	var sets groupingSets
 	var havingExpr ir.Expr
 	if isAggQuery {
 		l.profile.HasAggregates = true
@@ -460,9 +456,9 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 				if ge == nil {
 					return nil
 				}
-				if ContainsAgg(ge) {
+				if ContainsAgg(ge) || hasWindow(ge) {
 					l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
-						"aggregate functions cannot appear in GROUP BY", "")
+						"aggregates and windows cannot appear in GROUP BY", "")
 					return nil
 				}
 				groupExprs = append(groupExprs, ge)
@@ -470,7 +466,19 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		}
 
 		// Validate ONLY_FULL_GROUP_BY (VeriEQL Paper §3.2).
-		allowed = append(slices.Clone(groupExprs), sc.groupDependencies(fromQ, groupExprs, dialect.MySQL)...)
+		sets = groupingSets{groupExprs}
+		if rollup {
+			units := make([][]ir.Expr, len(groupExprs))
+			for i, key := range groupExprs {
+				units[i] = []ir.Expr{key}
+			}
+			sets = subtotalSets(units, false)
+			if sets == nil {
+				l.addBlocking(CodeGroupingSets, CategoryUnsupported, "WITH ROLLUP", "too many rollup levels", "")
+				return nil
+			}
+		}
+		allowed = append(slices.Clone(groupExprs), sc.groupDependencies(fromQ, sets.commonKeys(groupExprs), dialect.MySQL)...)
 		for _, it := range items {
 			if bad, ok := ValidateGroupByExpr(it.Expr, allowed); !ok {
 				l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
@@ -483,6 +491,10 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		if hasHaving {
 			havingExpr = l.lowerExpr(st.Having.Expr, sc, true)
 			if havingExpr == nil {
+				return nil
+			}
+			if hasWindow(havingExpr) {
+				l.addBlocking(CodeWindowFunction, CategorySchema, "HAVING", "window functions are not allowed in HAVING", "")
 				return nil
 			}
 			if bad, ok := ValidateGroupByExpr(havingExpr, allowed); !ok {
@@ -533,8 +545,12 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 						"for SELECT DISTINCT, ORDER BY expressions must appear in the select list", "")
 					return nil
 				}
-				expr := l.lowerExpr(oi.Expr, sc, isAggQuery)
+				expr := l.lowerExpr(oi.Expr, sc, true)
 				if expr == nil {
+					return nil
+				}
+				if !isAggQuery && ContainsAgg(expr) {
+					l.addBlocking(CodeInvalidGroupBy, CategoryUnsupported, "ORDER BY", "aggregation only in ORDER BY is not supported", "")
 					return nil
 				}
 				if isAggQuery {
@@ -559,13 +575,28 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 
 	outAttrs := projectAttrs(items, sc.Attrs)
 	if isAggQuery {
-		cur = &ir.Aggregate{
+		agg := &ir.Aggregate{
 			Input:    cur,
 			GroupBy:  groupExprs,
 			Having:   havingExpr,
 			Items:    items,
 			Distinct: st.Distinct,
 			Attrs:    outAttrs,
+		}
+		if sc.hasGrouping && !rollup {
+			l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUPING", "GROUPING requires WITH ROLLUP", "")
+			return nil
+		}
+		if rollup {
+			// MySQL emits subtotals only for nonempty input. A constant
+			// grouping key suppresses the global aggregate's empty row.
+			sets[len(sets)-1] = []ir.Expr{&ir.Literal{Type: schema.TypeInt, IntVal: 1}}
+		}
+		var err error
+		cur, err = sc.groupedQuery(agg, sets)
+		if err != nil {
+			l.addBlocking(CodeGroupingSets, CategoryUnsupported, "GROUP BY", err.Error(), "")
+			return nil
 		}
 	} else {
 		cur = &ir.Project{
@@ -1440,6 +1471,12 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 	}
 	fn := strings.ToUpper(n.FnName.O)
 	switch fn {
+	case "GROUPING":
+		if !allowAgg || l.inAgg || len(n.Args) == 0 || len(n.Args) > 63 {
+			l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUPING", "GROUPING requires 1 to 63 grouping expressions with WITH ROLLUP", "")
+			return nil
+		}
+		return sc.grouping(len(n.Args), func(i int) ir.Expr { return l.lowerExpr(n.Args[i], sc, false) })
 	case "IF":
 		if len(n.Args) != 3 {
 			l.addBlocking(CodeSyntaxError, CategorySyntax, "IF", "IF() requires 3 arguments", "")

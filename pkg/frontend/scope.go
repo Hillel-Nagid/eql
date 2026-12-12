@@ -14,11 +14,12 @@ import (
 // Scope manages visible columns, aliases, CTEs, and outer scopes for static
 // resolution and correlated-subquery detection.
 type Scope struct {
-	Schema   *schema.Schema
-	Outer    *Scope
-	CTEs     map[string][]ir.Attr // lowercased CTE name -> output attrs
-	Attrs    []ir.Attr            // visible columns in current FROM clause
-	inWindow bool                 // reject nested calls within the same SELECT block
+	Schema      *schema.Schema
+	Outer       *Scope
+	CTEs        map[string][]ir.Attr // lowercased CTE name -> output attrs
+	Attrs       []ir.Attr            // visible columns in current FROM clause
+	inWindow    bool                 // reject nested calls within the same SELECT block
+	hasGrouping bool                 // GROUPING(...) needs a per-set mask
 }
 
 func NewRootScope(s *schema.Schema) *Scope {
@@ -290,6 +291,9 @@ func ContainsAgg(e ir.Expr) bool {
 	case *ir.ArrayAnyExpr:
 		return ContainsAgg(n.Elem)
 	case *ir.FuncExpr:
+		if n.Name == groupingMarker {
+			return true
+		}
 		for _, a := range n.Args {
 			if ContainsAgg(a) {
 				return true

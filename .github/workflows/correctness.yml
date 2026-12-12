@@ -1,0 +1,55 @@
+name: Continuous correctness
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_HOST: "%"
+          MYSQL_ROOT_PASSWORD: mysql_test
+          MYSQL_DATABASE: audit
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pmysql_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install Z3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/z3"
+          "$RUNNER_TEMP/z3/bin/pip" install z3-solver==5.5.0.0
+          echo "$RUNNER_TEMP/z3/bin" >> "$GITHUB_PATH"
+      - name: Compare checker verdicts with PostgreSQL 18 and MySQL 8.0
+        env:
+          EQL_TEST_POSTGRES_DSN: postgres://postgres:postgres_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
+          EQL_TEST_MYSQL_DSN: root:mysql_test@tcp(127.0.0.1:${{ job.services.mysql.ports[3306] }})/audit
+        run: go test -count=1 -v ./integration/...

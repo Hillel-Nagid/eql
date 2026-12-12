@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"fmt"
+	"math"
 
 	"eql/pkg/dialect"
 	"eql/pkg/ir"
@@ -10,17 +11,31 @@ import (
 
 // AnalyzeOptions configures static analysis and VeriEQL limitation checks.
 type AnalyzeOptions struct {
-	MaxBound           int  // Planned VeriEQL upper bound (used for Small-Scope Hypothesis checks)
-	StrictOrderBy      bool // If true, asymmetric top-level ORDER BY is treated as a blocking semantic mismatch
+	MaxBound       int             // Planned VeriEQL upper bound (used for Small-Scope Hypothesis checks)
+	StrictOrderBy  bool            // If true, asymmetric top-level ORDER BY is treated as a blocking semantic mismatch
+	BindParameters ParameterBinder // optional caller-supplied parameter contract and binding map
+	SymbolicNow    bool            // Compare both queries at the same arbitrary statement instant.
+	TimeZone       string          // Session time zone; empty defaults to UTC.
 }
 
 // AnalyzeSingle parses, schema-checks, and lowers a single SQL query into IR.
 func AnalyzeSingle(d dialect.Dialect, queryID, sql string, s *schema.Schema) *SingleAnalysis {
+	return AnalyzeSingleWithOptions(d, queryID, sql, s, AnalyzeOptions{})
+}
+
+// AnalyzeSingleWithOptions applies the same clock settings as pair analysis.
+func AnalyzeSingleWithOptions(d dialect.Dialect, queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
+	if opts.TimeZone != "" && !isUTCZone(opts.TimeZone) {
+		return &SingleAnalysis{QueryID: queryID, Issues: []Issue{{
+			Code: CodeUnsupportedExpr, Severity: SeverityBlocking, Category: CategoryUnsupported,
+			Query: queryID, Feature: "TIME ZONE", Message: "only UTC session time is supported",
+		}}}
+	}
 	switch d {
 	case dialect.MySQL:
-		return analyzeMySQL(queryID, sql, s)
+		return analyzeMySQL(queryID, sql, s, opts)
 	case dialect.Postgres:
-		return analyzePostgres(queryID, sql, s)
+		return analyzePostgres(queryID, sql, s, opts)
 	default:
 		return &SingleAnalysis{
 			QueryID: queryID,
@@ -59,8 +74,8 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 		return pa
 	}
 
-	pa.Q1 = AnalyzeSingle(d, "q1", q1, s)
-	pa.Q2 = AnalyzeSingle(d, "q2", q2, s)
+	pa.Q1 = AnalyzeSingleWithOptions(d, "q1", q1, s, opts)
+	pa.Q2 = AnalyzeSingleWithOptions(d, "q2", q2, s, opts)
 	pa.Issues = append(pa.Issues, pa.Q1.Issues...)
 	pa.Issues = append(pa.Issues, pa.Q2.Issues...)
 
@@ -69,7 +84,23 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 	}
 
 	// 0. Unify symbolic parameter types across Q1 and Q2 before structural/SMT checks.
-	unifyParamTypes(pa.Q1.IR, pa.Q2.IR)
+	bind := func(source, rewrite map[string]*ParameterInput) error {
+		// Capture independent driver types before verification aligns names
+		// and substitutes the original parameter domain into the candidate.
+		pa.Q1.captureTypes(source)
+		pa.Q2.captureTypes(rewrite)
+		if opts.BindParameters != nil {
+			return opts.BindParameters(source, rewrite)
+		}
+		return nil
+	}
+	if err := unifyParamTypes(pa.Q1.IR, pa.Q2.IR, bind); err != nil {
+		pa.Issues = append(pa.Issues, Issue{
+			Code: "INVALID_PARAMETER_CONTRACT", Severity: SeverityBlocking, Category: CategorySemantics,
+			Query: "pair", Feature: "PARAMETERS", Message: err.Error(),
+		})
+		return pa
+	}
 
 	// 1. Output column count check (avoids VeriEQL's -1 mismatch hazard & short-circuits Z3).
 	c1, c2 := pa.Q1.Profile.OutputColumns, pa.Q2.Profile.OutputColumns
@@ -84,6 +115,21 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 			Hint:     "ensure the rewritten query projects the exact same number and order of columns as the original query",
 		})
 		return pa
+	}
+
+	for i, a := range pa.Q1.IR.OutputAttrs() {
+		b := pa.Q2.IR.OutputAttrs()[i]
+		// Interned strings, calendar days and integers all use SMT Int, but
+		// accidental equality of those representations is not SQL equality.
+		if !comparableTypes(a.Type, b.Type, d == dialect.MySQL) ||
+			(ir.IsCollection(a.Type) || ir.IsCollection(b.Type)) && a.Type != b.Type {
+			pa.Issues = append(pa.Issues, Issue{
+				Code: CodeUnsupportedExpr, Severity: SeverityBlocking, Category: CategoryUnsupported,
+				Query: "pair", Feature: "PROJECTION",
+				Message: fmt.Sprintf("cannot compare output %d of type %s with %s", i+1, a.Type, b.Type),
+			})
+			return pa
+		}
 	}
 
 	// 2. Bag vs List semantics & asymmetric ORDER BY detection.
@@ -140,7 +186,7 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 		pa.Q2.Profile.MaxWindowThreshold,
 	)
 	if maxThresh > 0 {
-		rec := int(maxThresh) + 1
+		rec := int(min(maxThresh, int64(math.MaxInt-1))) + 1
 		if rec > pa.RecommendedMinBound {
 			pa.RecommendedMinBound = rec
 		}
@@ -235,6 +281,10 @@ func AnalyzePair(d dialect.Dialect, q1, q2 string, s *schema.Schema, opts Analyz
 	}
 
 	return pa
+}
+
+func addThreshold(a, b int64) int64 {
+	return a + min(b, math.MaxInt64-a)
 }
 
 func mergeUniqueStrings(a, b []string) []string {

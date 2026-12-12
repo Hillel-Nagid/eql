@@ -2,8 +2,11 @@ package frontend
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 
+	"eql/pkg/dialect"
 	"eql/pkg/ir"
 	"eql/pkg/schema"
 )
@@ -11,10 +14,12 @@ import (
 // Scope manages visible columns, aliases, CTEs, and outer scopes for static
 // resolution and correlated-subquery detection.
 type Scope struct {
-	Schema *schema.Schema
-	Outer  *Scope
-	CTEs   map[string][]ir.Attr // lowercased CTE name -> output attrs
-	Attrs  []ir.Attr            // visible columns in current FROM clause
+	Schema      *schema.Schema
+	Outer       *Scope
+	CTEs        map[string][]ir.Attr // lowercased CTE name -> output attrs
+	Attrs       []ir.Attr            // visible columns in current FROM clause
+	inWindow    bool                 // reject nested calls within the same SELECT block
+	hasGrouping bool                 // GROUPING(...) needs a per-set mask
 }
 
 func NewRootScope(s *schema.Schema) *Scope {
@@ -56,15 +61,77 @@ func (sc *Scope) LookupTable(name string) ([]ir.Attr, bool) {
 		out[i] = ir.Attr{
 			Table:     lower,
 			Name:      strings.ToLower(c.Name),
+			Label:     c.Name,
+			RawType:   c.RawType,
 			Type:      c.Type,
 			Nullable:  c.Nullable,
 			BitWidth:  c.BitWidth,
+			Unsigned:  c.Unsigned,
 			Precision: c.Precision,
 			Scale:     c.Scale,
 			Collation: c.Collation,
 		}
 	}
 	return out, true
+}
+
+// Projected columns retain the metadata that callers observe. A derived table
+// must not erase precision, widths or nullability on a direct column reference.
+func projectAttrs(items []ir.ProjectItem, input []ir.Attr) []ir.Attr {
+	attrs := make([]ir.Attr, len(items))
+	for i, item := range items {
+		a := ir.Attr{Nullable: true, Type: item.Type}
+		switch x := item.Expr.(type) {
+		case *ir.ColRef:
+			if x.OuterDepth == 0 && x.Index >= 0 && x.Index < len(input) {
+				a = input[x.Index]
+			}
+		case *ir.CastExpr:
+			a.BitWidth, a.Precision, a.Scale, a.Unsigned = x.BitWidth, x.Precision, x.Scale, x.Unsigned
+			a.Nullable = expressionNullable(x.Arg, input)
+		default:
+			a.Nullable = expressionNullable(item.Expr, input)
+		}
+		// USING hides the original keys only inside the join. Once selected
+		// explicitly (including via t.*), they are ordinary output columns.
+		a.QualifiedOnly = false
+		a.Name = item.Alias
+		if item.Label != "" {
+			a.Label = item.Label
+		} else if a.Label == "" {
+			a.Label = item.Alias
+		}
+		attrs[i] = a
+	}
+	return attrs
+}
+
+func expressionNullable(e ir.Expr, input []ir.Attr) bool {
+	switch x := e.(type) {
+	case *ir.ColRef:
+		if x.OuterDepth == 0 && x.Index >= 0 && x.Index < len(input) {
+			return input[x.Index].Nullable
+		}
+	case *ir.Literal:
+		return x.IsNull
+	case *ir.ParamRef:
+		return x.Nullable
+	case *ir.AggExpr:
+		return x.Func != ir.AggCount
+	case *ir.WindowExpr:
+		return x.Func != ir.WinRowNumber && x.Func != ir.WinRank && x.Func != ir.WinDenseRank && x.Func != ir.WinCount
+	case *ir.ExistsExpr:
+		return false
+	case *ir.CoalesceExpr:
+		for _, arg := range x.Args {
+			if !expressionNullable(arg, input) {
+				return false
+			}
+		}
+	case *ir.UnaryExpr:
+		return (x.Op == ir.UnaryNeg || x.Op == ir.UnaryAbs || x.Op == ir.UnaryNot) && expressionNullable(x.Arg, input)
+	}
+	return true
 }
 
 // ResolveResult captures column resolution outcome, including outer-scope correlation.
@@ -82,56 +149,27 @@ func (sc *Scope) ResolveColumn(table, col string) ResolveResult {
 	tl := strings.ToLower(table)
 	cl := strings.ToLower(col)
 
-	matches := findMatches(sc.Attrs, tl, cl)
-	if len(matches) == 1 {
-		idx := matches[0]
-		a := sc.Attrs[idx]
-		return ResolveResult{
-			Col: &ir.ColRef{
-				Index:      idx,
-				OuterDepth: 0,
-				Table:      a.Table,
-				Name:       a.Name,
-				Type:       a.Type,
-				BitWidth:   a.BitWidth,
-				Precision:  a.Precision,
-				Scale:      a.Scale,
-				Collation:  a.Collation,
-			},
-		}
-	}
-	if len(matches) > 1 {
-		return ResolveResult{Ambiguous: true}
-	}
-
-	// Not found in current scope: walk enclosing tuple-bearing scopes for correlated references.
 	depth := 0
-	for outer := sc.Outer; outer != nil; outer = outer.Outer {
-		if len(outer.Attrs) == 0 {
-			continue
-		}
-		depth++
-		om := findMatches(outer.Attrs, tl, cl)
-		if len(om) == 1 {
-			idx := om[0]
-			a := outer.Attrs[idx]
-			return ResolveResult{
-				Correlated: true,
-				Col: &ir.ColRef{
-					Index:      idx,
-					OuterDepth: depth,
-					Table:      a.Table,
-					Name:       a.Name,
-					Type:       a.Type,
-					BitWidth:   a.BitWidth,
-					Precision:  a.Precision,
-					Scale:      a.Scale,
-					Collation:  a.Collation,
-				},
+	for scope := sc; scope != nil; scope = scope.Outer {
+		if scope != sc {
+			if scope.Attrs == nil {
+				continue
 			}
+			depth++
 		}
-		if len(om) > 1 {
-			return ResolveResult{Ambiguous: true, Correlated: true}
+		matches := findMatches(scope.Attrs, tl, cl)
+		if len(matches) > 1 {
+			return ResolveResult{Ambiguous: true, Correlated: depth > 0}
+		}
+		if len(matches) == 1 {
+			i := matches[0]
+			ref := attrRef(i, scope.Attrs[i])
+			ref.OuterDepth = depth
+			return ResolveResult{Col: ref, Correlated: depth > 0}
+		}
+		// A local table alias shadows the outer one even for a missing column.
+		if tl != "" && hasQualifier(scope.Attrs, tl) {
+			break
 		}
 	}
 
@@ -144,10 +182,43 @@ func findMatches(attrs []ir.Attr, tableLower, colLower string) []int {
 		if a.Name != colLower {
 			continue
 		}
-		if tableLower != "" && a.Table != tableLower {
+		if !visibleAttr(a, tableLower) {
 			continue
 		}
 		out = append(out, i)
+	}
+	return out
+}
+
+func visibleAttr(a ir.Attr, table string) bool {
+	if table == "" {
+		return !a.QualifiedOnly
+	}
+	return a.Table == table
+}
+
+func hasQualifier(attrs []ir.Attr, name string) bool {
+	for _, a := range attrs {
+		if a.Table == name {
+			return true
+		}
+	}
+	return false
+}
+
+func attrRef(i int, a ir.Attr) *ir.ColRef {
+	return &ir.ColRef{
+		Index: i, Table: a.Table, Name: a.Name, Type: a.Type,
+		BitWidth: a.BitWidth, Unsigned: a.Unsigned, Precision: a.Precision, Scale: a.Scale, Collation: a.Collation,
+	}
+}
+
+func wildcardItems(attrs []ir.Attr, table string) []ir.ProjectItem {
+	var out []ir.ProjectItem
+	for i, a := range attrs {
+		if visibleAttr(a, table) {
+			out = append(out, ir.ProjectItem{Expr: attrRef(i, a), Alias: a.Name, Type: a.Type})
+		}
 	}
 	return out
 }
@@ -192,7 +263,7 @@ func ContainsAgg(e ir.Expr) bool {
 	case *ir.RoundExpr:
 		return ContainsAgg(n.Arg)
 	case *ir.WindowExpr:
-		if ContainsAgg(n.Arg) {
+		if ContainsAgg(n.Arg) || ContainsAgg(n.Default) {
 			return true
 		}
 		for _, p := range n.PartitionBy {
@@ -224,6 +295,9 @@ func ContainsAgg(e ir.Expr) bool {
 	case *ir.ArrayAnyExpr:
 		return ContainsAgg(n.Elem)
 	case *ir.FuncExpr:
+		if n.Name == groupingMarker {
+			return true
+		}
 		for _, a := range n.Args {
 			if ContainsAgg(a) {
 				return true
@@ -231,6 +305,53 @@ func ContainsAgg(e ir.Expr) bool {
 		}
 	}
 	return false
+}
+
+// groupDependencies returns validation-only columns; never add these to the
+// actual group key. A complete PK determines a base row in either dialect;
+// MySQL also recognizes UNIQUE keys whose columns are all NOT NULL. Trace
+// scans by position (not alias), stopping at derived tables and CTEs.
+func (sc *Scope) groupDependencies(from ir.Query, keys []ir.Expr, d dialect.Dialect) []ir.Expr {
+	if len(keys) == 0 || sc.Schema == nil {
+		return nil
+	}
+	var deps []ir.Expr
+	var visit func(ir.Query, int)
+	visit = func(q ir.Query, start int) {
+		switch n := q.(type) {
+		case *ir.Join:
+			visit(n.Left, start)
+			visit(n.Right, start+len(n.Left.OutputAttrs()))
+		case *ir.Scan:
+			if _, cte := sc.CTEs[n.Table]; cte {
+				return
+			}
+			tbl, ok := sc.Schema.TableByName(n.Table)
+			if !ok || len(tbl.Columns) != len(n.Attrs) {
+				return
+			}
+			for _, c := range sc.Schema.Constraints {
+				if !strings.EqualFold(c.Table, n.Table) || len(c.Columns) == 0 {
+					continue
+				}
+				if c.Kind != schema.ConstraintPrimaryKey && !(d == dialect.MySQL && c.Kind == schema.ConstraintUnique) {
+					continue
+				}
+				missing := slices.ContainsFunc(c.Columns, func(name string) bool {
+					_, idx, found := tbl.ColumnByName(name)
+					return !found || !sc.Schema.IsNotNull(n.Table, name) || !matchesAnyGroupBy(&ir.ColRef{Index: start + idx}, keys)
+				})
+				if !missing {
+					for i, a := range n.Attrs {
+						deps = append(deps, &ir.ColRef{Index: start + i, Type: a.Type})
+					}
+					return
+				}
+			}
+		}
+	}
+	visit(from, 0)
+	return deps
 }
 
 // ValidateGroupByExpr verifies standard SQL / VeriEQL Paper §3.2 GROUP BY rules:
@@ -290,6 +411,9 @@ func ValidateGroupByExpr(e ir.Expr, groupBy []ir.Expr) (badCol string, ok bool) 
 		if bad, ok := ValidateGroupByExpr(n.Arg, groupBy); !ok {
 			return bad, false
 		}
+		if bad, ok := ValidateGroupByExpr(n.Default, groupBy); !ok {
+			return bad, false
+		}
 		for _, p := range n.PartitionBy {
 			if bad, ok := ValidateGroupByExpr(p, groupBy); !ok {
 				return bad, false
@@ -334,64 +458,20 @@ func ValidateGroupByExpr(e ir.Expr, groupBy []ir.Expr) (badCol string, ok bool) 
 }
 
 func matchesAnyGroupBy(e ir.Expr, groupBy []ir.Expr) bool {
-	if len(groupBy) == 0 {
-		return false
-	}
-	var target string
-	{
-		var sb strings.Builder
-		writeExprKey(&sb, e)
-		target = sb.String()
-	}
 	for _, g := range groupBy {
-		var sb strings.Builder
-		writeExprKey(&sb, g)
-		if sb.String() == target {
+		if sameExpr(e, g) {
 			return true
 		}
 	}
 	return false
 }
 
-func writeExprKey(b *strings.Builder, e ir.Expr) {
-	if e == nil {
-		return
+// Within a single scope column identity is positional. For compounds compare
+// the full expression, not a node-kind fallback which conflates e.g. two CASEs.
+func sameExpr(a, b ir.Expr) bool {
+	if ca, ok := a.(*ir.ColRef); ok {
+		cb, ok := b.(*ir.ColRef)
+		return ok && ca.Index == cb.Index && ca.OuterDepth == cb.OuterDepth
 	}
-	switch n := e.(type) {
-	case *ir.ColRef:
-		fmt.Fprintf(b, "$%d", n.Index)
-	case *ir.Literal:
-		if n.IsNull {
-			b.WriteString("NULL")
-		} else {
-			fmt.Fprintf(b, "L(%s:%d:%g:%v:%s)", n.Type, n.IntVal, n.FloatVal, n.BoolVal, n.StrVal)
-		}
-	case *ir.UnaryExpr:
-		fmt.Fprintf(b, "%s(", n.Op)
-		writeExprKey(b, n.Arg)
-		b.WriteString(")")
-	case *ir.BinaryExpr:
-		fmt.Fprintf(b, "(%s ", n.Op)
-		writeExprKey(b, n.Left)
-		b.WriteString(" ")
-		writeExprKey(b, n.Right)
-		b.WriteString(")")
-	case *ir.CastExpr:
-		b.WriteString("CAST(")
-		writeExprKey(b, n.Arg)
-		fmt.Fprintf(b, ",%s)", n.TargetType)
-	case *ir.ParamRef:
-		fmt.Fprintf(b, "P(%s)", n.Name)
-	case *ir.FuncExpr:
-		fmt.Fprintf(b, "UF(%s:", n.Name)
-		for i, a := range n.Args {
-			if i > 0 {
-				b.WriteString(",")
-			}
-			writeExprKey(b, a)
-		}
-		b.WriteString(")")
-	default:
-		fmt.Fprintf(b, "%T", e)
-	}
+	return reflect.DeepEqual(a, b)
 }

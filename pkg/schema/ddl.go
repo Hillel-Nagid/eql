@@ -2,12 +2,14 @@ package schema
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
 	pg_query "github.com/pganalyze/pg_query_go/v18"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
@@ -32,34 +34,51 @@ func ParseDDL(d dialect.Dialect, ddl string) (*Schema, []string, error) {
 }
 
 func parseMySQLDDL(ddl string) (*Schema, []string, error) {
+	s := &ddlState{Schema: Schema{Dialect: dialect.MySQL}}
 	p := parser.New()
 	stmts, _, err := p.Parse(ddl, "", "")
+	if err != nil {
+		stripped, skipped, stripErr := stripMySQLRoutines(ddl)
+		if stripErr != nil {
+			return nil, nil, stripErr
+		}
+		if skipped {
+			s.warn("ignored mysqldump DELIMITER blocks (routines and triggers)")
+			stmts, _, err = p.Parse(stripped, "", "")
+		}
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("mysql DDL syntax error: %w", err)
 	}
 
-	s := &Schema{}
-	var warnings []string
+	collations := make(map[string]string)
 
 	for _, stmt := range stmts {
 		switch st := stmt.(type) {
 		case *ast.CreateTableStmt:
+			if err := s.scope(st.Table.Schema.O); err != nil {
+				return nil, s.warnings, err
+			}
 			tableName := st.Table.Name.O
+			if _, ok := s.TableByName(tableName); ok && st.IfNotExists {
+				continue
+			}
 			tableCollate := ""
 			for _, opt := range st.Options {
 				if opt.Tp == ast.TableOptionCollate && opt.StrValue != "" {
 					tableCollate = opt.StrValue
 				}
 			}
+			collations[tableName] = tableCollate
 			tbl := Table{Name: tableName}
 
 			for _, col := range st.Cols {
-				c := parseMySQLColumnDef(col, tableName, tableCollate, s, &warnings)
+				c := parseMySQLColumnDef(col, tableName, tableCollate, s)
 				tbl.Columns = append(tbl.Columns, c)
 			}
 
 			for _, con := range st.Constraints {
-				parseMySQLTableConstraint(con, tableName, s, &warnings)
+				parseMySQLTableConstraint(con, tableName, s)
 			}
 
 			s.Tables = append(s.Tables, tbl)
@@ -68,97 +87,152 @@ func parseMySQLDDL(ddl string) (*Schema, []string, error) {
 			if st.Table == nil {
 				continue
 			}
+			if err := s.scope(st.Table.Schema.O); err != nil {
+				return nil, s.warnings, err
+			}
 			tableName := st.Table.Name.O
 			tbl, ok := s.TableByName(tableName)
 			if !ok {
-				warnings = append(warnings, fmt.Sprintf("ignored ALTER TABLE on unknown table %q", tableName))
+				s.warn("ignored ALTER TABLE on unknown table %q", tableName)
 				continue
 			}
-			tableCollate := ""
 			for _, spec := range st.Specs {
 				switch spec.Tp {
 				case ast.AlterTableAddConstraint:
 					if spec.Constraint != nil {
-						parseMySQLTableConstraint(spec.Constraint, tbl.Name, s, &warnings)
+						parseMySQLTableConstraint(spec.Constraint, tbl.Name, s)
 					}
-				case ast.AlterTableAddColumns:
-					for _, col := range spec.NewColumns {
-						c := parseMySQLColumnDef(col, tbl.Name, tableCollate, s, &warnings)
-						if existing, _, found := tbl.ColumnByName(c.Name); found {
-							*existing = c
-						} else {
-							tbl.Columns = append(tbl.Columns, c)
-						}
-					}
-				case ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
+				case ast.AlterTableAddColumns, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
 					for _, col := range spec.NewColumns {
 						oldName := col.Name.Name.O
 						if spec.Tp == ast.AlterTableChangeColumn && spec.OldColumnName != nil {
 							oldName = spec.OldColumnName.Name.O
 						}
-						c := parseMySQLColumnDef(col, tbl.Name, tableCollate, s, &warnings)
-						if existing, _, found := tbl.ColumnByName(oldName); found {
-							*existing = c
-						} else {
-							tbl.Columns = append(tbl.Columns, c)
+						_, idx, found := tbl.ColumnByName(oldName)
+						if found && spec.IfNotExists {
+							continue
 						}
+						if found && spec.Tp != ast.AlterTableAddColumns {
+							s.dropColumnConstraint(tbl.Name, oldName, ConstraintAutoInc)
+							s.changeColumn(tbl, oldName, col.Name.Name.O)
+							tbl.Columns = slices.Delete(tbl.Columns, idx, idx+1)
+						} else {
+							idx = len(tbl.Columns)
+						}
+						if pos := spec.Position; pos != nil {
+							switch pos.Tp {
+							case ast.ColumnPositionFirst:
+								idx = 0
+							case ast.ColumnPositionAfter:
+								if _, j, ok := tbl.ColumnByName(pos.RelativeColumn.Name.O); ok {
+									idx = j + 1
+								}
+							}
+						}
+						c := parseMySQLColumnDef(col, tbl.Name, collations[tbl.Name], s)
+						tbl.Columns = slices.Insert(tbl.Columns, idx, c)
+					}
+					for _, con := range spec.NewConstraints {
+						parseMySQLTableConstraint(con, tbl.Name, s)
 					}
 				case ast.AlterTableDropColumn:
 					if spec.OldColumnName != nil {
-						dropName := strings.ToLower(spec.OldColumnName.Name.O)
-						kept := tbl.Columns[:0]
-						for _, c := range tbl.Columns {
-							if strings.ToLower(c.Name) != dropName {
-								kept = append(kept, c)
-							}
+						s.changeColumn(tbl, spec.OldColumnName.Name.O, "")
+					}
+				case ast.AlterTableRenameColumn:
+					s.changeColumn(tbl, spec.OldColumnName.Name.O, spec.NewColumnName.Name.O)
+				case ast.AlterTableRenameIndex:
+					if k := s.named(tbl.Name, spec.FromKey.O, ConstraintUnique); k != nil {
+						k.Name = spec.ToKey.O
+					}
+				case ast.AlterTableRenameTable:
+					if err := s.scope(spec.NewTable.Schema.O); err != nil {
+						return nil, s.warnings, err
+					}
+					collations[spec.NewTable.Name.O] = collations[tbl.Name]
+					s.renameTable(tbl.Name, spec.NewTable.Name.O)
+				case ast.AlterTableDropPrimaryKey:
+					s.dropKey(tbl.Name, "PRIMARY", ConstraintPrimaryKey, false)
+				case ast.AlterTableDropIndex:
+					s.dropKey(tbl.Name, spec.Name, ConstraintUnique, false)
+				case ast.AlterTableDropForeignKey:
+					s.dropKey(tbl.Name, spec.Name, ConstraintForeignKey, false)
+				case ast.AlterTableDropCheck:
+					// The parser uses the same node for DROP CONSTRAINT.
+					kind := ConstraintKind("")
+					if s.named(tbl.Name, spec.Constraint.Name, ConstraintCheck) != nil {
+						kind = ConstraintCheck
+					}
+					s.dropKey(tbl.Name, spec.Constraint.Name, kind, false)
+				case ast.AlterTableAlterCheck:
+					if k := s.named(tbl.Name, spec.Constraint.Name, ConstraintCheck); k != nil {
+						k.disabled = !spec.Constraint.Enforced
+					} else {
+						s.warn("ignored ALTER CHECK on unknown constraint %q", spec.Constraint.Name)
+					}
+				case ast.AlterTableOption:
+					for _, opt := range spec.Options {
+						if opt.Tp == ast.TableOptionCollate {
+							collations[tbl.Name] = opt.StrValue
 						}
-						tbl.Columns = kept
 					}
 				}
 			}
 
 		case *ast.CreateIndexStmt:
 			if st.KeyType == ast.IndexKeyTypeUnique && st.Table != nil {
+				if err := s.scope(st.Table.Schema.O); err != nil {
+					return nil, s.warnings, err
+				}
 				if tbl, ok := s.TableByName(st.Table.Name.O); ok {
-					cols := make([]string, 0, len(st.IndexPartSpecifications))
-					allCols := true
-					for _, spec := range st.IndexPartSpecifications {
-						if spec.Column == nil || spec.Expr != nil || spec.Length > 0 {
-							allCols = false
-							break
-						}
-						cols = append(cols, spec.Column.Name.O)
-					}
-					if allCols && len(cols) > 0 {
-						s.Constraints = append(s.Constraints, Constraint{
-							Kind:    ConstraintUnique,
-							Name:    st.IndexName,
-							Table:   tbl.Name,
-							Columns: cols,
-						})
-					}
+					parseMySQLTableConstraint(&ast.Constraint{Tp: ast.ConstraintUniqIndex, Name: st.IndexName, Keys: st.IndexPartSpecifications}, tbl.Name, s)
 				}
 			}
-
-		case *ast.SetStmt, *ast.UseStmt, *ast.CreateDatabaseStmt, *ast.DropTableStmt, *ast.DropIndexStmt:
+		case *ast.DropTableStmt:
+			for _, t := range st.Tables {
+				if err := s.scope(t.Schema.O); err != nil {
+					return nil, s.warnings, err
+				}
+				s.dropTable(t.Name.O)
+			}
+		case *ast.DropIndexStmt:
+			if err := s.scope(st.Table.Schema.O); err != nil {
+				return nil, s.warnings, err
+			}
+			s.dropKey(st.Table.Name.O, st.IndexName, ConstraintUnique, false)
+		case *ast.RenameTableStmt:
+			for _, r := range st.TableToTables {
+				for _, t := range []*ast.TableName{r.OldTable, r.NewTable} {
+					if err := s.scope(t.Schema.O); err != nil {
+						return nil, s.warnings, err
+					}
+				}
+				collations[r.NewTable.Name.O] = collations[r.OldTable.Name.O]
+				s.renameTable(r.OldTable.Name.O, r.NewTable.Name.O)
+			}
+		case *ast.UseStmt:
+			if err := s.scope(st.DBName); err != nil {
+				return nil, s.warnings, err
+			}
+		case *ast.SetStmt, *ast.CreateDatabaseStmt, *ast.LockTablesStmt, *ast.UnlockTablesStmt, *ast.InsertStmt:
 			// Benign migration/dump session statements; ignore silently.
 
 		default:
-			warnings = append(warnings, fmt.Sprintf("ignored non-CREATE-TABLE statement %T in DDL", stmt))
+			s.warn("ignored non-CREATE-TABLE statement %T in DDL", stmt)
 		}
 	}
 
-	if err := s.Normalize(); err != nil {
-		return nil, warnings, err
-	}
-	return s, warnings, nil
+	return s.finish()
 }
 
-func parseMySQLColumnDef(col *ast.ColumnDef, tableName, defaultCollate string, s *Schema, warnings *[]string) Column {
+func parseMySQLColumnDef(col *ast.ColumnDef, tableName, defaultCollate string, s *ddlState) Column {
 	rawType := ""
 	colCollate := ""
 	if col.Tp != nil {
 		rawType = col.Tp.CompactStr()
+		if mysql.HasUnsignedFlag(col.Tp.GetFlag()) {
+			rawType += " unsigned"
+		}
 		colCollate = col.Tp.GetCollate()
 	}
 	c := Column{
@@ -166,6 +240,7 @@ func parseMySQLColumnDef(col *ast.ColumnDef, tableName, defaultCollate string, s
 		Type:      NormalizeSQLType(rawType),
 		RawType:   rawType,
 		Nullable:  true,
+		Unsigned:  col.Tp != nil && mysql.HasUnsignedFlag(col.Tp.GetFlag()),
 		Collation: colCollate,
 	}
 	c.BitWidth, c.Precision, c.Scale = ParseNumericSpec(rawType)
@@ -189,53 +264,29 @@ func parseMySQLColumnDef(col *ast.ColumnDef, tableName, defaultCollate string, s
 			}
 		case ast.ColumnOptionPrimaryKey:
 			c.Nullable = false
-			s.Constraints = append(s.Constraints, Constraint{
+			s.add(Constraint{
 				Kind:    ConstraintPrimaryKey,
 				Table:   tableName,
 				Columns: []string{c.Name},
 			})
 		case ast.ColumnOptionUniqKey:
-			s.Constraints = append(s.Constraints, Constraint{
+			s.add(Constraint{
 				Kind:    ConstraintUnique,
 				Table:   tableName,
 				Columns: []string{c.Name},
 			})
 		case ast.ColumnOptionAutoIncrement:
-			s.Constraints = append(s.Constraints, Constraint{
+			c.Nullable = false
+			s.add(Constraint{
 				Kind:       ConstraintAutoInc,
 				Table:      tableName,
 				Columns:    []string{c.Name},
 				StartValue: 1,
 			})
 		case ast.ColumnOptionCheck:
-			ce, ok := lowerMySQLCheckExpr(opt.Expr)
-			if ok {
-				s.Constraints = append(s.Constraints, Constraint{
-					Kind:  ConstraintCheck,
-					Table: tableName,
-					Check: ce,
-				})
-			} else {
-				*warnings = append(*warnings, fmt.Sprintf("skipped unsupported CHECK constraint on %s.%s", tableName, c.Name))
-			}
+			parseMySQLTableConstraint(&ast.Constraint{Tp: ast.ConstraintCheck, Name: opt.ConstraintName, Expr: opt.Expr, Enforced: opt.Enforced}, tableName, s)
 		case ast.ColumnOptionReference:
-			if opt.Refer != nil && opt.Refer.Table != nil && len(opt.Refer.IndexPartSpecifications) > 0 {
-				refCols := make([]string, 0, len(opt.Refer.IndexPartSpecifications))
-				for _, idx := range opt.Refer.IndexPartSpecifications {
-					if idx.Column != nil {
-						refCols = append(refCols, idx.Column.Name.O)
-					}
-				}
-				if len(refCols) == 1 {
-					s.Constraints = append(s.Constraints, Constraint{
-						Kind:       ConstraintForeignKey,
-						Table:      tableName,
-						Columns:    []string{c.Name},
-						RefTable:   opt.Refer.Table.Name.O,
-						RefColumns: refCols,
-					})
-				}
-			}
+			s.warn("MySQL 8.0 ignores inline REFERENCES on %s.%s", tableName, c.Name)
 		}
 	}
 	if c.Collation == "" && c.Type == TypeString && defaultCollate != "" {
@@ -244,26 +295,31 @@ func parseMySQLColumnDef(col *ast.ColumnDef, tableName, defaultCollate string, s
 	return c
 }
 
-func parseMySQLTableConstraint(con *ast.Constraint, tableName string, s *Schema, warnings *[]string) {
+func parseMySQLTableConstraint(con *ast.Constraint, tableName string, s *ddlState) {
 	cols := make([]string, 0, len(con.Keys))
 	for _, k := range con.Keys {
-		if k.Column != nil {
-			cols = append(cols, k.Column.Name.O)
+		if k.Column == nil || k.Expr != nil || k.Length > 0 {
+			switch con.Tp {
+			case ast.ConstraintPrimaryKey, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex, ast.ConstraintForeignKey:
+				s.warn("skipped expression or prefix key %q on %s", con.Name, tableName)
+			}
+			return
 		}
+		cols = append(cols, k.Column.Name.O)
 	}
 	switch con.Tp {
 	case ast.ConstraintPrimaryKey:
 		if len(cols) > 0 {
-			s.Constraints = append(s.Constraints, Constraint{
+			s.add(Constraint{
 				Kind:    ConstraintPrimaryKey,
-				Name:    con.Name,
+				Name:    "PRIMARY",
 				Table:   tableName,
 				Columns: cols,
 			})
 		}
 	case ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex:
 		if len(cols) > 0 {
-			s.Constraints = append(s.Constraints, Constraint{
+			s.add(Constraint{
 				Kind:    ConstraintUnique,
 				Name:    con.Name,
 				Table:   tableName,
@@ -272,6 +328,10 @@ func parseMySQLTableConstraint(con *ast.Constraint, tableName string, s *Schema,
 		}
 	case ast.ConstraintForeignKey:
 		if con.Refer != nil && con.Refer.Table != nil {
+			if ns := con.Refer.Table.Schema.O; ns != "" && ns != s.Namespace {
+				s.warn("skipped foreign key %q on %s referencing a table outside the schema", con.Name, tableName)
+				return
+			}
 			refCols := make([]string, 0, len(con.Refer.IndexPartSpecifications))
 			for _, k := range con.Refer.IndexPartSpecifications {
 				if k.Column != nil {
@@ -279,7 +339,7 @@ func parseMySQLTableConstraint(con *ast.Constraint, tableName string, s *Schema,
 				}
 			}
 			if len(cols) > 0 && len(cols) == len(refCols) {
-				s.Constraints = append(s.Constraints, Constraint{
+				s.add(Constraint{
 					Kind:       ConstraintForeignKey,
 					Name:       con.Name,
 					Table:      tableName,
@@ -292,14 +352,14 @@ func parseMySQLTableConstraint(con *ast.Constraint, tableName string, s *Schema,
 	case ast.ConstraintCheck:
 		ce, ok := lowerMySQLCheckExpr(con.Expr)
 		if ok {
-			s.Constraints = append(s.Constraints, Constraint{
+			s.add(Constraint{
 				Kind:  ConstraintCheck,
 				Name:  con.Name,
 				Table: tableName,
 				Check: ce,
-			})
+			}).disabled = !con.Enforced
 		} else {
-			*warnings = append(*warnings, fmt.Sprintf("skipped unsupported table CHECK constraint %q on %s", con.Name, tableName))
+			s.warn("skipped unsupported CHECK constraint %q on %s", con.Name, tableName)
 		}
 	}
 }
@@ -439,6 +499,10 @@ func mysqlCheckLit(e ast.ExprNode) (*CheckLiteral, bool) {
 	case *ast.UnaryOperationExpr:
 		if n.Op == opcode.Minus {
 			lit, ok := mysqlCheckLit(n.V)
+			if ok && lit.Exact != "" {
+				lit.Exact = negateNumber(lit.Exact)
+				return lit, true
+			}
 			if ok && lit.IsInt {
 				lit.IntVal = -lit.IntVal
 				return lit, true
@@ -453,14 +517,14 @@ func mysqlCheckLit(e ast.ExprNode) (*CheckLiteral, bool) {
 		case test_driver.KindInt64:
 			return &CheckLiteral{IsInt: true, IntVal: n.Datum.GetInt64()}, true
 		case test_driver.KindUint64:
+			if n.Datum.GetUint64() > 1<<63-1 {
+				return &CheckLiteral{IsInt: true, Exact: strconv.FormatUint(n.Datum.GetUint64(), 10)}, true
+			}
 			return &CheckLiteral{IsInt: true, IntVal: int64(n.Datum.GetUint64())}, true
 		case test_driver.KindFloat32, test_driver.KindFloat64:
 			return &CheckLiteral{IsFloat: true, FloatVal: n.Datum.GetFloat64()}, true
 		case test_driver.KindMysqlDecimal:
-			f, err := strconv.ParseFloat(n.Datum.GetMysqlDecimal().String(), 64)
-			if err == nil {
-				return &CheckLiteral{IsFloat: true, FloatVal: f}, true
-			}
+			return &CheckLiteral{IsFloat: true, Exact: n.Datum.GetMysqlDecimal().String()}, true
 		case test_driver.KindString:
 			return &CheckLiteral{IsString: true, StrVal: n.Datum.GetString()}, true
 		}
@@ -469,28 +533,90 @@ func mysqlCheckLit(e ast.ExprNode) (*CheckLiteral, bool) {
 }
 
 func parsePostgresDDL(ddl string) (*Schema, []string, error) {
-	res, err := pg_query.Parse(ddl, pg_query.ParseDefault)
+	res, err := parsePGDump(ddl)
 	if err != nil {
 		return nil, nil, fmt.Errorf("postgres DDL syntax error: %w", err)
 	}
 
-	s := &Schema{}
-	var warnings []string
+	s := &ddlState{Schema: Schema{Dialect: dialect.Postgres, Namespace: "public"}}
+	explicitNamespace := false
+	scope := func(ns string) error {
+		if ns != "" && !explicitNamespace && len(s.Tables) == 0 {
+			s.Namespace = ns
+			explicitNamespace = true
+		}
+		return s.scope(ns)
+	}
 
 	for _, raw := range res.Stmts {
 		if raw.Stmt == nil {
 			continue
 		}
+		if set := raw.Stmt.GetVariableSetStmt(); set != nil && set.GetName() == "search_path" && len(set.GetArgs()) > 0 {
+			if err := scope(set.GetArgs()[0].GetAConst().GetSval().GetSval()); err != nil {
+				return nil, s.warnings, err
+			}
+			continue
+		}
+		if drop := raw.Stmt.GetDropStmt(); drop != nil {
+			for _, obj := range drop.GetObjects() {
+				parts := pgStringNodes(obj.GetList().GetItems())
+				if len(parts) == 0 {
+					continue
+				}
+				if len(parts) > 1 && parts[len(parts)-2] != s.Namespace {
+					continue
+				}
+				name := parts[len(parts)-1]
+				switch drop.GetRemoveType() {
+				case pg_query.ObjectType_OBJECT_TABLE:
+					s.dropTable(name)
+				case pg_query.ObjectType_OBJECT_INDEX:
+					s.dropKey("", name, ConstraintUnique, drop.GetBehavior() == pg_query.DropBehavior_DROP_CASCADE)
+				}
+			}
+			continue
+		}
+		if rename := raw.Stmt.GetRenameStmt(); rename != nil && rename.GetRelation() != nil {
+			rel := rename.GetRelation()
+			if err := scope(rel.GetSchemaname()); err != nil {
+				return nil, s.warnings, err
+			}
+			name := rel.GetRelname()
+			switch rename.GetRenameType() {
+			case pg_query.ObjectType_OBJECT_TABLE:
+				s.renameTable(name, rename.GetNewname())
+			case pg_query.ObjectType_OBJECT_COLUMN:
+				if tbl, ok := s.TableByName(name); ok {
+					s.changeColumn(tbl, rename.GetSubname(), rename.GetNewname())
+				}
+			case pg_query.ObjectType_OBJECT_TABCONSTRAINT:
+				if k := s.named(name, rename.GetSubname(), ""); k != nil {
+					k.Name = rename.GetNewname()
+				}
+			case pg_query.ObjectType_OBJECT_INDEX:
+				if k := s.named("", name, ConstraintUnique); k != nil {
+					k.Name = rename.GetNewname()
+				}
+			}
+			continue
+		}
 		if cs := raw.Stmt.GetCreateStmt(); cs != nil {
+			if err := scope(cs.GetRelation().GetSchemaname()); err != nil {
+				return nil, s.warnings, err
+			}
 			tableName := cs.GetRelation().GetRelname()
+			if _, ok := s.TableByName(tableName); ok && cs.GetIfNotExists() {
+				continue
+			}
 			tbl := Table{Name: tableName}
 
 			for _, elt := range cs.GetTableElts() {
 				if col := elt.GetColumnDef(); col != nil {
-					c := parsePostgresColumnDef(col, tableName, s, &warnings)
+					c := parsePostgresColumnDef(col, tableName, s)
 					tbl.Columns = append(tbl.Columns, c)
 				} else if con := elt.GetConstraint(); con != nil {
-					parsePostgresTableConstraint(con, tableName, s, &warnings)
+					parsePostgresConstraint(con, tableName, "", s)
 				}
 			}
 
@@ -499,6 +625,9 @@ func parsePostgresDDL(ddl string) (*Schema, []string, error) {
 		}
 
 		if at := raw.Stmt.GetAlterTableStmt(); at != nil && at.GetRelation() != nil {
+			if err := scope(at.GetRelation().GetSchemaname()); err != nil {
+				return nil, s.warnings, err
+			}
 			tableName := at.GetRelation().GetRelname()
 			tbl, ok := s.TableByName(tableName)
 			if !ok {
@@ -519,7 +648,7 @@ func parsePostgresDDL(ddl string) (*Schema, []string, error) {
 					}
 				}
 				if hasSchemaChange {
-					warnings = append(warnings, fmt.Sprintf("ignored ALTER TABLE on unknown table %q", tableName))
+					s.warn("ignored ALTER TABLE on unknown table %q", tableName)
 				}
 				continue
 			}
@@ -532,24 +661,50 @@ func parsePostgresDDL(ddl string) (*Schema, []string, error) {
 				switch cmd.GetSubtype() {
 				case pg_query.AlterTableType_AT_AddConstraint:
 					if con := cmd.GetDef().GetConstraint(); con != nil {
-						parsePostgresTableConstraint(con, tbl.Name, s, &warnings)
+						parsePostgresConstraint(con, tbl.Name, "", s)
+					}
+				case pg_query.AlterTableType_AT_DropConstraint:
+					s.dropKey(tbl.Name, cmd.GetName(), "", cmd.GetBehavior() == pg_query.DropBehavior_DROP_CASCADE)
+				case pg_query.AlterTableType_AT_AlterConstraint:
+					alter := cmd.GetDef().GetAtalterConstraint()
+					if alter.GetAlterEnforceability() {
+						if k := s.named(tbl.Name, alter.GetConname(), ""); k != nil {
+							k.disabled = !alter.GetIsEnforced()
+						} else {
+							s.warn("ignored ALTER on unknown constraint %q", alter.GetConname())
+						}
+					}
+				case pg_query.AlterTableType_AT_ValidateConstraint:
+					if k := s.named(tbl.Name, cmd.GetName(), ""); k != nil {
+						k.unvalidated = false
 					}
 				case pg_query.AlterTableType_AT_SetNotNull:
 					if c, _, found := tbl.ColumnByName(cmd.GetName()); found {
 						c.Nullable = false
+						s.dropColumnConstraint(tbl.Name, c.Name, ConstraintNotNull)
+						s.add(Constraint{Kind: ConstraintNotNull, Table: tbl.Name, Columns: []string{c.Name}})
 					}
 				case pg_query.AlterTableType_AT_DropNotNull:
 					if c, _, found := tbl.ColumnByName(cmd.GetName()); found {
 						c.Nullable = true
+						s.dropColumnConstraint(tbl.Name, c.Name, ConstraintNotNull)
+					}
+				case pg_query.AlterTableType_AT_AddIdentity:
+					if c, _, found := tbl.ColumnByName(cmd.GetName()); found {
+						c.Nullable = false
+						s.add(Constraint{Kind: ConstraintAutoInc, Table: tbl.Name, Columns: []string{c.Name}, StartValue: 1})
+					}
+				case pg_query.AlterTableType_AT_DropIdentity, pg_query.AlterTableType_AT_ColumnDefault:
+					s.dropColumnConstraint(tbl.Name, cmd.GetName(), ConstraintAutoInc)
+					if pgNextval(cmd.GetDef()) {
+						s.add(Constraint{Kind: ConstraintAutoInc, Table: tbl.Name, Columns: []string{cmd.GetName()}, StartValue: 1})
 					}
 				case pg_query.AlterTableType_AT_AddColumn:
 					if col := cmd.GetDef().GetColumnDef(); col != nil {
-						c := parsePostgresColumnDef(col, tbl.Name, s, &warnings)
-						if existing, _, found := tbl.ColumnByName(c.Name); found {
-							*existing = c
-						} else {
-							tbl.Columns = append(tbl.Columns, c)
+						if _, _, found := tbl.ColumnByName(col.GetColname()); found && cmd.GetMissingOk() {
+							continue
 						}
+						tbl.Columns = append(tbl.Columns, parsePostgresColumnDef(col, tbl.Name, s))
 					}
 				case pg_query.AlterTableType_AT_AlterColumnType:
 					if col := cmd.GetDef().GetColumnDef(); col != nil {
@@ -559,20 +714,11 @@ func parsePostgresDDL(ddl string) (*Schema, []string, error) {
 							existing.RawType = rawType
 							existing.BitWidth, existing.Precision, existing.Scale = ParseNumericSpec(rawType)
 							applyPGNumericTypmods(col.GetTypeName(), rawType, existing)
-							if coll := pgExtractCollation(col.GetCollClause()); coll != "" {
-								existing.Collation = coll
-							}
+							existing.Collation = pgExtractCollation(col.GetCollClause())
 						}
 					}
 				case pg_query.AlterTableType_AT_DropColumn:
-					dropName := strings.ToLower(cmd.GetName())
-					kept := tbl.Columns[:0]
-					for _, c := range tbl.Columns {
-						if strings.ToLower(c.Name) != dropName {
-							kept = append(kept, c)
-						}
-					}
-					tbl.Columns = kept
+					s.changeColumn(tbl, cmd.GetName(), "")
 				}
 			}
 			continue
@@ -580,26 +726,35 @@ func parsePostgresDDL(ddl string) (*Schema, []string, error) {
 
 		if is := raw.Stmt.GetIndexStmt(); is != nil {
 			// Non-partial CREATE UNIQUE INDEX on plain columns acts as a UNIQUE constraint.
-			if is.GetUnique() && is.GetWhereClause() == nil && is.GetRelation() != nil {
+			if is.GetUnique() && is.GetRelation() != nil {
+				if err := scope(is.GetRelation().GetSchemaname()); err != nil {
+					return nil, s.warnings, err
+				}
 				if tbl, ok := s.TableByName(is.GetRelation().GetRelname()); ok {
 					cols := make([]string, 0, len(is.GetIndexParams()))
-					allCols := true
+					allCols := is.GetWhereClause() == nil
 					for _, pn := range is.GetIndexParams() {
 						elem := pn.GetIndexElem()
-						if elem == nil || elem.GetName() == "" || elem.GetExpr() != nil {
+						if elem == nil || elem.GetName() == "" || elem.GetExpr() != nil || len(elem.GetCollation()) != 0 || len(elem.GetOpclass()) != 0 {
 							allCols = false
 							break
 						}
 						cols = append(cols, elem.GetName())
 					}
 					if allCols && len(cols) > 0 {
-						s.Constraints = append(s.Constraints, Constraint{
+						name := is.GetIdxname()
+						if name == "" {
+							name = tbl.Name + "_" + strings.Join(cols, "_") + "_idx"
+						}
+						s.add(Constraint{
 							Kind:             ConstraintUnique,
-							Name:             is.GetIdxname(),
+							Name:             name,
 							Table:            tbl.Name,
 							Columns:          cols,
 							NullsNotDistinct: is.GetNullsNotDistinct(),
 						})
+					} else {
+						s.warn("skipped unsupported unique index %q on %s", is.GetIdxname(), tbl.Name)
 					}
 				}
 			}
@@ -609,24 +764,21 @@ func parsePostgresDDL(ddl string) (*Schema, []string, error) {
 		// Benign pg_dump / migration statements: ignore silently.
 		if raw.Stmt.GetVariableSetStmt() != nil ||
 			raw.Stmt.GetSelectStmt() != nil ||
+			raw.Stmt.GetInsertStmt() != nil ||
 			raw.Stmt.GetCommentStmt() != nil ||
 			raw.Stmt.GetCreateSeqStmt() != nil ||
 			raw.Stmt.GetAlterSeqStmt() != nil ||
 			raw.Stmt.GetCreateExtensionStmt() != nil ||
 			raw.Stmt.GetCreateSchemaStmt() != nil ||
 			raw.Stmt.GetGrantStmt() != nil ||
-			raw.Stmt.GetAlterOwnerStmt() != nil ||
-			raw.Stmt.GetDropStmt() != nil {
+			raw.Stmt.GetAlterOwnerStmt() != nil {
 			continue
 		}
 
-		warnings = append(warnings, "ignored non-CREATE-TABLE statement in Postgres DDL")
+		s.warn("ignored non-CREATE-TABLE statement in Postgres DDL")
 	}
 
-	if err := s.Normalize(); err != nil {
-		return nil, warnings, err
-	}
-	return s, warnings, nil
+	return s.finish()
 }
 
 func applyPGNumericTypmods(tn *pg_query.TypeName, rawType string, c *Column) {
@@ -659,7 +811,12 @@ func pgExtractCollation(cc *pg_query.CollateClause) string {
 	return parts[len(parts)-1]
 }
 
-func parsePostgresColumnDef(col *pg_query.ColumnDef, tableName string, s *Schema, warnings *[]string) Column {
+func pgNextval(n *pg_query.Node) bool {
+	name := strings.Join(pgStringNodes(n.GetFuncCall().GetFuncname()), ".")
+	return name == "nextval" || name == "pg_catalog.nextval"
+}
+
+func parsePostgresColumnDef(col *pg_query.ColumnDef, tableName string, s *ddlState) Column {
 	rawType := pgTypeName(col.GetTypeName())
 	c := Column{
 		Name:      col.GetColname(),
@@ -671,147 +828,111 @@ func parsePostgresColumnDef(col *pg_query.ColumnDef, tableName string, s *Schema
 	c.BitWidth, c.Precision, c.Scale = ParseNumericSpec(rawType)
 	applyPGNumericTypmods(col.GetTypeName(), rawType, &c)
 	upperRaw := strings.ToUpper(rawType)
-	if upperRaw == "SERIAL" || upperRaw == "BIGSERIAL" || upperRaw == "SMALLSERIAL" {
+	switch upperRaw {
+	case "SERIAL", "BIGSERIAL", "SMALLSERIAL", "SERIAL2", "SERIAL4", "SERIAL8":
 		c.Nullable = false
-		s.Constraints = append(s.Constraints, Constraint{
+		s.add(Constraint{
 			Kind:       ConstraintAutoInc,
 			Table:      tableName,
 			Columns:    []string{c.Name},
 			StartValue: 1,
 		})
 	}
-	for idx, cn := range col.GetConstraints() {
+	var prev *ddlConstraint
+	for _, cn := range col.GetConstraints() {
 		con := cn.GetConstraint()
 		if con == nil {
 			continue
 		}
-		// PostgreSQL 18 represents `NOT ENFORCED` on column constraints as a
-		// following CONSTR_ATTR_NOT_ENFORCED attribute node.
-		notEnforced := con.GetSkipValidation() ||
-			(idx+1 < len(col.GetConstraints()) &&
-				col.GetConstraints()[idx+1].GetConstraint() != nil &&
-				col.GetConstraints()[idx+1].GetConstraint().GetContype() == pg_query.ConstrType_CONSTR_ATTR_NOT_ENFORCED)
-		if notEnforced {
-			*warnings = append(*warnings, fmt.Sprintf("ignored NOT ENFORCED / NOT VALID constraint on %s.%s", tableName, c.Name))
+		// Column attributes may include DEFERRABLE/INITIALLY DEFERRED
+		// between the actual FK node and its NOT ENFORCED attribute.
+		if con.GetContype() >= pg_query.ConstrType_CONSTR_ATTR_DEFERRABLE {
+			if prev != nil && con.GetContype() == pg_query.ConstrType_CONSTR_ATTR_NOT_ENFORCED {
+				prev.disabled = true
+			}
 			continue
 		}
+		prev = nil
 		switch con.GetContype() {
-		case pg_query.ConstrType_CONSTR_NOTNULL:
-			c.Nullable = false
 		case pg_query.ConstrType_CONSTR_NULL:
 			c.Nullable = true
-		case pg_query.ConstrType_CONSTR_PRIMARY:
-			c.Nullable = false
-			s.Constraints = append(s.Constraints, Constraint{
-				Kind:    ConstraintPrimaryKey,
-				Name:    con.GetConname(),
-				Table:   tableName,
-				Columns: []string{c.Name},
-			})
-		case pg_query.ConstrType_CONSTR_UNIQUE:
-			s.Constraints = append(s.Constraints, Constraint{
-				Kind:             ConstraintUnique,
-				Name:             con.GetConname(),
-				Table:            tableName,
-				Columns:          []string{c.Name},
-				NullsNotDistinct: con.GetNullsNotDistinct(),
-			})
 		case pg_query.ConstrType_CONSTR_IDENTITY:
 			c.Nullable = false
-			s.Constraints = append(s.Constraints, Constraint{
+			s.add(Constraint{
 				Kind:       ConstraintAutoInc,
 				Name:       con.GetConname(),
 				Table:      tableName,
 				Columns:    []string{c.Name},
 				StartValue: 1,
 			})
-		case pg_query.ConstrType_CONSTR_FOREIGN:
-			refCols := pgStringNodes(con.GetPkAttrs())
-			if con.GetPktable() != nil && len(refCols) == 1 {
-				s.Constraints = append(s.Constraints, Constraint{
-					Kind:       ConstraintForeignKey,
-					Name:       con.GetConname(),
-					Table:      tableName,
-					Columns:    []string{c.Name},
-					RefTable:   con.GetPktable().GetRelname(),
-					RefColumns: refCols,
-				})
+		case pg_query.ConstrType_CONSTR_DEFAULT:
+			if pgNextval(con.GetRawExpr()) {
+				s.add(Constraint{Kind: ConstraintAutoInc, Table: tableName, Columns: []string{c.Name}, StartValue: 1})
 			}
-		case pg_query.ConstrType_CONSTR_CHECK:
-			ce, ok := lowerPGCheckExpr(con.GetRawExpr())
-			if ok {
-				s.Constraints = append(s.Constraints, Constraint{
-					Kind:  ConstraintCheck,
-					Name:  con.GetConname(),
-					Table: tableName,
-					Check: ce,
-				})
-			} else {
-				*warnings = append(*warnings, fmt.Sprintf("skipped unsupported CHECK constraint on %s.%s", tableName, c.Name))
-			}
+		default:
+			prev = parsePostgresConstraint(con, tableName, c.Name, s)
 		}
 	}
 	return c
 }
 
-func parsePostgresTableConstraint(con *pg_query.Constraint, tableName string, s *Schema, warnings *[]string) {
-	if con.GetSkipValidation() ||
-		((con.GetContype() == pg_query.ConstrType_CONSTR_CHECK || con.GetContype() == pg_query.ConstrType_CONSTR_FOREIGN) && !con.GetIsEnforced()) {
-		*warnings = append(*warnings, fmt.Sprintf("ignored NOT ENFORCED / NOT VALID table constraint %q on %s", con.GetConname(), tableName))
-		return
-	}
+func parsePostgresConstraint(con *pg_query.Constraint, tableName, column string, s *ddlState) *ddlConstraint {
 	if con.GetWithoutOverlaps() || con.GetFkWithPeriod() || con.GetPkWithPeriod() {
-		*warnings = append(*warnings, fmt.Sprintf("ignored PostgreSQL 18 temporal WITHOUT OVERLAPS/PERIOD constraint %q on %s", con.GetConname(), tableName))
-		return
+		s.warn("ignored PostgreSQL 18 temporal WITHOUT OVERLAPS/PERIOD constraint %q on %s", con.GetConname(), tableName)
+		return nil
+	}
+	c := Constraint{Table: tableName, Name: con.GetConname(), Columns: pgStringNodes(con.GetKeys())}
+	if column != "" {
+		c.Columns = []string{column}
 	}
 	switch con.GetContype() {
-	case pg_query.ConstrType_CONSTR_PRIMARY:
-		cols := pgStringNodes(con.GetKeys())
-		if len(cols) > 0 {
-			s.Constraints = append(s.Constraints, Constraint{
-				Kind:    ConstraintPrimaryKey,
-				Name:    con.GetConname(),
-				Table:   tableName,
-				Columns: cols,
-			})
+	case pg_query.ConstrType_CONSTR_NOTNULL:
+		c.Kind = ConstraintNotNull
+	case pg_query.ConstrType_CONSTR_PRIMARY, pg_query.ConstrType_CONSTR_UNIQUE:
+		c.Kind = ConstraintUnique
+		if con.GetContype() == pg_query.ConstrType_CONSTR_PRIMARY {
+			c.Kind = ConstraintPrimaryKey
 		}
-	case pg_query.ConstrType_CONSTR_UNIQUE:
-		cols := pgStringNodes(con.GetKeys())
-		if len(cols) > 0 {
-			s.Constraints = append(s.Constraints, Constraint{
-				Kind:             ConstraintUnique,
-				Name:             con.GetConname(),
-				Table:            tableName,
-				Columns:          cols,
-				NullsNotDistinct: con.GetNullsNotDistinct(),
-			})
+		c.NullsNotDistinct = con.GetNullsNotDistinct()
+		if con.GetIndexname() != "" {
+			key := s.named(tableName, con.GetIndexname(), ConstraintUnique)
+			if key != nil {
+				key.Kind = c.Kind
+				if c.Name != "" {
+					key.Name = c.Name
+				}
+			}
+			return key
 		}
 	case pg_query.ConstrType_CONSTR_FOREIGN:
-		cols := pgStringNodes(con.GetFkAttrs())
-		refCols := pgStringNodes(con.GetPkAttrs())
-		if con.GetPktable() != nil && len(cols) > 0 && len(cols) == len(refCols) {
-			s.Constraints = append(s.Constraints, Constraint{
-				Kind:       ConstraintForeignKey,
-				Name:       con.GetConname(),
-				Table:      tableName,
-				Columns:    cols,
-				RefTable:   con.GetPktable().GetRelname(),
-				RefColumns: refCols,
-			})
+		if ns := con.GetPktable().GetSchemaname(); ns != "" && ns != s.Namespace {
+			s.warn("skipped foreign key %q on %s referencing a table outside the schema", c.Name, tableName)
+			return nil
 		}
+		c.Kind = ConstraintForeignKey
+		if column == "" {
+			c.Columns = pgStringNodes(con.GetFkAttrs())
+		}
+		c.RefTable = con.GetPktable().GetRelname()
+		c.RefColumns = pgStringNodes(con.GetPkAttrs())
 	case pg_query.ConstrType_CONSTR_CHECK:
-		ce, ok := lowerPGCheckExpr(con.GetRawExpr())
-		if ok {
-			s.Constraints = append(s.Constraints, Constraint{
-				Kind:  ConstraintCheck,
-				Name:  con.GetConname(),
-				Table: tableName,
-				Check: ce,
-			})
-		} else {
-			*warnings = append(*warnings, fmt.Sprintf("skipped unsupported table CHECK constraint %q on %s", con.GetConname(), tableName))
+		c.Kind = ConstraintCheck
+		c.Columns = nil
+		var ok bool
+		c.Check, ok = lowerPGCheckExpr(con.GetRawExpr())
+		if !ok {
+			s.warn("skipped unsupported CHECK constraint %q on %s", c.Name, tableName)
+			return nil
 		}
+	default:
+		return nil
 	}
+	key := s.add(c)
+	if c.Kind == ConstraintCheck || c.Kind == ConstraintForeignKey {
+		key.disabled = !con.GetIsEnforced()
+	}
+	key.unvalidated = con.GetSkipValidation() && !key.disabled
+	return key
 }
 
 func pgTypeName(tn *pg_query.TypeName) string {
@@ -907,17 +1028,26 @@ func lowerPGCheckExpr(n *pg_query.Node) (*CheckExpr, bool) {
 					return &CheckExpr{Op: flipCheckOp(op), Column: rCol, Literal: lit}, true
 				}
 			}
-		case pg_query.A_Expr_Kind_AEXPR_IN:
+		case pg_query.A_Expr_Kind_AEXPR_IN, pg_query.A_Expr_Kind_AEXPR_OP_ANY, pg_query.A_Expr_Kind_AEXPR_OP_ALL:
 			col, ok := pgColName(ae.GetLexpr())
 			if !ok {
 				return nil, false
 			}
-			lst := ae.GetRexpr().GetList()
-			if lst == nil {
+			items := ae.GetRexpr().GetList().GetItems()
+			if ae.GetKind() != pg_query.A_Expr_Kind_AEXPR_IN {
+				// pg_get_constraintdef rewrites IN to equality ANY and NOT IN to <> ALL.
+				op := strings.Join(pgStringNodes(ae.GetName()), "")
+				if ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_OP_ANY && op != "=" ||
+					ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_OP_ALL && op != "<>" {
+					return nil, false
+				}
+				items = ae.GetRexpr().GetAArrayExpr().GetElements()
+			}
+			if len(items) == 0 {
 				return nil, false
 			}
 			var lits []CheckLiteral
-			for _, item := range lst.GetItems() {
+			for _, item := range items {
 				lit, ok := pgCheckLit(item)
 				if !ok {
 					return nil, false
@@ -983,14 +1113,38 @@ func pgColName(n *pg_query.Node) (string, bool) {
 	return "", false
 }
 
+func negateNumber(s string) string {
+	if strings.HasPrefix(s, "-") {
+		return s[1:]
+	}
+	return "-" + s
+}
+
 func pgCheckLit(n *pg_query.Node) (*CheckLiteral, bool) {
 	if n == nil {
+		return nil, false
+	}
+	if cast := n.GetTypeCast(); cast != nil {
+		tn := cast.GetTypeName()
+		if len(tn.GetTypmods()) != 0 || len(tn.GetArrayBounds()) != 0 {
+			return nil, false
+		}
+		name := strings.Join(pgStringNodes(tn.GetNames()), ".")
+		lit, ok := pgCheckLit(cast.GetArg())
+		if ok && ((name == "text" || name == "pg_catalog.text") && lit.IsString ||
+			(name == "numeric" || name == "pg_catalog.numeric") && lit.IsInt) {
+			return lit, true
+		}
 		return nil, false
 	}
 	if ae := n.GetAExpr(); ae != nil && ae.GetLexpr() == nil {
 		op := strings.Join(pgStringNodes(ae.GetName()), "")
 		if op == "-" {
 			lit, ok := pgCheckLit(ae.GetRexpr())
+			if ok && lit.Exact != "" {
+				lit.Exact = negateNumber(lit.Exact)
+				return lit, true
+			}
 			if ok && lit.IsInt {
 				lit.IntVal = -lit.IntVal
 				return lit, true
@@ -1006,10 +1160,7 @@ func pgCheckLit(n *pg_query.Node) (*CheckLiteral, bool) {
 			return &CheckLiteral{IsInt: true, IntVal: int64(iv.GetIval())}, true
 		}
 		if fv := ac.GetFval(); fv != nil {
-			f, err := strconv.ParseFloat(fv.GetFval(), 64)
-			if err == nil {
-				return &CheckLiteral{IsFloat: true, FloatVal: f}, true
-			}
+			return &CheckLiteral{IsFloat: true, Exact: fv.GetFval()}, true
 		}
 		if sv := ac.GetSval(); sv != nil {
 			return &CheckLiteral{IsString: true, StrVal: sv.GetSval()}, true

@@ -6,7 +6,6 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,17 +16,20 @@ import (
 
 // SymVal is a symbolic SQL value with 3-valued NULL tracking and optional numeric/collation metadata.
 type SymVal struct {
-	IsNull        Term
-	Val           Term
-	Type          schema.DataType
-	BitWidth      int
-	Precision     int
-	Scale         int
-	HasFixedScale bool
-	ScaledInt     Term   // underlying exact integer when HasFixedScale is true (val * 10^Scale == to_real(ScaledInt))
-	Collation     string // optional column collation
-	CaseSensitive bool   // effective case sensitivity for TypeString
-	ExplicitCase  bool   // true when CaseSensitive comes from a schema column/collation rather than a bare literal
+	IsNull          Term
+	Val             Term
+	Type            schema.DataType
+	BitWidth        int
+	Unsigned        bool
+	Precision       int
+	Scale           int
+	HasFixedScale   bool
+	ScaledInt       Term   // underlying exact integer when HasFixedScale is true (val * 10^Scale == to_real(ScaledInt))
+	Collation       string // optional column collation
+	CaseSensitive   bool   // effective case sensitivity for TypeString
+	ExplicitCase    bool   // true when CaseSensitive comes from a schema column/collation rather than a bare literal
+	ExplicitCollate bool   // expression-level COLLATE takes precedence over column defaults
+	json            *jsonShape
 }
 
 // SymArray models a bounded symbolic SQL array parameter (e.g. $1::uuid[] or sqlc.slice).
@@ -42,6 +44,18 @@ type SymArray struct {
 type SymTuple struct {
 	Del  Term
 	Cols []SymVal
+	why  *lineage
+
+	// Temporary expression scope, only set on copies used during evaluation.
+	group     *groupScope
+	windows   map[*ir.WindowExpr][]SymVal
+	windowIdx int
+}
+
+type groupScope struct {
+	rows   []SymTuple
+	member []Term
+	active Term
 }
 
 // SymRel is a bounded symbolic relation.
@@ -57,11 +71,15 @@ type VerifyRequest struct {
 	Q1               ir.Query
 	Q2               ir.Query
 	Bound            int
+	TableBounds      map[string]int // case-insensitive per-table caps, including zero
+	MaxEncodingCost  int64          // zero uses DefaultMaxEncodingCost
 	UseListSemantics bool
 	StrictNumeric    bool
 	CheckOverflow    bool
 	ExcludedModels   []ExcludedDB
 	Timeout          time.Duration
+	Parameters       *ParameterDomain
+	ArrayBound       int
 }
 
 // VerifyOutcome is the result of running VeriEQL at a single bound N.
@@ -71,11 +89,14 @@ type VerifyOutcome struct {
 	Counterexample *Counterexample
 	Elapsed        time.Duration
 	ErrMsg         string
+	EncodingCost   int64
+	ProofScope     *ProofScope
 }
 
 // Engine executes VeriEQL bounded equivalence verification using Z3.
 type Engine struct {
-	Solver *Solver
+	Solver   *Solver
+	sessions map[int]*session
 }
 
 func NewEngine(z3Binary string) *Engine {
@@ -84,14 +105,56 @@ func NewEngine(z3Binary string) *Engine {
 
 // VerifyAtBound encodes (Q1, Q2, Schema, ICs) at cardinality bound 0..N and invokes Z3.
 func (eng *Engine) VerifyAtBound(ctx context.Context, req VerifyRequest) VerifyOutcome {
+	plan, err := planEncoding(req)
+	if err != nil {
+		return VerifyOutcome{Bound: req.Bound, Status: StatusError, ErrMsg: err.Error()}
+	}
+	return eng.solveScoped(ctx, plan)
+}
+
+func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutcome {
+	req := plan.req
+	budget := req.MaxEncodingCost
+	if budget == 0 {
+		budget = DefaultMaxEncodingCost
+	}
+	if plan.cost > budget || plan.cost == math.MaxInt64 {
+		return VerifyOutcome{Bound: req.Bound, Status: StatusUnknown, EncodingCost: plan.cost,
+			ErrMsg: fmt.Sprintf("estimated encoding cost %d exceeds budget %d; reduce the bound or set table bounds", plan.cost, budget)}
+	}
+	if err := ctx.Err(); err != nil {
+		return VerifyOutcome{Bound: req.Bound, Status: StatusTimeout, ErrMsg: err.Error(), EncodingCost: plan.cost}
+	}
 	enc := newEncoder(req)
+	enc.keyJoins = plan.keyJoins
 	r1, r2, err := enc.encodeAll()
 	if err != nil {
 		return VerifyOutcome{
-			Bound:  req.Bound,
-			Status: StatusError,
-			ErrMsg: err.Error(),
+			Bound:        req.Bound,
+			Status:       StatusError,
+			ErrMsg:       err.Error(),
+			EncodingCost: plan.cost,
 		}
+	}
+
+	if plan.proofOnly {
+		// A locally comparable coercion (e.g. date to timestamp) is not
+		// necessarily interchangeable in the parent's expression.
+		attrs := req.Q1.OutputAttrs()
+		for _, rel := range []*SymRel{r1, r2} {
+			if !slices.Equal(rel.Attrs, attrs) {
+				return VerifyOutcome{Status: StatusUnknown}
+			}
+			for _, row := range rel.Rows {
+				for i, col := range row.Cols {
+					if col.Type != attrs[i].Type || col.Val.Sort != dataTypeToSort(col.Type) {
+						return VerifyOutcome{Status: StatusUnknown}
+					}
+				}
+			}
+		}
+		res := eng.solve(ctx, enc.sc, nil, req.Bound, req.Timeout)
+		return VerifyOutcome{Bound: req.Bound, Status: res.Status, Elapsed: res.Elapsed, EncodingCost: plan.cost}
 	}
 
 	// Collect all symbolic variables we need from Z3 if `sat` (counterexample).
@@ -110,49 +173,54 @@ func (eng *Engine) VerifyAtBound(ctx context.Context, req VerifyRequest) VerifyO
 			}
 		}
 	}
-	for _, pname := range enc.paramOrder {
-		pv := enc.params[pname]
-		if !isConstTerm(pv.IsNull) {
-			evalVars = append(evalVars, pv.IsNull.Raw)
-		}
-		if !isConstTerm(pv.Val) {
-			evalVars = append(evalVars, pv.Val.Raw)
-		}
+	evalVars = append(evalVars, enc.parameterVars()...)
+	enc.q1OutSym = enc.bindOutputVars("q1", r1.Rows, &evalVars)
+	enc.q2OutSym = enc.bindOutputVars("q2", r2.Rows, &evalVars)
+	for i := range enc.collections {
+		list := &enc.collections[i]
+		list.bound = enc.bindOutputVars(fmt.Sprintf("seq%d", i), list.rows, &evalVars)
 	}
-	for _, aname := range enc.arrayOrder {
-		arr := enc.arrays[aname]
-		if !isConstTerm(arr.IsNull) {
-			evalVars = append(evalVars, arr.IsNull.Raw)
-		}
-		for _, el := range arr.Elems {
-			evalVars = append(evalVars, el.Del.Raw)
-			if !isConstTerm(el.Cols[0].IsNull) {
-				evalVars = append(evalVars, el.Cols[0].IsNull.Raw)
-			}
-			if !isConstTerm(el.Cols[0].Val) {
-				evalVars = append(evalVars, el.Cols[0].Val.Raw)
-			}
-		}
+	if enc.tieVar != "" {
+		evalVars = append(evalVars, enc.tieVar)
 	}
-	q1Vars := enc.bindOutputVars("q1", r1)
-	q2Vars := enc.bindOutputVars("q2", r2)
-	evalVars = append(evalVars, q1Vars...)
-	evalVars = append(evalVars, q2Vars...)
 	if enc.q1ErrVar != "" {
 		evalVars = append(evalVars, enc.q1ErrVar)
 	}
 	if enc.q2ErrVar != "" {
 		evalVars = append(evalVars, enc.q2ErrVar)
 	}
+	if enc.rewriteLimitErrorVar != "" {
+		evalVars = append(evalVars, enc.rewriteLimitErrorVar)
+	}
+	evalVars = append(evalVars, enc.trace.vars...)
 
-	scriptStr := enc.sc.Render(evalVars)
-	res := eng.Solver.Solve(ctx, scriptStr, req.Timeout)
+	res := eng.solve(ctx, enc.sc, evalVars, req.Bound, req.Timeout)
+	if res.Status == StatusSat && enc.tieVar != "" && res.Values[enc.tieVar].BoolVal {
+		// An ordering tie with unequal payloads is not a counterexample.
+		// Try to find a deterministic witness before returning inconclusive.
+		enc.sc.Assert(Not(Var(enc.tieVar, SortBool)))
+		remaining := req.Timeout
+		if remaining > 0 {
+			remaining -= res.Elapsed
+			if remaining <= 0 {
+				return VerifyOutcome{Bound: req.Bound, Status: StatusTimeout, Elapsed: res.Elapsed}
+			}
+		}
+		again := eng.solve(ctx, enc.sc, evalVars, req.Bound, remaining)
+		again.Elapsed += res.Elapsed
+		res = again
+		if res.Status == StatusUnsat {
+			res.Status = StatusUnknown
+			res.ErrMsg = "aggregate ORDER BY can tie on different values; add a unique tie-breaker"
+		}
+	}
 
 	out := VerifyOutcome{
-		Bound:   req.Bound,
-		Status:  res.Status,
-		Elapsed: res.Elapsed,
-		ErrMsg:  res.ErrMsg,
+		Bound:        req.Bound,
+		Status:       res.Status,
+		Elapsed:      res.Elapsed,
+		ErrMsg:       res.ErrMsg,
+		EncodingCost: plan.cost,
 	}
 	if res.Status == StatusSat {
 		out.Counterexample = enc.decodeCounterexample(res.Values, r1, r2)
@@ -163,37 +231,45 @@ func (eng *Engine) VerifyAtBound(ctx context.Context, req VerifyRequest) VerifyO
 type encoder struct {
 	req        VerifyRequest
 	sc         *Script
+	keyJoins   map[*ir.Join]bool
 	baseTables map[string]*SymRel
 	tableOrder []string
 	cteEnv     map[string]*SymRel
 	outerRows  []SymTuple
+	subqueries map[ir.Query]*subqueryMemo
+	trace      provenance
 
-	// Overflow tracking when CheckOverflow is enabled.
-	curQuery     int
-	activeRowDel Term
-	q1Overflows  []Term
-	q2Overflows  []Term
-	q1ErrVar     string
-	q2ErrVar     string
+	curQuery             int
+	active               Term // execution guard including outer rows and conditional branches
+	errors               [2]Term
+	q1ErrVar             string
+	q2ErrVar             string
+	rewriteLimitErrors   []Term
+	rewriteLimitErrorVar string
+	parameterPredicate   bool
 
-	// Interned string, date, and timestamp literals so Z3 operates purely over Ints.
-	strToID    map[string]int64
-	idToStr    map[int64]string
-	strLowerID map[int64]int64 // maps interned string ID -> interned lowercase ID
-	usedStrCI  bool
-	nextStr    int64
+	// String IDs are identities, not order keys.
+	strToID       map[string]int64
+	idToStr       map[int64]string
+	stringKeys    map[string]stringCollation
+	usedTextBytes bool
+	nextStr       int64
 
 	dateToID      map[string]int64
 	idToDate      map[int64]string
 	tsToID        map[string]int64
 	idToTimestamp map[int64]string
-	nextDate      int64
+	literalErr    error
 
 	// Universally quantified symbolic scalar parameters ($1, ?, sqlc.arg/narg) & arrays.
 	params     map[string]SymVal
 	paramOrder []string
 	arrays     map[string]*SymArray
 	arrayOrder []string
+
+	collections []orderedCollection
+	ties        []Term
+	tieVar      string
 
 	q1OutSym []boundRow
 	q2OutSym []boundRow
@@ -209,18 +285,20 @@ type boundRow struct {
 func newEncoder(req VerifyRequest) *encoder {
 	return &encoder{
 		req:           req,
+		active:        True,
+		errors:        [2]Term{Zero, Zero},
 		sc:            NewScript(),
 		baseTables:    make(map[string]*SymRel),
 		cteEnv:        make(map[string]*SymRel),
+		subqueries:    make(map[ir.Query]*subqueryMemo),
 		strToID:       make(map[string]int64),
 		idToStr:       make(map[int64]string),
-		strLowerID:    make(map[int64]int64),
+		stringKeys:    make(map[string]stringCollation),
 		nextStr:       1,
 		dateToID:      make(map[string]int64),
 		idToDate:      make(map[int64]string),
 		tsToID:        make(map[string]int64),
 		idToTimestamp: make(map[int64]string),
-		nextDate:      1,
 		params:        make(map[string]SymVal),
 		arrays:        make(map[string]*SymArray),
 	}
@@ -234,43 +312,7 @@ func (e *encoder) internString(s string) int64 {
 	e.nextStr++
 	e.strToID[s] = id
 	e.idToStr[id] = s
-
-	lower := strings.ToLower(s)
-	if lower == s {
-		e.strLowerID[id] = id
-	} else {
-		lid := e.internString(lower)
-		e.strLowerID[id] = lid
-	}
 	return id
-}
-
-func (e *encoder) strCI(t Term) Term {
-	// Fast-path: if t is a known interned literal ID, fold directly to its lowercased ID!
-	if iv, err := strconv.ParseInt(t.Raw, 10, 64); err == nil {
-		if lid, ok := e.strLowerID[iv]; ok {
-			return IntLit(lid)
-		}
-	}
-	e.usedStrCI = true
-	e.sc.DeclareFun("str_ci", []Sort{SortInt}, SortInt)
-	return ApplyFun("str_ci", SortInt, t)
-}
-
-func (e *encoder) emitStrCIAxioms() {
-	if !e.usedStrCI {
-		return
-	}
-	e.sc.DeclareFun("str_ci", []Sort{SortInt}, SortInt)
-	ids := make([]int64, 0, len(e.strLowerID))
-	for id := range e.strLowerID {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		lid := e.strLowerID[id]
-		e.sc.Assert(Eq(ApplyFun("str_ci", SortInt, IntLit(id)), IntLit(lid)))
-	}
 }
 
 func (e *encoder) internDate(s string) int64 {
@@ -284,11 +326,8 @@ func (e *encoder) internDate(s string) int64 {
 		e.idToDate[days] = t.UTC().Format("2006-01-02")
 		return days
 	}
-	id := e.nextDate
-	e.nextDate++
-	e.dateToID[s] = id
-	e.idToDate[id] = s
-	return id
+	e.literalErr = fmt.Errorf("unsupported date literal %q", s)
+	return 0
 }
 
 func (e *encoder) internTimestamp(s string) int64 {
@@ -302,11 +341,8 @@ func (e *encoder) internTimestamp(s string) int64 {
 		e.idToTimestamp[us] = s
 		return us
 	}
-	id := e.nextDate
-	e.nextDate++
-	e.tsToID[s] = id
-	e.idToTimestamp[id] = s
-	return id
+	e.literalErr = fmt.Errorf("unsupported timestamp literal %q", s)
+	return 0
 }
 
 func parseSQLDateOrTimestamp(s string) (time.Time, bool) {
@@ -323,7 +359,7 @@ func parseSQLDateOrTimestamp(s string) (time.Time, bool) {
 		"2006-01-02",
 	}
 	for _, layout := range layouts {
-		if t, err := time.Parse(layout, trimmed); err == nil {
+		if t, err := time.Parse(layout, trimmed); err == nil && t.Nanosecond()%1000 == 0 {
 			return t, true
 		}
 	}
@@ -331,6 +367,9 @@ func parseSQLDateOrTimestamp(s string) (time.Time, bool) {
 }
 
 func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
+	if err := e.encodeParameters(); err != nil {
+		return nil, nil, err
+	}
 	// 1. Discover referenced base tables (+ transitive FK target tables).
 	needed := e.collectNeededTables()
 	e.tableOrder = needed
@@ -344,26 +383,30 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 		e.createBaseTable(tbl)
 	}
 
-	// 3. Encode integrity constraints (PK, UNIQUE, FK, CHECK, AUTO_INCREMENT) and CEGAR exclusions.
+	// 3. Encode integrity constraints (PK, UNIQUE, FK, CHECK, AUTO_INCREMENT).
 	if err := e.encodeIntegrityConstraints(); err != nil {
 		return nil, nil, err
 	}
-	e.encodeExcludedModels()
 
 	// 4. Symbolically execute Q1 and Q2.
 	e.curQuery = 1
-	e.activeRowDel = False
 	r1, err := e.evalQuery(e.req.Q1)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode q1: %w", err)
 	}
 	e.curQuery = 2
-	e.activeRowDel = False
 	r2, err := e.evalQuery(e.req.Q2)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode q2: %w", err)
 	}
 	e.curQuery = 0
+	// Parameters are discovered lazily while evaluating both queries.
+	if err := e.encodeExcludedModels(); err != nil {
+		return nil, nil, err
+	}
+	if e.literalErr != nil {
+		return nil, nil, e.literalErr
+	}
 
 	// 5. Assert non-equivalence: NOT equiv(r1, r2) so SAT = counterexample, UNSAT = equivalent up to bound N.
 	var eqFormula Term
@@ -372,20 +415,33 @@ func (e *encoder) encodeAll() (*SymRel, *SymRel, error) {
 	} else {
 		eqFormula = e.encodeBagEquivalence(r1, r2)
 	}
-	if e.req.CheckOverflow && (len(e.q1Overflows) > 0 || len(e.q2Overflows) > 0) {
-		q1Err := e.sc.DeclareConst("out_q1_overflow", SortBool)
-		q2Err := e.sc.DeclareConst("out_q2_overflow", SortBool)
-		e.sc.Assert(Eq(q1Err, Or(e.q1Overflows...)))
-		e.sc.Assert(Eq(q2Err, Or(e.q2Overflows...)))
+	if e.errors[0] != Zero || e.errors[1] != Zero {
+		q1Err := e.sc.DeclareConst("out_q1_error", SortInt)
+		q2Err := e.sc.DeclareConst("out_q2_error", SortInt)
+		e.sc.Assert(Eq(q1Err, e.errors[0]))
+		e.sc.Assert(Eq(q2Err, e.errors[1]))
 		e.q1ErrVar = q1Err.Raw
 		e.q2ErrVar = q2Err.Raw
 		eqFormula = And(
 			Eq(q1Err, q2Err),
-			Implies(And(Not(q1Err), Not(q2Err)), eqFormula),
+			Implies(Eq(q1Err, Zero), eqFormula),
 		)
 	}
-	e.sc.Assert(Not(eqFormula))
-	e.emitStrCIAxioms()
+	if len(e.rewriteLimitErrors) > 0 {
+		invalid := e.sc.DeclareConst("out_q2_invalid_limit", SortBool)
+		e.sc.Assert(Eq(invalid, Or(e.rewriteLimitErrors...)))
+		e.rewriteLimitErrorVar = invalid.Raw
+		eqFormula = And(Not(invalid), eqFormula)
+	}
+	if len(e.ties) > 0 {
+		tie := e.sc.DeclareConst("ambiguous_aggregate_order", SortBool)
+		e.sc.Assert(Eq(tie, Or(e.ties...)))
+		e.tieVar = tie.Raw
+		e.sc.Assert(Or(tie, Not(eqFormula)))
+	} else {
+		e.sc.Assert(Not(eqFormula))
+	}
+	e.emitStringAxioms()
 
 	return r1, r2, nil
 }
@@ -424,6 +480,7 @@ func (e *encoder) collectNeededTables() []string {
 			walkExpr(n.Arg)
 		case *ir.WindowExpr:
 			walkExpr(n.Arg)
+			walkExpr(n.Default)
 			for _, p := range n.PartitionBy {
 				walkExpr(p)
 			}
@@ -446,6 +503,10 @@ func (e *encoder) collectNeededTables() []string {
 			walk(n.Subquery)
 		case *ir.AggExpr:
 			walkExpr(n.Arg)
+			walkExpr(n.Filter)
+			for _, k := range n.OrderBy {
+				walkExpr(k.Expr)
+			}
 		case *ir.FuncExpr:
 			for _, a := range n.Args {
 				walkExpr(a)
@@ -460,9 +521,17 @@ func (e *encoder) collectNeededTables() []string {
 			return
 		}
 		switch n := q.(type) {
+		case *ir.ArrayScan:
+			n.WalkInputs(walkExpr)
 		case *ir.Scan:
 			if _, ok := e.req.Schema.TableByName(n.Table); ok {
 				seen[strings.ToLower(n.Table)] = true
+			}
+		case *ir.Values:
+			for _, row := range n.Rows {
+				for _, ex := range row {
+					walkExpr(ex)
+				}
 			}
 		case *ir.Filter:
 			walk(n.Input)
@@ -541,14 +610,15 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 			Type:      c.Type,
 			Nullable:  c.Nullable,
 			BitWidth:  c.BitWidth,
+			Unsigned:  c.Unsigned,
 			Precision: c.Precision,
 			Scale:     c.Scale,
 			Collation: c.Collation,
 		}
 	}
 
-	rows := make([]SymTuple, e.req.Bound)
-	for i := 0; i < e.req.Bound; i++ {
+	rows := make([]SymTuple, e.req.tableBound(tbl.Name))
+	for i := range rows {
 		del := e.sc.DeclareConst(fmt.Sprintf("del_%s_%d", sanitizeSMT(tbl.Name), i), SortBool)
 		cols := make([]SymVal, len(tbl.Columns))
 		for j, c := range tbl.Columns {
@@ -565,11 +635,15 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 				Val:           val,
 				Type:          c.Type,
 				BitWidth:      c.BitWidth,
+				Unsigned:      c.Unsigned,
 				Precision:     c.Precision,
 				Scale:         c.Scale,
 				Collation:     c.Collation,
 				CaseSensitive: c.IsCaseSensitive(e.req.Dialect),
 				ExplicitCase:  c.Type == schema.TypeString,
+			}
+			if strings.EqualFold(c.RawType, "jsonb") || strings.EqualFold(c.RawType, "json") {
+				cols[j].json = &jsonShape{}
 			}
 
 			// Canonicalize deleted rows and NULL values to eliminate redundant Z3 search states.
@@ -578,10 +652,10 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 			if c.Nullable {
 				e.sc.Assert(Implies(isNull, Eq(val, zeroVal)))
 			}
-			e.applyNumericColumnBounds(tbl.Name, i, c, del, isNull, &cols[j])
+			e.applyNumericBounds(del, &cols[j])
 			e.applyTemporalColumnBounds(c, del, isNull, val)
 		}
-		rows[i] = SymTuple{Del: del, Cols: cols}
+		rows[i] = SymTuple{Del: del, Cols: cols, why: &lineage{source: RowRef{Table: strings.ToLower(tbl.Name), Row: i}}}
 
 		// Symmetry breaking for 0..N cardinality: active rows always form a prefix [0..k-1].
 		if i > 0 {
@@ -593,19 +667,8 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 }
 
 func (e *encoder) applyTemporalColumnBounds(c schema.Column, del, isNull, val Term) {
-	activeNonNull := And(Not(del), Not(isNull))
-	switch c.Type {
-	case schema.TypeDate:
-		// 1000-01-01 .. 9999-12-31 in days since 1970-01-01 (valid in both PG and MySQL).
-		e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(-354285)), Lte(val, IntLit(2932896)))))
-	case schema.TypeTimestamp:
-		// Valid UTC microseconds: MySQL TIMESTAMP is 1970-01-01 00:00:01 .. 2038-01-19 03:14:07;
-		// DATETIME / PG TIMESTAMP comfortably cover 1970-01-01 .. 9999-12-31.
-		if e.req.Dialect == dialect.MySQL && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(c.RawType)), "TIMESTAMP") {
-			e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(1000000)), Lte(val, IntLit(2147483647000000)))))
-		} else {
-			e.sc.Assert(Implies(activeNonNull, And(Gte(val, IntLit(0)), Lte(val, IntLit(253402300799000000)))))
-		}
+	if c.Type == schema.TypeDate || c.Type == schema.TypeTimestamp {
+		e.sc.Assert(Implies(And(Not(del), Not(isNull)), e.temporalInRange(c, val)))
 	}
 }
 
@@ -733,24 +796,9 @@ func (e *encoder) encodeIntegrityConstraints() error {
 			}
 
 		case schema.ConstraintAutoInc:
-			if len(c.Columns) != 1 {
-				continue
-			}
-			idx := colIdx(c.Columns[0])
-			if idx < 0 || rel.Rows[0].Cols[idx].Val.Sort != SortInt {
-				continue
-			}
-			startVal := c.StartValue
-			if startVal <= 0 {
-				startVal = 1
-			}
-			for i := 0; i < len(rel.Rows); i++ {
-				e.sc.Assert(Implies(Not(rel.Rows[i].Del), And(Not(rel.Rows[i].Cols[idx].IsNull), Gte(rel.Rows[i].Cols[idx].Val, IntLit(startVal)))))
-				if i > 0 {
-					e.sc.Assert(Implies(And(Not(rel.Rows[i-1].Del), Not(rel.Rows[i].Del)),
-						Lt(rel.Rows[i-1].Cols[idx].Val, rel.Rows[i].Cols[idx].Val)))
-				}
-			}
+			// A generator is not a constraint on stored values or row order.
+			// Actual NOT NULL and key constraints are modeled separately.
+			continue
 
 		case schema.ConstraintCheck:
 			if c.Check == nil {
@@ -786,6 +834,17 @@ func (e *encoder) evalCheckExpr(chk *schema.CheckExpr, tbl *schema.Table, row Sy
 			return nullValOfType(colType)
 		}
 		switch {
+		case lit.Exact != "":
+			tp := schema.TypeFloat
+			if lit.IsInt {
+				tp = schema.TypeInt
+			}
+			value, ok := exactNumber(lit.Exact, dataTypeToSort(tp))
+			if !ok {
+				e.literalErr = fmt.Errorf("invalid numeric CHECK literal %q", lit.Exact)
+				return nullValOfType(tp)
+			}
+			return SymVal{IsNull: False, Val: value, Type: tp}
 		case lit.IsBool:
 			return SymVal{IsNull: False, Val: BoolLit(lit.BoolVal), Type: schema.TypeBool}
 		case lit.IsInt:
@@ -903,7 +962,55 @@ func (e *encoder) evalCheckExpr(chk *schema.CheckExpr, tbl *schema.Table, row Sy
 	}
 }
 
+// An expression's IR node is shared by all its outer rows, but not across
+// encoders/bounds. A nil entry marks a plan that depends on the caller.
+type subqueryMemo struct {
+	rel      *SymRel
+	rejected []rejection
+}
+
+func (e *encoder) evalSubquery(q ir.Query, row SymTuple) (*SymRel, error) {
+	memo, known := e.subqueries[q]
+	if !known && !e.req.CheckOverflow && len(e.cteEnv) == 0 {
+		p := encodingPlan{req: e.req, closed: true}
+		p.query(q, 1)
+		if p.closed && !p.hasSort {
+			memo = &subqueryMemo{}
+		}
+		e.subqueries[q] = memo
+	}
+	if memo == nil || len(e.cteEnv) != 0 {
+		e.outerRows = append(e.outerRows, row)
+		sub, err := e.evalQuery(q)
+		e.outerRows = e.outerRows[:len(e.outerRows)-1]
+		return sub, err
+	}
+	if memo.rel == nil {
+		// Closed plans cannot raise guarded errors. Materialize lineage
+		// independently of the first outer row (which may be deleted).
+		outer, start := e.active, len(e.trace.rejected)
+		e.active = True
+		rel, err := e.evalQuery(q)
+		e.active = outer
+		if err != nil {
+			return nil, err
+		}
+		memo.rel = rel
+		memo.rejected = append([]rejection(nil), e.trace.rejected[start:]...)
+		e.trace.rejected = e.trace.rejected[:start]
+	}
+	for _, r := range memo.rejected {
+		r.query = e.curQuery
+		r.inputDel = e.observe(Or(Not(e.active), Var(r.inputDel, SortBool)))
+		e.trace.rejected = append(e.trace.rejected, r)
+	}
+	return memo.rel, nil
+}
+
 func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
+	// Expression subqueries attach to their enclosing operator only.
+	mark := len(e.trace.subqueries)
+	defer func() { e.trace.subqueries = e.trace.subqueries[:mark] }()
 	switch n := q.(type) {
 	case *ir.With:
 		saved := make(map[string]*SymRel, len(e.cteEnv))
@@ -931,6 +1038,9 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		}
 		return &SymRel{Attrs: n.Attrs, Rows: baseRel.Rows}, nil
 
+	case *ir.ArrayScan:
+		return e.evalArrayScan(n)
+
 	case *ir.Values:
 		rows := make([]SymTuple, len(n.Rows))
 		emptyTuple := SymTuple{Del: False}
@@ -943,7 +1053,7 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 				}
 				cols[j] = e.coerceType(v, n.Attrs[j].Type)
 			}
-			rows[i] = SymTuple{Del: False, Cols: cols}
+			rows[i] = SymTuple{Del: False, Cols: cols, why: derive("VALUES")}
 		}
 		return &SymRel{Attrs: n.Attrs, Rows: rows}, nil
 
@@ -961,20 +1071,25 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		}
 		rows := make([]SymTuple, len(in.Rows))
 		for i, r := range in.Rows {
-			e.activeRowDel = r.Del
+			mark := len(e.trace.subqueries)
 			pred, err := e.evalExpr(n.Pred, r)
 			if err != nil {
-				e.activeRowDel = False
 				return nil, err
 			}
 			predTrue := And(Not(pred.IsNull), toBoolTerm(pred.Val))
 			del := e.sc.Bind("fdel", Or(r.Del, Not(predTrue)))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			why := e.trace.finish("WHERE", r.why, mark)
+			e.recordRejection(why, r.Del, del, pred.IsNull)
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: why}
 		}
-		e.activeRowDel = False
 		return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
 
 	case *ir.Project:
+		if j, ok := n.Input.(*ir.Join); ok {
+			if fields := directProjection(n, j); fields != nil {
+				return e.evalJoin(j, n.Attrs, fields)
+			}
+		}
 		in, err := e.evalQuery(n.Input)
 		if err != nil {
 			return nil, err
@@ -987,23 +1102,28 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 			}
 		}
 		if hasWin {
-			return e.evalProjectWithWindows(n, in)
+			out, err := e.evalProjectWithWindows(n, in)
+			if err != nil {
+				return nil, err
+			}
+			for i := range out.Rows {
+				out.Rows[i].why = derive("WINDOW", in.Rows[i].why)
+			}
+			return out, nil
 		}
 		rows := make([]SymTuple, len(in.Rows))
 		for i, r := range in.Rows {
-			e.activeRowDel = r.Del
+			mark := len(e.trace.subqueries)
 			cols := make([]SymVal, len(n.Items))
 			for j, it := range n.Items {
 				v, err := e.evalExpr(it.Expr, r)
 				if err != nil {
-					e.activeRowDel = False
 					return nil, err
 				}
 				cols[j] = e.bindVal("p", v)
 			}
-			rows[i] = SymTuple{Del: r.Del, Cols: cols}
+			rows[i] = SymTuple{Del: r.Del, Cols: cols, why: e.trace.finish("SELECT", r.why, mark)}
 		}
-		e.activeRowDel = False
 		rel := &SymRel{Attrs: n.Attrs, Rows: rows}
 		if n.Distinct {
 			rel = e.deduplicate(rel)
@@ -1011,7 +1131,7 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 		return rel, nil
 
 	case *ir.Join:
-		return e.evalJoin(n)
+		return e.evalJoin(n, n.Attrs, nil)
 
 	case *ir.Aggregate:
 		return e.evalAggregate(n)
@@ -1030,7 +1150,7 @@ func (e *encoder) evalQuery(q ir.Query) (*SymRel, error) {
 	}
 }
 
-func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
+func (e *encoder) evalJoin(j *ir.Join, attrs []ir.Attr, fields []int) (*SymRel, error) {
 	left, err := e.evalQuery(j.Left)
 	if err != nil {
 		return nil, err
@@ -1050,6 +1170,17 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 	// Precompute match matrix: match[i][k] is true iff left[i] and right[k] are both active and satisfy ON.
 	match := make([][]Term, nL)
 	var rows []SymTuple
+	emit := func(row SymTuple) {
+		if fields != nil {
+			cols := make([]SymVal, len(fields))
+			for i, idx := range fields {
+				cols[i] = row.Cols[idx]
+			}
+			row.Cols = cols
+		}
+		rows = append(rows, row)
+	}
+	keyed := e.keyJoins[j]
 	for i := 0; i < nL; i++ {
 		match[i] = make([]Term, nR)
 		for k := 0; k < nR; k++ {
@@ -1058,6 +1189,7 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 			combined = append(combined, right.Rows[k].Cols...)
 			bothActive := And(Not(left.Rows[i].Del), Not(right.Rows[k].Del))
 
+			mark := len(e.trace.subqueries)
 			onTrue := True
 			if j.On != nil {
 				pv, err := e.evalExpr(j.On, SymTuple{Del: Not(bothActive), Cols: combined})
@@ -1068,7 +1200,15 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 			}
 			m := e.sc.Bind("jm", And(bothActive, onTrue))
 			match[i][k] = m
-			rows = append(rows, SymTuple{Del: Not(m), Cols: combined})
+			if !keyed {
+				why := derive(string(j.Type)+" JOIN", left.Rows[i].why, right.Rows[k].why)
+				emit(SymTuple{Del: Not(m), Cols: combined, why: e.trace.finish("ON", why, mark)})
+			}
+		}
+		if keyed {
+			row := e.keyedRow(left.Rows[i], right, match[i])
+			row.why = derive(string(j.Type)+" JOIN", left.Rows[i].why, e.members("ON", right.Rows, match[i]))
+			emit(row)
 		}
 	}
 
@@ -1079,7 +1219,7 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 			combined := make([]SymVal, 0, len(left.Rows[i].Cols)+len(nullRightCols))
 			combined = append(combined, left.Rows[i].Cols...)
 			combined = append(combined, nullRightCols...)
-			rows = append(rows, SymTuple{Del: padDel, Cols: combined})
+			emit(SymTuple{Del: padDel, Cols: combined, why: derive("JOIN (unmatched left)", left.Rows[i].why)})
 		}
 	}
 
@@ -1094,11 +1234,11 @@ func (e *encoder) evalJoin(j *ir.Join) (*SymRel, error) {
 			combined := make([]SymVal, 0, len(nullLeftCols)+len(right.Rows[k].Cols))
 			combined = append(combined, nullLeftCols...)
 			combined = append(combined, right.Rows[k].Cols...)
-			rows = append(rows, SymTuple{Del: padDel, Cols: combined})
+			emit(SymTuple{Del: padDel, Cols: combined, why: derive("JOIN (unmatched right)", right.Rows[k].why)})
 		}
 	}
 
-	return &SymRel{Attrs: j.Attrs, Rows: rows}, nil
+	return &SymRel{Attrs: attrs, Rows: rows}, nil
 }
 
 func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
@@ -1113,27 +1253,11 @@ func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
 		for i, r := range in.Rows {
 			member[i] = Not(r.Del)
 		}
-		repRow := SymTuple{Del: False}
-		if len(in.Rows) > 0 {
-			repRow = in.Rows[0]
+		row, err := e.evalGroup(agg, SymTuple{Del: False}, in.Rows, member)
+		if err != nil {
+			return nil, err
 		}
-		cols := make([]SymVal, len(agg.Items))
-		for k, it := range agg.Items {
-			v, err := e.evalAggItem(it.Expr, repRow, in.Rows, member)
-			if err != nil {
-				return nil, err
-			}
-			cols[k] = e.bindVal("ga", v)
-		}
-		del := False
-		if agg.Having != nil {
-			hv, err := e.evalAggItem(agg.Having, repRow, in.Rows, member)
-			if err != nil {
-				return nil, err
-			}
-			del = e.sc.Bind("ghav", Not(And(Not(hv.IsNull), toBoolTerm(hv.Val))))
-		}
-		return &SymRel{Attrs: agg.Attrs, Rows: []SymTuple{{Del: del, Cols: cols}}}, nil
+		return &SymRel{Attrs: agg.Attrs, Rows: []SymTuple{row}}, nil
 	}
 
 	// Case 2: GROUP BY — each row i is a canonical group representative if active and
@@ -1182,25 +1306,12 @@ func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
 			member[j] = e.sc.Bind("mem", And(Not(in.Rows[j].Del), sameGroup[i][j]))
 		}
 
-		cols := make([]SymVal, len(agg.Items))
-		for k, it := range agg.Items {
-			v, err := e.evalAggItem(it.Expr, in.Rows[i], in.Rows, member)
-			if err != nil {
-				return nil, err
-			}
-			cols[k] = e.bindVal("ag", v)
+		rep := in.Rows[i]
+		rep.Del = Not(isRep)
+		outRows[i], err = e.evalGroup(agg, rep, in.Rows, member)
+		if err != nil {
+			return nil, err
 		}
-
-		del := Not(isRep)
-		if agg.Having != nil {
-			hv, err := e.evalAggItem(agg.Having, in.Rows[i], in.Rows, member)
-			if err != nil {
-				return nil, err
-			}
-			havTrue := And(Not(hv.IsNull), toBoolTerm(hv.Val))
-			del = e.sc.Bind("ahav", Or(del, Not(havTrue)))
-		}
-		outRows[i] = SymTuple{Del: del, Cols: cols}
 	}
 
 	rel := &SymRel{Attrs: agg.Attrs, Rows: outRows}
@@ -1210,99 +1321,56 @@ func (e *encoder) evalAggregate(agg *ir.Aggregate) (*SymRel, error) {
 	return rel, nil
 }
 
-func (e *encoder) evalAggItem(ex ir.Expr, repRow SymTuple, groupRows []SymTuple, member []Term) (SymVal, error) {
-	switch n := ex.(type) {
-	case *ir.AggExpr:
-		return e.evalAggFunc(n, groupRows, member)
-	case *ir.UnaryExpr:
-		a, err := e.evalAggItem(n.Arg, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyUnary(n.Op, a, n.Type), nil
-	case *ir.BinaryExpr:
-		l, err := e.evalAggItem(n.Left, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		r, err := e.evalAggItem(n.Right, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyBinary(n.Op, l, r, n.Type), nil
-	case *ir.CaseExpr:
-		var res SymVal
-		if n.Else != nil {
-			var err error
-			res, err = e.evalAggItem(n.Else, repRow, groupRows, member)
-			if err != nil {
-				return SymVal{}, err
-			}
-			res = e.coerceType(res, n.Type)
-		} else {
-			res = nullValOfType(n.Type)
-		}
-		for i := len(n.Whens) - 1; i >= 0; i-- {
-			c, err := e.evalAggItem(n.Whens[i].Cond, repRow, groupRows, member)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v, err := e.evalAggItem(n.Whens[i].Result, repRow, groupRows, member)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			condTrue := And(Not(c.IsNull), toBoolTerm(c.Val))
-			res = iteSymVal(condTrue, v, res)
-		}
-		return res, nil
-	case *ir.CoalesceExpr:
-		res := nullValOfType(n.Type)
-		for i := len(n.Args) - 1; i >= 0; i-- {
-			v, err := e.evalAggItem(n.Args[i], repRow, groupRows, member)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			res = iteSymVal(Not(v.IsNull), v, res)
-		}
-		return res, nil
-	case *ir.NullIfExpr:
-		l, err := e.evalAggItem(n.Left, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		r, err := e.evalAggItem(n.Right, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		eq := And(Not(l.IsNull), Not(r.IsNull), Eq(l.Val, r.Val))
-		return iteSymVal(eq, nullValOfType(l.Type), l), nil
-	case *ir.CastExpr:
-		a, err := e.evalAggItem(n.Arg, repRow, groupRows, member)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.coerceType(a, n.TargetType), nil
-	default:
-		return e.evalExpr(ex, repRow)
+// Evaluate scalar expressions over a group with the ordinary expression evaluator.
+// Aggregate arguments run on group members before HAVING or scalar CASE guards.
+func (e *encoder) evalGroup(agg *ir.Aggregate, rep SymTuple, rows []SymTuple, member []Term) (SymTuple, error) {
+	rep.group = &groupScope{rows: rows, member: member, active: And(e.active, Not(rep.Del))}
+	op := "AGGREGATE"
+	if len(agg.GroupBy) > 0 {
+		op = "GROUP BY"
 	}
+	why := e.members(op, rows, member)
+	mark := len(e.trace.subqueries)
+	if agg.Having != nil {
+		hv, err := e.evalExpr(agg.Having, rep)
+		if err != nil {
+			return SymTuple{}, err
+		}
+		inputDel := rep.Del
+		rep.Del = e.sc.Bind("ahav", Or(rep.Del, hv.IsNull, Not(toBoolTerm(hv.Val))))
+		why = e.trace.finish("HAVING", why, mark)
+		e.recordRejection(why, inputDel, rep.Del, hv.IsNull)
+	}
+	cols := make([]SymVal, len(agg.Items))
+	for k, it := range agg.Items {
+		v, err := e.evalExpr(it.Expr, rep)
+		if err != nil {
+			return SymTuple{}, err
+		}
+		cols[k] = e.bindVal("ag", v)
+	}
+	return SymTuple{Del: rep.Del, Cols: cols, why: e.trace.finish("SELECT", why, mark)}, nil
 }
 
 func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (SymVal, error) {
+	if ir.IsCollection(a.Type) {
+		return e.evalCollection(a, rows, member)
+	}
 	n := len(rows)
 	if a.Func == ir.AggCount && a.Star {
 		terms := make([]Term, n)
 		for i := 0; i < n; i++ {
 			terms[i] = Ite(member[i], One, Zero)
 		}
-		return SymVal{IsNull: False, Val: e.sc.Bind("cnt", Add(terms...)), Type: schema.TypeInt}, nil
+		return SymVal{IsNull: False, Val: e.sc.Bind("cnt", Add(terms...)), Type: schema.TypeInt, BitWidth: 64}, nil
 	}
 
 	vals := make([]SymVal, n)
 	effActive := make([]Term, n)
 	for i := 0; i < n; i++ {
-		v, err := e.evalExpr(a.Arg, rows[i])
+		row := rows[i]
+		row.Del = Not(member[i])
+		v, err := e.evalExpr(a.Arg, row)
 		if err != nil {
 			return SymVal{}, err
 		}
@@ -1311,7 +1379,7 @@ func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (Sy
 		if a.Distinct {
 			var dupEarlier []Term
 			for k := 0; k < i; k++ {
-				dupEarlier = append(dupEarlier, And(member[k], Not(vals[k].IsNull), Eq(vals[k].Val, v.Val)))
+				dupEarlier = append(dupEarlier, And(member[k], Not(vals[k].IsNull), e.symValEqVal(vals[k], v)))
 			}
 			active = And(active, Not(Or(dupEarlier...)))
 		}
@@ -1327,20 +1395,38 @@ func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (Sy
 
 	switch a.Func {
 	case ir.AggCount:
-		return SymVal{IsNull: False, Val: nonNullCount, Type: schema.TypeInt}, nil
+		return SymVal{IsNull: False, Val: nonNullCount, Type: schema.TypeInt, BitWidth: 64}, nil
 
 	case ir.AggSum:
 		sumTerms := make([]Term, n)
-		zero := defaultZeroForSort(dataTypeToSort(a.Type))
-		for i := 0; i < n; i++ {
-			v := e.coerceType(vals[i], a.Type)
-			sumTerms[i] = Ite(effActive[i], v.Val, zero)
+		tp := a.Type
+		fixed := n > 0
+		for _, v := range vals {
+			// PostgreSQL SUM(int2/int4) returns int8; SUM(int8) is numeric.
+			if v.Type == schema.TypeFloat || v.BitWidth == 64 || e.req.Dialect == dialect.MySQL {
+				tp = schema.TypeFloat
+			}
+			fixed = fixed && v.HasFixedScale && v.Scale == vals[0].Scale && v.Scale >= 0
 		}
-		return SymVal{
-			IsNull: Not(anyNonNull),
-			Val:    e.sc.Bind("sum", Add(sumTerms...)),
-			Type:   a.Type,
-		}, nil
+		res := SymVal{IsNull: Not(anyNonNull), Type: tp}
+		for i, v := range vals {
+			value := v.Val
+			if fixed {
+				value = v.ScaledInt
+			}
+			sumTerms[i] = Ite(effActive[i], value, defaultZeroForSort(value.Sort))
+		}
+		res.Val = e.sc.Bind("sum", Add(sumTerms...))
+		if fixed {
+			res.HasFixedScale, res.Scale, res.ScaledInt = true, vals[0].Scale, res.Val
+			res.Val = RealDiv(ToReal(res.Val), Pow10RealTerm(res.Scale))
+		} else if tp == schema.TypeFloat {
+			res.Val = ToReal(res.Val)
+		} else {
+			res.BitWidth = 64
+			e.recordIntOverflow(res)
+		}
+		return res, nil
 
 	case ir.AggAvg:
 		sumTerms := make([]Term, n)
@@ -1361,12 +1447,13 @@ func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (Sy
 			v := e.coerceType(vals[i], a.Type)
 			var better Term
 			if a.Func == ir.AggMin {
-				better = Lt(v.Val, res.Val)
+				better = e.lessThan(v, res)
 			} else {
-				better = Gt(v.Val, res.Val)
+				better = e.lessThan(res, v)
 			}
 			take := And(effActive[i], Or(res.IsNull, better))
-			res = e.bindVal("mm", iteSymVal(take, SymVal{IsNull: False, Val: v.Val, Type: a.Type}, res))
+			v.IsNull = False
+			res = e.bindVal("mm", iteSymVal(take, v, res))
 		}
 		return res, nil
 
@@ -1420,7 +1507,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 		for c := range outAttrs {
 			cols[c] = e.coerceType(r.Cols[c], outAttrs[c].Type)
 		}
-		return SymTuple{Del: r.Del, Cols: cols}
+		return SymTuple{Del: r.Del, Cols: cols, why: derive(string(s.Op), r.why)}
 	}
 
 	lRows := make([]SymTuple, len(left.Rows))
@@ -1447,7 +1534,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 			inRight := e.rowExistsIn(r, rRows)
 			dupLeft := e.rowExistsIn(r, lRows[:i])
 			del := e.sc.Bind("isd", Or(r.Del, dupLeft, Not(inRight)))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: e.intersection(r, rRows)}
 		}
 		return &SymRel{Attrs: outAttrs, Rows: rows}, nil
 
@@ -1457,7 +1544,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 			occLeft := e.rowMultiplicity(r, lRows[:i+1])
 			occRight := e.rowMultiplicity(r, rRows)
 			del := e.sc.Bind("isad", Or(r.Del, Gt(occLeft, occRight)))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: e.intersection(r, rRows)}
 		}
 		return &SymRel{Attrs: outAttrs, Rows: rows}, nil
 
@@ -1467,7 +1554,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 			inRight := e.rowExistsIn(r, rRows)
 			dupLeft := e.rowExistsIn(r, lRows[:i])
 			del := e.sc.Bind("exd", Or(r.Del, dupLeft, inRight))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: r.why}
 		}
 		return &SymRel{Attrs: outAttrs, Rows: rows}, nil
 
@@ -1477,7 +1564,7 @@ func (e *encoder) evalSetOp(s *ir.SetOp) (*SymRel, error) {
 			occLeft := e.rowMultiplicity(r, lRows[:i+1])
 			occRight := e.rowMultiplicity(r, rRows)
 			del := e.sc.Bind("exad", Or(r.Del, Lte(occLeft, occRight)))
-			rows[i] = SymTuple{Del: del, Cols: r.Cols}
+			rows[i] = SymTuple{Del: del, Cols: r.Cols, why: r.why}
 		}
 		return &SymRel{Attrs: outAttrs, Rows: rows}, nil
 
@@ -1498,11 +1585,7 @@ func (e *encoder) evalSort(s *ir.Sort) (*SymRel, error) {
 
 	// Precompute sort keys for every row, then run a comparator sorting network
 	// that moves active rows to the front in dialect-accurate key order (respecting NULLS FIRST/LAST).
-	type sortable struct {
-		row  SymTuple
-		keys []SymVal
-	}
-	items := make([]sortable, n)
+	keys := make([][]SymVal, n)
 	for i, r := range in.Rows {
 		ks := make([]SymVal, len(s.Keys))
 		for k, key := range s.Keys {
@@ -1512,31 +1595,25 @@ func (e *encoder) evalSort(s *ir.Sort) (*SymRel, error) {
 			}
 			ks[k] = e.bindVal("sk", v)
 		}
-		items[i] = sortable{row: r, keys: ks}
+		keys[i] = ks
 	}
+	rows := slices.Clone(in.Rows)
+	e.sortRows(rows, keys, s.Keys)
+	for i := range rows {
+		rows[i].why = derive("ORDER BY", rows[i].why)
+	}
+	return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
+}
 
+func (e *encoder) sortRows(rows []SymTuple, keys [][]SymVal, spec []ir.OrderKey) {
 	// Bubble/insertion comparator network: O(N^2) compare-swaps (tiny for bounded N).
-	for i := 0; i < n; i++ {
-		for j := i + 1; j < n; j++ {
-			swap := e.sc.Bind("swp", e.comesBefore(items[j].row.Del, items[j].keys, items[i].row.Del, items[i].keys, s.Keys))
-			newI := sortable{
-				row:  e.iteTuple(swap, items[j].row, items[i].row),
-				keys: e.iteVals(swap, items[j].keys, items[i].keys),
-			}
-			newJ := sortable{
-				row:  e.iteTuple(swap, items[i].row, items[j].row),
-				keys: e.iteVals(swap, items[i].keys, items[j].keys),
-			}
-			items[i] = newI
-			items[j] = newJ
+	for i := range rows {
+		for j := i + 1; j < len(rows); j++ {
+			swap := e.sc.Bind("swp", e.comesBefore(rows[j].Del, keys[j], rows[i].Del, keys[i], spec))
+			rows[i], rows[j] = e.iteTuple(swap, rows[j], rows[i]), e.iteTuple(swap, rows[i], rows[j])
+			keys[i], keys[j] = e.iteVals(swap, keys[j], keys[i]), e.iteVals(swap, keys[i], keys[j])
 		}
 	}
-
-	outRows := make([]SymTuple, n)
-	for i := 0; i < n; i++ {
-		outRows[i] = items[i].row
-	}
-	return &SymRel{Attrs: in.Attrs, Rows: outRows}, nil
 }
 
 // comesBefore returns true iff row A strictly precedes row B under OrderKeys
@@ -1546,29 +1623,18 @@ func (e *encoder) comesBefore(delA Term, keysA []SymVal, delB Term, keysB []SymV
 	activeBeforeDel := And(Not(delA), delB)
 	bothActive := And(Not(delA), Not(delB))
 
-	// Lexicographic key comparison from last key backwards.
-	lexLt := False
-	for k := len(spec) - 1; k >= 0; k-- {
-		a, b := keysA[k], keysB[k]
-		var aLtB Term
-		if spec[k].Desc {
-			aLtB = Gt(a.Val, b.Val)
-		} else {
-			aLtB = Lt(a.Val, b.Val)
-		}
-		bothNonNull := And(Not(a.IsNull), Not(b.IsNull))
-		bothNull := And(a.IsNull, b.IsNull)
-		var nullOrder Term
-		if spec[k].NullsFirst {
-			nullOrder = And(a.IsNull, Not(b.IsNull))
-		} else {
-			nullOrder = And(Not(a.IsNull), b.IsNull)
-		}
-		strictLt := Or(nullOrder, And(bothNonNull, aLtB))
-		equal := Or(bothNull, And(bothNonNull, Eq(a.Val, b.Val)))
-		lexLt = Or(strictLt, And(equal, lexLt))
-	}
+	lexLt := e.keysStrictlyBefore(keysA, keysB, spec)
 	return Or(activeBeforeDel, And(bothActive, lexLt))
+}
+
+func (e *encoder) checkLimitInput(v SymVal, value Term) {
+	negative := And(Not(v.IsNull), Lt(value, Zero))
+	if e.curQuery == 1 {
+		e.sc.Assert(Not(negative))
+	} else {
+		// A rewrite cannot remove a valid source input by using it in LIMIT.
+		e.rewriteLimitErrors = append(e.rewriteLimitErrors, negative)
+	}
 }
 
 func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
@@ -1585,7 +1651,7 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 		}
 		ovInt := ToInt(ov.Val)
 		// SQL requires OFFSET >= 0 when non-NULL; NULL OFFSET behaves like 0 in Postgres.
-		e.sc.Assert(Implies(Not(ov.IsNull), Gte(ovInt, Zero)))
+		e.checkLimitInput(ov, ovInt)
 		offsetTerm = e.sc.Bind("soff", Ite(ov.IsNull, Zero, ovInt))
 	}
 
@@ -1599,7 +1665,7 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 		}
 		cvInt := ToInt(cv.Val)
 		// SQL requires LIMIT >= 0 when non-NULL; NULL LIMIT means unlimited.
-		e.sc.Assert(Implies(Not(cv.IsNull), Gte(cvInt, Zero)))
+		e.checkLimitInput(cv, cvInt)
 		countTerm = e.sc.Bind("slim", cvInt)
 		countIsNull = cv.IsNull
 		hasCount = true
@@ -1610,24 +1676,39 @@ func (e *encoder) evalLimit(lim *ir.Limit) (*SymRel, error) {
 	}
 
 	rows := make([]SymTuple, len(in.Rows))
+	ranks, _ := e.activeRanks(in.Rows)
 	for i, r := range in.Rows {
-		// 0-based active index before row i.
-		rankTerms := make([]Term, i)
-		for k := 0; k < i; k++ {
-			rankTerms[k] = Ite(Not(in.Rows[k].Del), One, Zero)
-		}
-		rank := e.sc.Bind("rnk", Add(rankTerms...))
+		rank := ranks[i]
 		keep := And(Not(r.Del), Gte(rank, offsetTerm))
 		if hasCount {
 			keep = And(keep, Or(countIsNull, Lt(rank, Add(offsetTerm, countTerm))))
 		}
-		rows[i] = SymTuple{Del: e.sc.Bind("ldel", Not(keep)), Cols: r.Cols}
+		rows[i] = SymTuple{Del: e.sc.Bind("ldel", Not(keep)), Cols: r.Cols, why: derive("LIMIT/OFFSET", r.why)}
+		e.recordRejection(rows[i].why, r.Del, rows[i].Del, False)
 	}
 	return &SymRel{Attrs: in.Attrs, Rows: rows}, nil
 }
 
 func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
+	outer := e.active
+	defer func() { e.active = outer }()
+	if row.Del != False {
+		e.active = And(outer, Not(row.Del))
+		row.Del = False // child expressions already inherit this guard
+	}
 	switch n := ex.(type) {
+	case *ir.AggExpr:
+		if row.group == nil {
+			return SymVal{}, fmt.Errorf("aggregate outside group")
+		}
+		e.active = row.group.active
+		return e.evalAggFunc(n, row.group.rows, row.group.member)
+	case *ir.WindowExpr:
+		if vals, ok := row.windows[n]; ok && row.windowIdx < len(vals) {
+			return vals[row.windowIdx], nil
+		}
+		return SymVal{}, fmt.Errorf("window expression not precomputed")
+
 	case *ir.ColRef:
 		if n.OuterDepth > 0 {
 			if n.OuterDepth > len(e.outerRows) {
@@ -1648,11 +1729,25 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		if n.IsNull {
 			return nullValOfType(n.Type), nil
 		}
+		if n.Exact != "" {
+			v, ok := exactNumber(n.Exact, dataTypeToSort(n.Type))
+			if !ok {
+				return SymVal{}, fmt.Errorf("invalid numeric literal %q", n.Exact)
+			}
+			if n.Type == schema.TypeInt {
+				return SymVal{IsNull: False, Val: v, Type: n.Type, BitWidth: 64, Unsigned: true}, nil
+			}
+			return SymVal{IsNull: False, Val: v, Type: n.Type}, nil
+		}
 		switch n.Type {
 		case schema.TypeBool:
 			return SymVal{IsNull: False, Val: BoolLit(n.BoolVal), Type: schema.TypeBool}, nil
 		case schema.TypeInt:
-			return SymVal{IsNull: False, Val: IntLit(n.IntVal), Type: schema.TypeInt}, nil
+			width := 32
+			if n.IntVal < -1<<31 || n.IntVal >= 1<<31 {
+				width = 64
+			}
+			return SymVal{IsNull: False, Val: IntLit(n.IntVal), Type: schema.TypeInt, BitWidth: width}, nil
 		case schema.TypeFloat:
 			return SymVal{IsNull: False, Val: RealLit(n.FloatVal), Type: schema.TypeFloat}, nil
 		case schema.TypeString:
@@ -1666,6 +1761,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		}
 
 	case *ir.ParamRef:
+		if n.IsArray {
+			return SymVal{}, fmt.Errorf("array parameter %q cannot be modeled as a scalar", n.Name)
+		}
 		return e.getOrCreateParam(n), nil
 
 	case *ir.ArrayAnyExpr:
@@ -1682,12 +1780,25 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		if err != nil {
 			return SymVal{}, err
 		}
+		// PostgreSQL can lower NOT IN / NOT EXISTS as a separate unary NOT.
+		if n.Op == ir.UnaryNot {
+			switch n.Arg.(type) {
+			case *ir.InSubqueryExpr, *ir.ExistsExpr:
+				sub := e.trace.subqueries[len(e.trace.subqueries)-1]
+				sub.op = "NOT " + sub.op
+			}
+		}
 		return e.applyUnary(n.Op, a, n.Type), nil
 
 	case *ir.BinaryExpr:
 		l, err := e.evalExpr(n.Left, row)
 		if err != nil {
 			return SymVal{}, err
+		}
+		if n.Op == ir.BinAnd {
+			e.active = And(e.active, Or(l.IsNull, toBoolTerm(l.Val)))
+		} else if n.Op == ir.BinOr {
+			e.active = And(e.active, Or(l.IsNull, Not(toBoolTerm(l.Val))))
 		}
 		r, err := e.evalExpr(n.Right, row)
 		if err != nil {
@@ -1696,41 +1807,43 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return e.applyBinary(n.Op, l, r, n.Type), nil
 
 	case *ir.CaseExpr:
-		var res SymVal
-		if n.Else != nil {
-			var err error
-			res, err = e.evalExpr(n.Else, row)
+		res := nullValOfType(n.Type)
+		remaining := True
+		start := e.active
+		for _, when := range n.Whens {
+			c, err := e.evalExpr(when.Cond, row)
 			if err != nil {
 				return SymVal{}, err
 			}
-			res = e.coerceType(res, n.Type)
-		} else {
-			res = nullValOfType(n.Type)
+			match := And(Not(c.IsNull), toBoolTerm(c.Val))
+			take := And(remaining, match)
+			e.active = And(start, take)
+			v, err := e.evalExpr(when.Result, row)
+			if err != nil {
+				return SymVal{}, err
+			}
+			res = iteSymVal(take, e.coerceType(v, n.Type), res)
+			remaining = e.sc.Bind("remaining", And(remaining, Not(match)))
+			e.active = And(start, remaining)
 		}
-		for i := len(n.Whens) - 1; i >= 0; i-- {
-			c, err := e.evalExpr(n.Whens[i].Cond, row)
+		if n.Else != nil {
+			v, err := e.evalExpr(n.Else, row)
 			if err != nil {
 				return SymVal{}, err
 			}
-			v, err := e.evalExpr(n.Whens[i].Result, row)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			condTrue := And(Not(c.IsNull), toBoolTerm(c.Val))
-			res = iteSymVal(condTrue, v, res)
+			res = iteSymVal(remaining, e.coerceType(v, n.Type), res)
 		}
 		return res, nil
 
 	case *ir.CoalesceExpr:
 		res := nullValOfType(n.Type)
-		for i := len(n.Args) - 1; i >= 0; i-- {
-			v, err := e.evalExpr(n.Args[i], row)
+		for _, arg := range n.Args {
+			v, err := e.evalExpr(arg, row)
 			if err != nil {
 				return SymVal{}, err
 			}
-			v = e.coerceType(v, n.Type)
-			res = iteSymVal(Not(v.IsNull), v, res)
+			res = e.bindVal("co", iteSymVal(res.IsNull, e.coerceType(v, n.Type), res))
+			e.active = And(e.active, v.IsNull)
 		}
 		return res, nil
 
@@ -1747,6 +1860,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return iteSymVal(eq, nullValOfType(l.Type), l), nil
 
 	case *ir.CastExpr:
+		if n.Precision > 1000 || n.Scale < -1000 || n.Scale > 1000 {
+			return SymVal{}, fmt.Errorf("unsupported numeric precision or scale (%d,%d)", n.Precision, n.Scale)
+		}
 		a, err := e.evalExpr(n.Arg, row)
 		if err != nil {
 			return SymVal{}, err
@@ -1754,6 +1870,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return e.applyCast(n, a), nil
 
 	case *ir.RoundExpr:
+		if n.Scale < -1000 || n.Scale > 1000 {
+			return SymVal{}, fmt.Errorf("unsupported ROUND scale %d", n.Scale)
+		}
 		a, err := e.evalExpr(n.Arg, row)
 		if err != nil {
 			return SymVal{}, err
@@ -1781,44 +1900,18 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return acc, nil
 
 	case *ir.InSubqueryExpr:
-		lhs := make([]SymVal, len(n.Exprs))
-		for i, ex := range n.Exprs {
-			v, err := e.evalExpr(ex, row)
-			if err != nil {
-				return SymVal{}, err
-			}
-			lhs[i] = v
-		}
-		e.outerRows = append(e.outerRows, row)
-		sub, err := e.evalQuery(n.Subquery)
-		e.outerRows = e.outerRows[:len(e.outerRows)-1]
-		if err != nil {
-			return SymVal{}, err
-		}
-		// Exact SQL 3VL IN (SELECT ...) semantics:
-		// TRUE if some active subquery row equals lhs (all cols non-null & equal);
-		// UNKNOWN if no active row equals lhs, and at least one active row yields UNKNOWN comparison;
-		// FALSE otherwise (including when subquery is empty!).
-		acc := SymVal{IsNull: False, Val: False, Type: schema.TypeBool}
-		for _, srow := range sub.Rows {
-			rowMatch := SymVal{IsNull: False, Val: True, Type: schema.TypeBool}
-			for c := range lhs {
-				cmp := e.applyBinary(ir.BinEq, lhs[c], srow.Cols[c], schema.TypeBool)
-				rowMatch = e.applyBinary(ir.BinAnd, rowMatch, cmp, schema.TypeBool)
-			}
-			// If srow is deleted, it contributes FALSE (no match, no UNKNOWN).
-			activeMatch := iteSymVal(Not(srow.Del), rowMatch, SymVal{IsNull: False, Val: False, Type: schema.TypeBool})
-			acc = e.applyBinary(ir.BinOr, acc, activeMatch, schema.TypeBool)
-		}
-		if n.Not {
-			acc = e.applyUnary(ir.UnaryNot, acc, schema.TypeBool)
-		}
-		return acc, nil
+		return e.evalSubqueryComparison(n, row, func(arg ir.Expr) (SymVal, error) {
+			return e.evalExpr(arg, row)
+		})
 
 	case *ir.ExistsExpr:
-		e.outerRows = append(e.outerRows, row)
-		sub, err := e.evalQuery(n.Subquery)
-		e.outerRows = e.outerRows[:len(e.outerRows)-1]
+		// EXISTS observes presence only. A plain projection such as SELECT
+		// 1/x is not evaluated; do not report errors in its target list.
+		input := n.Subquery
+		if proj, ok := input.(*ir.Project); ok {
+			input = proj.Input
+		}
+		sub, err := e.evalSubquery(input, row)
 		if err != nil {
 			return SymVal{}, err
 		}
@@ -1827,15 +1920,16 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 			activeTerms[i] = Not(r.Del)
 		}
 		exVal := e.sc.Bind("ex", Or(activeTerms...))
+		op := "EXISTS"
 		if n.Not {
+			op = "NOT EXISTS"
 			exVal = Not(exVal)
 		}
+		e.trace.subqueries = append(e.trace.subqueries, e.members(op, sub.Rows, activeTerms))
 		return SymVal{IsNull: False, Val: exVal, Type: schema.TypeBool}, nil
 
 	case *ir.ScalarSubqueryExpr:
-		e.outerRows = append(e.outerRows, row)
-		sub, err := e.evalQuery(n.Subquery)
-		e.outerRows = e.outerRows[:len(e.outerRows)-1]
+		sub, err := e.evalSubquery(n.Subquery, row)
 		if err != nil {
 			return SymVal{}, err
 		}
@@ -1844,13 +1938,16 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		for i, r := range sub.Rows {
 			countTerms[i] = Ite(Not(r.Del), One, Zero)
 		}
-		e.sc.Assert(Implies(Not(row.Del), Lte(Add(countTerms...), One)))
+		e.recordError(errCardinality, Gt(Add(countTerms...), One))
 
 		res := nullValOfType(n.Type)
+		active := make([]Term, len(sub.Rows))
 		for i := len(sub.Rows) - 1; i >= 0; i-- {
 			v := e.coerceType(sub.Rows[i].Cols[0], n.Type)
-			res = iteSymVal(Not(sub.Rows[i].Del), v, res)
+			active[i] = Not(sub.Rows[i].Del)
+			res = iteSymVal(active[i], v, res)
 		}
+		e.trace.subqueries = append(e.trace.subqueries, e.members("SCALAR SUBQUERY", sub.Rows, active))
 		return res, nil
 
 	default:
@@ -1876,10 +1973,16 @@ func (e *encoder) applyUnary(op ir.UnaryOp, a SymVal, outType schema.DataType) S
 		return SymVal{IsNull: False, Val: Or(a.IsNull, toBoolTerm(a.Val)), Type: schema.TypeBool}
 	case ir.UnaryNeg:
 		res := SymVal{IsNull: a.IsNull, Val: Neg(a.Val), Type: outType, BitWidth: a.BitWidth}
+		if e.req.Dialect == dialect.MySQL && res.Type == schema.TypeInt {
+			res.BitWidth = 64
+		}
 		e.recordIntOverflow(res)
 		return res
 	case ir.UnaryAbs:
-		res := SymVal{IsNull: a.IsNull, Val: Abs(a.Val), Type: outType, BitWidth: a.BitWidth}
+		res := SymVal{IsNull: a.IsNull, Val: Abs(a.Val), Type: outType, BitWidth: a.BitWidth, Unsigned: a.Unsigned}
+		if e.req.Dialect == dialect.MySQL && res.Type == schema.TypeInt {
+			res.BitWidth = 64
+		}
 		e.recordIntOverflow(res)
 		return res
 	default:
@@ -1888,6 +1991,14 @@ func (e *encoder) applyUnary(op ir.UnaryOp, a SymVal, outType schema.DataType) S
 }
 
 func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataType) SymVal {
+	// 3VL formulas duplicate their operands. Bound the inline size before
+	// combining them, especially for long IN lists, ANY and nested predicates.
+	if len(l.Val.Raw)+len(l.IsNull.Raw) > 128 {
+		l = e.bindVal("lhs", l)
+	}
+	if len(r.Val.Raw)+len(r.IsNull.Raw) > 128 {
+		r = e.bindVal("rhs", r)
+	}
 	switch op {
 	case ir.BinAnd:
 		// Kleene 3VL AND: FALSE AND NULL = FALSE; TRUE AND NULL = NULL.
@@ -1919,46 +2030,60 @@ func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataTy
 	case ir.BinNeq:
 		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Not(e.symValEqVal(l, r)), Type: schema.TypeBool}
 	case ir.BinLt:
-		lv, rv := alignTemporalVals(l, r)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Lt(lv, rv), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: e.lessThan(l, r), Type: schema.TypeBool}
 	case ir.BinLte:
-		lv, rv := alignTemporalVals(l, r)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Lte(lv, rv), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Not(e.lessThan(r, l)), Type: schema.TypeBool}
 	case ir.BinGt:
-		lv, rv := alignTemporalVals(l, r)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gt(lv, rv), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: e.lessThan(r, l), Type: schema.TypeBool}
 	case ir.BinGte:
-		lv, rv := alignTemporalVals(l, r)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Gte(lv, rv), Type: schema.TypeBool}
+		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Not(e.lessThan(l, r)), Type: schema.TypeBool}
 
-	case ir.BinAdd:
-		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Add(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
-		e.recordIntOverflow(res)
-		return res
-	case ir.BinSub:
-		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Sub(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
-		e.recordIntOverflow(res)
-		return res
-	case ir.BinMul:
-		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Mul(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
-		e.recordIntOverflow(res)
-		return res
-
-	case ir.BinDiv:
-		if e.req.Dialect.IntegerDivisionTruncates() && l.Val.Sort == SortInt && r.Val.Sort == SortInt {
-			divZero := Eq(r.Val, Zero)
-			return SymVal{IsNull: Or(l.IsNull, r.IsNull, divZero), Val: TruncIntDiv(l.Val, r.Val), Type: schema.TypeInt}
+	case ir.BinAdd, ir.BinSub, ir.BinMul:
+		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Type: outType}
+		switch op {
+		case ir.BinAdd:
+			res.Val = Add(l.Val, r.Val)
+		case ir.BinSub:
+			res.Val = Sub(l.Val, r.Val)
+		case ir.BinMul:
+			res.Val = Mul(l.Val, r.Val)
 		}
-		divZero := Eq(ToReal(r.Val), RealLit(0))
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull, divZero), Val: RealDiv(l.Val, r.Val), Type: schema.TypeFloat}
+		if res.Val.Sort == SortReal {
+			res.Type = schema.TypeFloat
+		} else if e.req.Dialect == dialect.MySQL {
+			res.BitWidth, res.Unsigned = 64, l.Unsigned || r.Unsigned
+		} else {
+			res.BitWidth = max(l.BitWidth, r.BitWidth)
+		}
+		e.recordIntOverflow(res)
+		return res
 
-	case ir.BinIntDiv:
-		divZero := Eq(ToInt(r.Val), Zero)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull, divZero), Val: TruncIntDiv(l.Val, r.Val), Type: schema.TypeInt}
-
-	case ir.BinMod:
-		divZero := Eq(ToInt(r.Val), Zero)
-		return SymVal{IsNull: Or(l.IsNull, r.IsNull, divZero), Val: TruncIntMod(l.Val, r.Val), Type: schema.TypeInt}
+	case ir.BinDiv, ir.BinIntDiv, ir.BinMod:
+		divZero := Eq(r.Val, Zero)
+		if e.req.Dialect == dialect.Postgres {
+			e.recordError(errDivisionByZero, And(Not(l.IsNull), Not(r.IsNull), divZero))
+		}
+		isNull := Or(l.IsNull, r.IsNull, divZero)
+		intArgs := l.Val.Sort == SortInt && r.Val.Sort == SortInt
+		if op == ir.BinDiv && (!e.req.Dialect.IntegerDivisionTruncates() || !intArgs) {
+			return SymVal{IsNull: isNull, Val: RealDiv(l.Val, r.Val), Type: schema.TypeFloat}
+		}
+		// DIV and MOD truncate the quotient, not each operand.
+		var quotient Term
+		if intArgs {
+			quotient = TruncIntDiv(l.Val, r.Val)
+		} else {
+			quotient = ToInt(RealDiv(l.Val, r.Val))
+		}
+		if op == ir.BinMod {
+			return SymVal{IsNull: isNull, Val: Sub(l.Val, Mul(r.Val, quotient)), Type: outType, BitWidth: l.BitWidth, Unsigned: l.Unsigned}
+		}
+		res := SymVal{IsNull: isNull, Val: quotient, Type: schema.TypeInt, BitWidth: max(l.BitWidth, r.BitWidth)}
+		if e.req.Dialect == dialect.MySQL {
+			res.BitWidth, res.Unsigned = 64, l.Unsigned || r.Unsigned
+		}
+		e.recordIntOverflow(res)
+		return res
 
 	default:
 		return SymVal{IsNull: True, Val: Zero, Type: outType}
@@ -1982,36 +2107,23 @@ func (e *encoder) encodeBagEquivalence(r1, r2 *SymRel) Term {
 	return And(checks...)
 }
 
+// Share each prefix sum with the next rank instead of rebuilding it from zero.
+func (e *encoder) activeRanks(rows []SymTuple) ([]Term, Term) {
+	ranks := make([]Term, len(rows))
+	total := Zero
+	for i, row := range rows {
+		ranks[i] = total
+		total = e.sc.Bind("rank", Add(total, Ite(Not(row.Del), One, Zero)))
+	}
+	return ranks, total
+}
+
 // List equivalence (VeriEQL OOPSLA'24 §4.4, Eq. 3–4):
 // Equal number of active rows, and active rows at equal 0-based rank are column-wise NULL-safe equal.
 func (e *encoder) encodeListEquivalence(r1, r2 *SymRel) Term {
-	ranks1 := make([]Term, len(r1.Rows))
-	for i := range r1.Rows {
-		terms := make([]Term, i)
-		for k := 0; k < i; k++ {
-			terms[k] = Ite(Not(r1.Rows[k].Del), One, Zero)
-		}
-		ranks1[i] = e.sc.Bind("rk1", Add(terms...))
-	}
-	ranks2 := make([]Term, len(r2.Rows))
-	for j := range r2.Rows {
-		terms := make([]Term, j)
-		for k := 0; k < j; k++ {
-			terms[k] = Ite(Not(r2.Rows[k].Del), One, Zero)
-		}
-		ranks2[j] = e.sc.Bind("rk2", Add(terms...))
-	}
-
-	tot1 := make([]Term, len(r1.Rows))
-	for i, r := range r1.Rows {
-		tot1[i] = Ite(Not(r.Del), One, Zero)
-	}
-	tot2 := make([]Term, len(r2.Rows))
-	for j, r := range r2.Rows {
-		tot2[j] = Ite(Not(r.Del), One, Zero)
-	}
-
-	checks := []Term{Eq(Add(tot1...), Add(tot2...))}
+	ranks1, tot1 := e.activeRanks(r1.Rows)
+	ranks2, tot2 := e.activeRanks(r2.Rows)
+	checks := []Term{Eq(tot1, tot2)}
 	for i, a := range r1.Rows {
 		for j, b := range r2.Rows {
 			samePos := And(Not(a.Del), Not(b.Del), Eq(ranks1[i], ranks2[j]))
@@ -2025,7 +2137,8 @@ func (e *encoder) deduplicate(rel *SymRel) *SymRel {
 	rows := make([]SymTuple, len(rel.Rows))
 	for i, r := range rel.Rows {
 		dupEarlier := e.rowExistsIn(r, rel.Rows[:i])
-		rows[i] = SymTuple{Del: e.sc.Bind("ddel", Or(r.Del, dupEarlier)), Cols: r.Cols}
+		rows[i] = SymTuple{Del: e.sc.Bind("ddel", Or(r.Del, dupEarlier)), Cols: r.Cols, why: derive("DISTINCT", r.why)}
+		e.recordRejection(rows[i].why, r.Del, rows[i].Del, False)
 	}
 	return &SymRel{Attrs: rel.Attrs, Rows: rows}
 }
@@ -2063,13 +2176,12 @@ func (e *encoder) rowMultiplicityStrict(target SymTuple, rows []SymTuple) Term {
 	return e.sc.Bind("muls", Add(terms...))
 }
 
-func (e *encoder) bindOutputVars(prefix string, rel *SymRel) []string {
-	var vars []string
-	bound := make([]boundRow, len(rel.Rows))
-	for i, r := range rel.Rows {
+func (e *encoder) bindOutputVars(prefix string, rows []SymTuple, vars *[]string) []boundRow {
+	bound := make([]boundRow, len(rows))
+	for i, r := range rows {
 		dv := e.sc.DeclareConst(fmt.Sprintf("out_%s_del_%d", prefix, i), SortBool)
 		e.sc.Assert(Eq(dv, r.Del))
-		vars = append(vars, dv.Raw)
+		*vars = append(*vars, dv.Raw)
 
 		br := boundRow{
 			delVar:  dv.Raw,
@@ -2082,35 +2194,20 @@ func (e *encoder) bindOutputVars(prefix string, rel *SymRel) []string {
 			e.sc.Assert(Eq(nv, col.IsNull))
 			vv := e.sc.DeclareConst(fmt.Sprintf("out_%s_val_%d_%d", prefix, i, c), col.Val.Sort)
 			e.sc.Assert(Eq(vv, col.Val))
-			vars = append(vars, nv.Raw, vv.Raw)
+			*vars = append(*vars, nv.Raw, vv.Raw)
 			br.nullVar[c] = nv.Raw
 			br.valVar[c] = vv.Raw
 			br.types[c] = col.Type
 		}
 		bound[i] = br
 	}
-	if prefix == "q1" {
-		e.q1OutSym = bound
-	} else {
-		e.q2OutSym = bound
-	}
-	return vars
+	return bound
 }
 
 func (e *encoder) bindVal(prefix string, v SymVal) SymVal {
-	return SymVal{
-		IsNull:        e.sc.Bind(prefix+"n", v.IsNull),
-		Val:           e.sc.Bind(prefix+"v", v.Val),
-		Type:          v.Type,
-		BitWidth:      v.BitWidth,
-		Precision:     v.Precision,
-		Scale:         v.Scale,
-		HasFixedScale: v.HasFixedScale,
-		ScaledInt:     v.ScaledInt,
-		Collation:     v.Collation,
-		CaseSensitive: v.CaseSensitive,
-		ExplicitCase:  v.ExplicitCase,
-	}
+	v.IsNull = e.sc.Bind(prefix+"n", v.IsNull)
+	v.Val = e.sc.Bind(prefix+"v", v.Val)
+	return v
 }
 
 func (e *encoder) coerceType(v SymVal, target schema.DataType) SymVal {
@@ -2121,22 +2218,33 @@ func (e *encoder) coerceType(v SymVal, target schema.DataType) SymVal {
 	case schema.TypeFloat:
 		return SymVal{IsNull: v.IsNull, Val: ToReal(v.Val), Type: schema.TypeFloat}
 	case schema.TypeInt:
+		// The actual numeric type (e.g. SUM(bigint)) may only be known
+		// after evaluating the argument. Only an explicit cast may narrow it.
+		if v.Type == schema.TypeFloat {
+			return v
+		}
 		return SymVal{IsNull: v.IsNull, Val: ToInt(v.Val), Type: schema.TypeInt}
 	case schema.TypeBool:
 		return SymVal{IsNull: v.IsNull, Val: toBoolTerm(v.Val), Type: schema.TypeBool}
+	case schema.TypeDate:
+		if v.Type == schema.TypeTimestamp {
+			return SymVal{IsNull: v.IsNull, Val: floorDiv(v.Val, microsPerDay), Type: schema.TypeDate}
+		}
+		return SymVal{IsNull: v.IsNull, Val: v.Val, Type: schema.TypeDate}
 	case schema.TypeTimestamp:
 		if v.Type == schema.TypeDate {
-			return SymVal{IsNull: v.IsNull, Val: Mul(v.Val, IntLit(86400*1000000)), Type: schema.TypeTimestamp}
+			return SymVal{IsNull: v.IsNull, Val: Mul(v.Val, IntLit(microsPerDay)), Type: schema.TypeTimestamp}
 		}
 		return SymVal{IsNull: v.IsNull, Val: v.Val, Type: schema.TypeTimestamp}
 	default:
 		return SymVal{
-			IsNull:        v.IsNull,
-			Val:           v.Val,
-			Type:          target,
-			Collation:     v.Collation,
-			CaseSensitive: v.CaseSensitive,
-			ExplicitCase:  v.ExplicitCase,
+			IsNull:          v.IsNull,
+			Val:             v.Val,
+			Type:            target,
+			Collation:       v.Collation,
+			CaseSensitive:   v.CaseSensitive,
+			ExplicitCase:    v.ExplicitCase,
+			ExplicitCollate: v.ExplicitCollate,
 		}
 	}
 }
@@ -2149,6 +2257,7 @@ func (e *encoder) iteTuple(cond Term, a, b SymTuple) SymTuple {
 	return SymTuple{
 		Del:  e.sc.Bind("sd", Ite(cond, a.Del, b.Del)),
 		Cols: cols,
+		why:  &lineage{guard: e.observe(cond), inputs: []*lineage{a.why, b.why}},
 	}
 }
 
@@ -2165,10 +2274,16 @@ func iteSymVal(cond Term, a, b SymVal) SymVal {
 	if tp == schema.TypeUnknown {
 		tp = b.Type
 	}
+	if tp == schema.TypeInt && b.Type == schema.TypeFloat {
+		tp = schema.TypeFloat
+	}
+	if tp == schema.TypeFloat {
+		a.Val, b.Val = ToReal(a.Val), ToReal(b.Val)
+	}
 	cs := a.CaseSensitive
 	ec := a.ExplicitCase
 	coll := a.Collation
-	if !ec && b.ExplicitCase {
+	if !ec && b.ExplicitCase || !a.ExplicitCollate && b.ExplicitCollate {
 		cs = b.CaseSensitive
 		ec = b.ExplicitCase
 		coll = b.Collation
@@ -2177,36 +2292,35 @@ func iteSymVal(cond Term, a, b SymVal) SymVal {
 		IsNull:        Ite(cond, a.IsNull, b.IsNull),
 		Val:           Ite(cond, a.Val, b.Val),
 		Type:          tp,
+		BitWidth:      max(a.BitWidth, b.BitWidth),
+		Unsigned:      a.Unsigned || b.Unsigned,
 		Collation:     coll,
 		CaseSensitive: cs,
-		ExplicitCase:  ec,
+		ExplicitCase:  ec, ExplicitCollate: a.ExplicitCollate || b.ExplicitCollate,
 	}
 }
 
 func alignTemporalVals(l, r SymVal) (Term, Term) {
 	if l.Type == schema.TypeTimestamp && r.Type == schema.TypeDate {
-		return l.Val, Mul(r.Val, IntLit(86400*1000000))
+		return l.Val, Mul(r.Val, IntLit(microsPerDay))
 	}
 	if l.Type == schema.TypeDate && r.Type == schema.TypeTimestamp {
-		return Mul(l.Val, IntLit(86400*1000000)), r.Val
+		return Mul(l.Val, IntLit(microsPerDay)), r.Val
 	}
 	return l.Val, r.Val
 }
 
-func (e *encoder) effectiveCaseSensitive(a, b SymVal) bool {
-	if a.ExplicitCase {
-		return a.CaseSensitive
-	}
-	if b.ExplicitCase {
-		return b.CaseSensitive
-	}
-	return e.req.Dialect.CaseSensitiveStrings()
-}
-
 func (e *encoder) symValEqVal(a, b SymVal) Term {
 	if a.Type == schema.TypeString || b.Type == schema.TypeString {
-		if !e.effectiveCaseSensitive(a, b) {
-			return Eq(e.strCI(a.Val), e.strCI(b.Val))
+		c := e.collation(a, b)
+		if !e.parameterPredicate && !c.identity {
+			equal := Eq(e.stringKey(c, a.Val), e.stringKey(c, b.Val))
+			if a.json != nil || b.json != nil {
+				// No non-null JSON value can compare equal to JSON null,
+				// even if the abstract comparison keys coincide.
+				equal = And(equal, Eq(Eq(a.Val, e.jsonNull()), Eq(b.Val, e.jsonNull())))
+			}
+			return equal
 		}
 		return Eq(a.Val, b.Val)
 	}
@@ -2269,7 +2383,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 		tp = schema.TypeInt
 	}
 	valSort := dataTypeToSort(tp)
-	san := sanitizeSMT(key)
+	san := fmt.Sprintf("%x", key)
 	var isNull Term
 	if !p.Nullable {
 		isNull = False
@@ -2287,6 +2401,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 		Val:           val,
 		Type:          tp,
 		BitWidth:      p.BitWidth,
+		Unsigned:      p.Unsigned,
 		Precision:     p.Precision,
 		Scale:         p.Scale,
 		Collation:     p.Collation,
@@ -2294,11 +2409,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 		ExplicitCase:  p.Collation != "",
 	}
 
-	if tp == schema.TypeInt && p.BitWidth > 0 && (e.req.StrictNumeric || e.req.CheckOverflow) {
-		if minT, maxT, ok := intBitWidthBounds(p.BitWidth); ok {
-			e.sc.Assert(Implies(Not(isNull), And(Gte(val, minT), Lte(val, maxT))))
-		}
-	}
+	e.applyInputBounds(key, False, &sv)
 	e.applyTemporalColumnBounds(schema.Column{Type: tp}, False, isNull, val)
 
 	e.params[key] = sv
@@ -2307,7 +2418,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 }
 
 // getOrCreateArray returns a bounded symbolic 1-column relation modeling an array parameter ($1::T[] / sqlc.slice).
-func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullable bool) *SymArray {
+func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullable bool, bitWidth int) *SymArray {
 	key := strings.ToLower(name)
 	if existing, ok := e.arrays[key]; ok {
 		return existing
@@ -2317,14 +2428,23 @@ func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullab
 		tp = schema.TypeInt
 	}
 	valSort := dataTypeToSort(tp)
-	san := sanitizeSMT(key)
+	san := fmt.Sprintf("%x", key)
 	var arrNull Term = False
 	if nullable {
 		arrNull = e.sc.DeclareConst("arrnull_"+san, SortBool)
 	}
-	elems := make([]SymTuple, e.req.Bound)
+	bound := e.req.ArrayBound
+	if bound <= 0 {
+		bound = DefaultArrayBound
+	}
+	if e.req.Parameters != nil {
+		if p, ok := e.req.Parameters.Inputs[key]; ok && p.MaxLength != nil {
+			bound = *p.MaxLength
+		}
+	}
+	elems := make([]SymTuple, bound)
 	zeroVal := defaultZeroForSort(valSort)
-	for i := 0; i < e.req.Bound; i++ {
+	for i := range elems {
 		del := e.sc.DeclareConst(fmt.Sprintf("arrdel_%s_%d", san, i), SortBool)
 		isNull := e.sc.DeclareConst(fmt.Sprintf("arrelnull_%s_%d", san, i), SortBool)
 		val := e.sc.DeclareConst(fmt.Sprintf("arrelval_%s_%d", san, i), valSort)
@@ -2332,17 +2452,26 @@ func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullab
 		e.sc.Assert(Implies(arrNull, del))
 		e.sc.Assert(Implies(del, And(Not(isNull), Eq(val, zeroVal))))
 		e.sc.Assert(Implies(isNull, Eq(val, zeroVal)))
+		e.applyTemporalColumnBounds(schema.Column{Type: tp}, del, isNull, val)
 		if i > 0 {
 			e.sc.Assert(Implies(elems[i-1].Del, del))
 		}
 		elems[i] = SymTuple{
 			Del: del,
 			Cols: []SymVal{{
-				IsNull: isNull,
-				Val:    val,
-				Type:   tp,
+				IsNull:   isNull,
+				Val:      val,
+				Type:     tp,
+				BitWidth: bitWidth,
 			}},
 		}
+		if e.req.Parameters != nil {
+			if p, ok := e.req.Parameters.Inputs[key]; ok {
+				el := &elems[i].Cols[0]
+				el.Precision, el.Scale, el.Unsigned = p.Precision, p.Scale, p.Unsigned
+			}
+		}
+		e.applyInputBounds(key, del, &elems[i].Cols[0])
 	}
 	arr := &SymArray{
 		Name:     key,
@@ -2364,7 +2493,7 @@ func (e *encoder) evalArrayAny(n *ir.ArrayAnyExpr, row SymTuple) (SymVal, error)
 	if elemType == schema.TypeUnknown {
 		elemType = lhs.Type
 	}
-	arr := e.getOrCreateArray(n.ArrayParam, elemType, n.Nullable)
+	arr := e.getOrCreateArray(n.ArrayParam, elemType, n.Nullable, n.BitWidth)
 
 	if n.All {
 		// Exact SQL 3VL ALL: TRUE on empty array, FALSE if any active element yields FALSE,
@@ -2373,7 +2502,7 @@ func (e *encoder) evalArrayAny(n *ir.ArrayAnyExpr, row SymTuple) (SymVal, error)
 		for _, el := range arr.Elems {
 			cmp := e.applyBinary(n.Op, lhs, el.Cols[0], schema.TypeBool)
 			activeCmp := iteSymVal(Not(el.Del), cmp, SymVal{IsNull: False, Val: True, Type: schema.TypeBool})
-			acc = e.applyBinary(ir.BinAnd, acc, activeCmp, schema.TypeBool)
+			acc = e.bindVal("arrall", e.applyBinary(ir.BinAnd, acc, activeCmp, schema.TypeBool))
 		}
 		return iteSymVal(arr.IsNull, nullValOfType(schema.TypeBool), acc), nil
 	}
@@ -2384,13 +2513,13 @@ func (e *encoder) evalArrayAny(n *ir.ArrayAnyExpr, row SymTuple) (SymVal, error)
 	for _, el := range arr.Elems {
 		cmp := e.applyBinary(n.Op, lhs, el.Cols[0], schema.TypeBool)
 		activeCmp := iteSymVal(Not(el.Del), cmp, SymVal{IsNull: False, Val: False, Type: schema.TypeBool})
-		acc = e.applyBinary(ir.BinOr, acc, activeCmp, schema.TypeBool)
+		acc = e.bindVal("arrany", e.applyBinary(ir.BinOr, acc, activeCmp, schema.TypeBool))
 	}
 	return iteSymVal(arr.IsNull, nullValOfType(schema.TypeBool), acc), nil
 }
 
 func (e *encoder) evalArrayCardinality(n *ir.ArrayCardinalityExpr) SymVal {
-	arr := e.getOrCreateArray(n.ArrayParam, n.ElemType, n.Nullable)
+	arr := e.getOrCreateArray(n.ArrayParam, n.ElemType, n.Nullable, n.BitWidth)
 	terms := make([]Term, len(arr.Elems))
 	for i, el := range arr.Elems {
 		terms[i] = Ite(Not(el.Del), One, Zero)
@@ -2417,58 +2546,78 @@ func (e *encoder) evalFuncExpr(fn *ir.FuncExpr, row SymTuple) (SymVal, error) {
 }
 
 func (e *encoder) applyFuncExprVals(fn *ir.FuncExpr, args []SymVal) SymVal {
+	if (fn.Name == "greatest" || fn.Name == "least") && len(args) > 0 {
+		ordered := func(t schema.DataType) bool {
+			return t == schema.TypeInt || t == schema.TypeFloat || t == schema.TypeDate || t == schema.TypeTimestamp
+		}
+		result := nullValOfType(fn.Type)
+		for _, arg := range args {
+			if !ordered(fn.Type) || !ordered(arg.Type) && arg.IsNull != True {
+				return e.opaqueFunction(fn, args)
+			}
+			x := e.coerceType(arg, fn.Type)
+			take := e.lessThan(result, x)
+			if fn.Name == "least" {
+				take = e.lessThan(x, result)
+			}
+			result = e.bindVal("extreme", iteSymVal(And(Not(x.IsNull), Or(result.IsNull, take)), x, result))
+		}
+		if fn.StrictNull {
+			for _, arg := range args {
+				result.IsNull = Or(result.IsNull, arg.IsNull)
+			}
+		}
+		return result
+	}
+	if v, ok := e.textFunction(fn, args); ok {
+		return v
+	}
+	if v, ok := e.applyTemporalFunc(fn, args); ok {
+		return v
+	}
+	if v, ok := e.jsonFunction(fn, args); ok {
+		return v
+	}
+	return e.opaqueFunction(fn, args)
+}
+
+func (e *encoder) opaqueFunction(fn *ir.FuncExpr, args []SymVal) SymVal {
 	retType := fn.Type
 	if retType == schema.TypeUnknown {
 		retType = schema.TypeString
 	}
 	retSort := dataTypeToSort(retType)
 
-	if fn.StrictNull {
-		argSorts := make([]Sort, len(args))
-		argTerms := make([]Term, len(args))
-		nullTerms := make([]Term, len(args))
-		var sigParts []string
-		for i, a := range args {
-			argSorts[i] = a.Val.Sort
-			// Canonicalize NULL args so SMT congruence holds cleanly.
-			argTerms[i] = Ite(a.IsNull, defaultZeroForSort(a.Val.Sort), a.Val)
-			nullTerms[i] = a.IsNull
-			sigParts = append(sigParts, string(a.Val.Sort))
-		}
-		ufName := fmt.Sprintf("uf_%s_%s_%s", sanitizeSMT(fn.Name), strings.Join(sigParts, "_"), string(retSort))
-		e.sc.DeclareFun(ufName, argSorts, retSort)
-		isNull := Or(nullTerms...)
-		val := e.sc.Bind("uf", ApplyFun(ufName, retSort, argTerms...))
-		return SymVal{
-			IsNull: isNull,
-			Val:    val,
-			Type:   retType,
-		}
-	}
-
-	// Non-strict total deterministic function (e.g. PostgreSQL CONCAT, which skips NULLs and never returns NULL).
+	// Canonicalize the hidden value behind NULL, but pass the NULL bit too:
+	// non-strict calls must distinguish NULL from a real zero/false. Include
+	// SQL types and collation, since dates, strings and integers all use Int.
 	argSorts := make([]Sort, 0, len(args)*2)
 	argTerms := make([]Term, 0, len(args)*2)
-	var sigParts []string
-	for _, a := range args {
+	nulls := make([]Term, len(args))
+	var sig strings.Builder
+	fmt.Fprintf(&sig, "uf_%x_%x", fn.Name, retType)
+	for i, a := range args {
 		argSorts = append(argSorts, SortBool, a.Val.Sort)
 		argTerms = append(argTerms, a.IsNull, Ite(a.IsNull, defaultZeroForSort(a.Val.Sort), a.Val))
-		sigParts = append(sigParts, string(a.Val.Sort))
+		nulls[i] = a.IsNull
+		fmt.Fprintf(&sig, "_%s_%x_%x_%t_%t", a.Val.Sort, a.Type, a.Collation, a.CaseSensitive, a.json != nil)
 	}
-	ufName := fmt.Sprintf("ufns_%s_%s_%s", sanitizeSMT(fn.Name), strings.Join(sigParts, "_"), string(retSort))
+	ufName := sig.String()
 	e.sc.DeclareFun(ufName, argSorts, retSort)
-	val := e.sc.Bind("ufns", ApplyFun(ufName, retSort, argTerms...))
-	return SymVal{
-		IsNull: False,
-		Val:    val,
-		Type:   retType,
+	isNull, nullable := e.functionNulls(fn, args, nulls)
+	if nullable {
+		e.sc.DeclareFun(ufName+"_null", argSorts, SortBool)
+		isNull = Or(isNull, ApplyFun(ufName+"_null", SortBool, argTerms...))
 	}
+	val := e.sc.Bind("uf", ApplyFun(ufName, retSort, argTerms...))
+	return SymVal{IsNull: isNull, Val: val, Type: retType}
 }
 
 func makeNullCols(attrs []ir.Attr) []SymVal {
 	out := make([]SymVal, len(attrs))
 	for i, a := range attrs {
 		out[i] = nullValOfType(a.Type)
+		out[i].BitWidth, out[i].Unsigned = a.BitWidth, a.Unsigned
 	}
 	return out
 }
@@ -2527,13 +2676,6 @@ func sanitizeSMT(s string) string {
 		}
 	}
 	return b.String()
-}
-
-func formatFloatCompact(f float64) any {
-	if math.Abs(f-math.Round(f)) < 1e-9 {
-		return int64(math.Round(f))
-	}
-	return math.Round(f*1e6) / 1e6
 }
 
 func slicesEqualAny(a, b []any) bool {

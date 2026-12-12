@@ -8,6 +8,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
@@ -19,18 +20,22 @@ import (
 type mysqlLowerer struct {
 	queryID      string
 	schema       *schema.Schema
+	symbolicNow  bool
 	profile      QueryProfile
 	issues       []Issue
 	inAgg        bool
 	namedWindows map[string]*ast.WindowSpec
 	paramMeta    map[int]ParamMeta
 	paramSeq     int
+	params       []*ir.ParamRef
+	jsonTables   map[string][]jsonTableColumn
 }
 
-func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
+func analyzeMySQL(queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
 	l := &mysqlLowerer{
-		queryID: queryID,
-		schema:  s,
+		queryID:     queryID,
+		schema:      s,
+		symbolicNow: opts.SymbolicNow,
 	}
 	trimmed := strings.TrimSpace(sql)
 	if trimmed == "" {
@@ -43,6 +48,15 @@ func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 
 	p := parser.New()
 	stmts, _, err := p.Parse(rewritten, "", "")
+	if err != nil && strings.Contains(strings.ToLower(rewritten), "json_table") {
+		var rewriteErr error
+		rewritten, l.jsonTables, rewriteErr = rewriteJSONTables(rewritten)
+		if rewriteErr != nil {
+			l.addBlocking(CodeSetReturningFunc, CategoryUnsupported, "JSON_TABLE", rewriteErr.Error(), "")
+			return l.finish(nil)
+		}
+		stmts, _, err = p.Parse(rewritten, "", "")
+	}
 	if err != nil {
 		l.addBlocking(CodeSyntaxError, CategorySyntax, "mysql_syntax",
 			fmt.Sprintf("MySQL syntax error: %s", err.Error()),
@@ -76,6 +90,10 @@ func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 		return l.finish(nil)
 	}
 
+	if len(l.jsonTables) > 0 {
+		l.addBlocking(CodeSetReturningFunc, CategoryUnsupported, "JSON_TABLE", "JSON_TABLE is supported only as an aliased FROM source", "")
+		return l.finish(nil)
+	}
 	if q != nil {
 		l.profile.OutputColumns = len(q.OutputAttrs())
 		l.profile.HasOrderBy = ir.HasTopLevelOrder(q)
@@ -86,10 +104,11 @@ func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 
 func (l *mysqlLowerer) finish(q ir.Query) *SingleAnalysis {
 	return &SingleAnalysis{
-		QueryID: l.queryID,
-		IR:      q,
-		Profile: l.profile,
-		Issues:  l.issues,
+		QueryID:    l.queryID,
+		IR:         q,
+		Profile:    l.profile,
+		Issues:     l.issues,
+		Parameters: parameters(l.params),
 	}
 }
 
@@ -137,7 +156,6 @@ func (l *mysqlLowerer) lowerWithClause(wc *ast.WithClause, sc *Scope) ([]ir.CTE,
 	}
 	nextScope := sc.Child()
 	// Copy current scope attrs only if needed; CTEs do not see outer FROM attrs.
-	nextScope.Outer = sc.Outer
 
 	var ctes []ir.CTE
 	for _, cte := range wc.CTEs {
@@ -174,6 +192,7 @@ func (l *mysqlLowerer) lowerWithClause(wc *ast.WithClause, sc *Scope) ([]ir.CTE,
 			}
 			for i, cn := range cte.ColNameList {
 				attrs[i].Name = strings.ToLower(cn.O)
+				attrs[i].Label = cn.O
 			}
 		}
 		for i := range attrs {
@@ -197,7 +216,10 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 		return nil
 	}
 
-	var cur ir.Query
+	// The parser stores one flat list per parenthesis level. Finish each
+	// INTERSECT chain before reducing UNION / EXCEPT left-to-right.
+	var prefix, cur ir.Query
+	var pending ir.SetOpType
 	for i, node := range st.SelectList.Selects {
 		var branch ir.Query
 		var setOp *ast.SetOprType
@@ -207,7 +229,9 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 			branch = l.lowerSelect(bn, sc)
 		case *ast.SetOprSelectList:
 			setOp = bn.AfterSetOperator
-			branch = l.lowerSetOpr(&ast.SetOprStmt{SelectList: bn}, sc)
+			branch = l.lowerSetOpr(&ast.SetOprStmt{
+				SelectList: bn, With: bn.With, OrderBy: bn.OrderBy, Limit: bn.Limit,
+			}, sc)
 		default:
 			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "SET_OP",
 				fmt.Sprintf("unsupported set operation branch %T", node), "")
@@ -220,19 +244,30 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 			cur = branch
 			continue
 		}
-		if len(cur.OutputAttrs()) != len(branch.OutputAttrs()) {
-			l.addBlocking(CodeColumnCountMismatch, CategorySchema, "SET_OP",
-				fmt.Sprintf("set operation branch column count mismatch (%d vs %d)",
-					len(cur.OutputAttrs()), len(branch.OutputAttrs())),
-				"ensure all UNION/INTERSECT/EXCEPT branches project the same number of columns")
+		op := mapMySQLSetOp(setOp)
+		if op == "" {
+			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "SET_OP", "unknown set operator", "")
 			return nil
 		}
-		op := mapMySQLSetOp(setOp)
-		cur = &ir.SetOp{
-			Op:    op,
-			Left:  cur,
-			Right: branch,
-			Attrs: cur.OutputAttrs(),
+		if op == ir.SetIntersect || op == ir.SetIntersectAll {
+			cur = makeSetOp(l, op, cur, branch)
+			if cur == nil {
+				return nil
+			}
+			continue
+		}
+		if prefix != nil {
+			cur = makeSetOp(l, pending, prefix, cur)
+			if cur == nil {
+				return nil
+			}
+		}
+		prefix, pending, cur = cur, op, branch
+	}
+	if prefix != nil {
+		cur = makeSetOp(l, pending, prefix, cur)
+		if cur == nil {
+			return nil
 		}
 	}
 
@@ -240,7 +275,7 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 	if st.OrderBy != nil {
 		outScope := sc.Child()
 		outScope.Attrs = cur.OutputAttrs()
-		cur = l.lowerOrderBy(st.OrderBy, cur, outScope, nil)
+		cur = l.lowerOrderBy(st.OrderBy, cur, outScope, wildcardItems(outScope.Attrs, ""))
 		if cur == nil {
 			return nil
 		}
@@ -259,7 +294,7 @@ func (l *mysqlLowerer) lowerSetOpr(st *ast.SetOprStmt, parentScope *Scope) ir.Qu
 
 func mapMySQLSetOp(op *ast.SetOprType) ir.SetOpType {
 	if op == nil {
-		return ir.SetUnion
+		return ""
 	}
 	switch *op {
 	case ast.Union:
@@ -275,7 +310,7 @@ func mapMySQLSetOp(op *ast.SetOprType) ir.SetOpType {
 	case ast.ExceptAll:
 		return ir.SetExceptAll
 	default:
-		return ir.SetUnion
+		return ""
 	}
 }
 
@@ -298,18 +333,27 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		return nil
 	}
 	prevWin := l.namedWindows
+	defer func() { l.namedWindows = prevWin }()
 	if len(st.WindowSpecs) > 0 {
 		l.namedWindows = make(map[string]*ast.WindowSpec, len(st.WindowSpecs))
 		for i := range st.WindowSpecs {
 			ws := &st.WindowSpecs[i]
 			if ws.Name.L != "" {
+				if l.namedWindows[ws.Name.L] != nil {
+					l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW", fmt.Sprintf("duplicate window %q", ws.Name.O), "")
+					return nil
+				}
 				l.namedWindows[ws.Name.L] = ws
+			}
+		}
+		for i := range st.WindowSpecs {
+			if l.resolveWindow(&ast.WindowSpec{Name: st.WindowSpecs[i].Name, OnlyAlias: true}) == nil {
+				return nil
 			}
 		}
 	} else {
 		l.namedWindows = nil
 	}
-	defer func() { l.namedWindows = prevWin }()
 	if st.Kind == ast.SelectStmtKindValues {
 		l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "VALUES",
 			"standalone MySQL VALUES ROW(...) statements are not supported",
@@ -321,7 +365,7 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 	var fromQ ir.Query
 	if st.From == nil || st.From.TableRefs == nil {
 		// SELECT without FROM evaluates against a single 0-column row.
-		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: nil}
+		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: []ir.Attr{}}
 	} else {
 		fromQ = l.lowerJoin(st.From.TableRefs, sc)
 		if fromQ == nil {
@@ -360,25 +404,19 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 	hasAgg := false
 	for idx, f := range st.Fields.Fields {
 		if f.WildCard != nil {
-			tblFilter := strings.ToLower(f.WildCard.Table.O)
-			matched := false
-			for i, a := range sc.Attrs {
-				if tblFilter != "" && a.Table != tblFilter {
-					continue
-				}
-				matched = true
-				items = append(items, ir.ProjectItem{
-					Expr:  &ir.ColRef{Index: i, Table: a.Table, Name: a.Name, Type: a.Type},
-					Alias: a.Name,
-					Type:  a.Type,
-				})
+			if f.WildCard.Schema.O != "" {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "SELECT *", "schema-qualified wildcards are not modeled", "")
+				return nil
 			}
-			if !matched {
+			tblFilter := strings.ToLower(f.WildCard.Table.O)
+			expanded := wildcardItems(sc.Attrs, tblFilter)
+			if len(expanded) == 0 {
 				l.addBlocking(CodeUnknownTable, CategorySchema, "SELECT *",
 					fmt.Sprintf("wildcard %s.* does not match any table in FROM", f.WildCard.Table.O),
 					"check table aliases in FROM")
 				return nil
 			}
+			items = append(items, expanded...)
 			continue
 		}
 		expr := l.lowerExpr(f.Expr, sc, true)
@@ -399,23 +437,20 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		items = append(items, ir.ProjectItem{
 			Expr:  expr,
 			Alias: alias,
+			Label: f.AsName.O,
 			Type:  expr.ExprType(),
 		})
 	}
 
 	// GROUP BY / HAVING / Aggregation / Projection + ORDER BY (supporting non-projected sort keys).
 	hasGroupBy := st.GroupBy != nil && len(st.GroupBy.Items) > 0
-	if st.GroupBy != nil && st.GroupBy.Rollup {
-		l.addBlocking(CodeGroupingSets, CategoryUnsupported, "WITH ROLLUP",
-			"GROUP BY ... WITH ROLLUP is not supported by VeriEQL",
-			"expand ROLLUP into explicit UNION ALL of GROUP BY queries")
-		return nil
-	}
+	rollup := hasGroupBy && st.GroupBy.Rollup
 	hasHaving := st.Having != nil && st.Having.Expr != nil
 	isAggQuery := hasGroupBy || hasAgg || hasHaving
 	origProjCount := len(items)
 
-	var groupExprs []ir.Expr
+	var groupExprs, allowed []ir.Expr
+	var sets groupingSets
 	var havingExpr ir.Expr
 	if isAggQuery {
 		l.profile.HasAggregates = true
@@ -425,9 +460,9 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 				if ge == nil {
 					return nil
 				}
-				if ContainsAgg(ge) {
+				if ContainsAgg(ge) || hasWindow(ge) {
 					l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
-						"aggregate functions cannot appear in GROUP BY", "")
+						"aggregates and windows cannot appear in GROUP BY", "")
 					return nil
 				}
 				groupExprs = append(groupExprs, ge)
@@ -435,8 +470,21 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		}
 
 		// Validate ONLY_FULL_GROUP_BY (VeriEQL Paper §3.2).
+		sets = groupingSets{groupExprs}
+		if rollup {
+			units := make([][]ir.Expr, len(groupExprs))
+			for i, key := range groupExprs {
+				units[i] = []ir.Expr{key}
+			}
+			sets = subtotalSets(units, false)
+			if sets == nil {
+				l.addBlocking(CodeGroupingSets, CategoryUnsupported, "WITH ROLLUP", "too many rollup levels", "")
+				return nil
+			}
+		}
+		allowed = append(slices.Clone(groupExprs), sc.groupDependencies(fromQ, sets.commonKeys(groupExprs), dialect.MySQL)...)
 		for _, it := range items {
-			if bad, ok := ValidateGroupByExpr(it.Expr, groupExprs); !ok {
+			if bad, ok := ValidateGroupByExpr(it.Expr, allowed); !ok {
 				l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
 					fmt.Sprintf("non-aggregated column %q in SELECT is not in GROUP BY (ONLY_FULL_GROUP_BY)", bad),
 					"add the column to GROUP BY or wrap it in an aggregate function")
@@ -449,7 +497,11 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 			if havingExpr == nil {
 				return nil
 			}
-			if bad, ok := ValidateGroupByExpr(havingExpr, groupExprs); !ok {
+			if hasWindow(havingExpr) {
+				l.addBlocking(CodeWindowFunction, CategorySchema, "HAVING", "window functions are not allowed in HAVING", "")
+				return nil
+			}
+			if bad, ok := ValidateGroupByExpr(havingExpr, allowed); !ok {
 				l.addBlocking(CodeInvalidGroupBy, CategorySchema, "HAVING",
 					fmt.Sprintf("non-aggregated column %q in HAVING is not in GROUP BY", bad),
 					"add the column to GROUP BY or aggregate it in HAVING")
@@ -497,12 +549,16 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 						"for SELECT DISTINCT, ORDER BY expressions must appear in the select list", "")
 					return nil
 				}
-				expr := l.lowerExpr(oi.Expr, sc, isAggQuery)
+				expr := l.lowerExpr(oi.Expr, sc, true)
 				if expr == nil {
 					return nil
 				}
+				if !isAggQuery && ContainsAgg(expr) {
+					l.addBlocking(CodeInvalidGroupBy, CategoryUnsupported, "ORDER BY", "aggregation only in ORDER BY is not supported", "")
+					return nil
+				}
 				if isAggQuery {
-					if bad, ok := ValidateGroupByExpr(expr, groupExprs); !ok {
+					if bad, ok := ValidateGroupByExpr(expr, allowed); !ok {
 						l.addBlocking(CodeInvalidGroupBy, CategorySchema, "ORDER BY",
 							fmt.Sprintf("non-aggregated column %q in ORDER BY is not in GROUP BY", bad), "")
 						return nil
@@ -521,12 +577,9 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		}
 	}
 
+	outAttrs := projectAttrs(items, sc.Attrs)
 	if isAggQuery {
-		outAttrs := make([]ir.Attr, len(items))
-		for i, it := range items {
-			outAttrs[i] = ir.Attr{Name: it.Alias, Type: it.Type, Nullable: true}
-		}
-		cur = &ir.Aggregate{
+		agg := &ir.Aggregate{
 			Input:    cur,
 			GroupBy:  groupExprs,
 			Having:   havingExpr,
@@ -534,19 +587,22 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 			Distinct: st.Distinct,
 			Attrs:    outAttrs,
 		}
-	} else {
-		outAttrs := make([]ir.Attr, len(items))
-		for i, it := range items {
-			tbl := ""
-			nullable := true
-			if cr, ok := it.Expr.(*ir.ColRef); ok {
-				tbl = cr.Table
-				if cr.Index >= 0 && cr.Index < len(sc.Attrs) {
-					nullable = sc.Attrs[cr.Index].Nullable
-				}
-			}
-			outAttrs[i] = ir.Attr{Table: tbl, Name: it.Alias, Type: it.Type, Nullable: nullable}
+		if sc.hasGrouping && !rollup {
+			l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUPING", "GROUPING requires WITH ROLLUP", "")
+			return nil
 		}
+		if rollup {
+			// MySQL emits subtotals only for nonempty input. A constant
+			// grouping key suppresses the global aggregate's empty row.
+			sets[len(sets)-1] = []ir.Expr{&ir.Literal{Type: schema.TypeInt, IntVal: 1}}
+		}
+		var err error
+		cur, err = sc.groupedQuery(agg, sets)
+		if err != nil {
+			l.addBlocking(CodeGroupingSets, CategoryUnsupported, "GROUP BY", err.Error(), "")
+			return nil
+		}
+	} else {
 		cur = &ir.Project{
 			Input:    cur,
 			Items:    items,
@@ -638,50 +694,28 @@ func (l *mysqlLowerer) lowerJoin(j *ast.Join, sc *Scope) ir.Query {
 		jt = ir.JoinInner
 	}
 
-	leftAttrs := leftQ.OutputAttrs()
-	rightAttrs := rightQ.OutputAttrs()
-	combined := make([]ir.Attr, 0, len(leftAttrs)+len(rightAttrs))
-	for _, a := range leftAttrs {
-		if jt == ir.JoinRight || jt == ir.JoinFull {
-			a.Nullable = true
-		}
-		combined = append(combined, a)
+	join := newJoin(l, leftQ, rightQ, jt, isLat)
+	if join == nil {
+		return nil
 	}
-	for _, a := range rightAttrs {
-		if jt == ir.JoinLeft || jt == ir.JoinFull {
-			a.Nullable = true
+	if j.NaturalJoin || len(j.Using) > 0 {
+		for _, c := range j.Using {
+			if c.Schema.O != "" || c.Table.O != "" {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "JOIN USING", "qualified USING columns are not supported", "")
+				return nil
+			}
 		}
-		combined = append(combined, a)
+		return mergeJoinKeys(l, dialect.MySQL, join, extractMySQLColNames(j.Using), "")
 	}
-
-	joinScope := sc.Child()
-	joinScope.Attrs = combined
-
-	var onExpr ir.Expr
-	if j.NaturalJoin {
-		onExpr = buildNaturalJoinPred(leftAttrs, rightAttrs)
-	} else if len(j.Using) > 0 {
-		var errMsg string
-		onExpr, errMsg = buildUsingPred(leftAttrs, rightAttrs, extractMySQLColNames(j.Using))
-		if errMsg != "" {
-			l.addBlocking(CodeUnknownColumn, CategorySchema, "JOIN USING", errMsg, "verify column names in USING(...)")
-			return nil
-		}
-	} else if j.On != nil && j.On.Expr != nil {
-		onExpr = l.lowerExpr(j.On.Expr, joinScope, false)
-		if onExpr == nil {
+	if j.On != nil && j.On.Expr != nil {
+		joinScope := sc.Child()
+		joinScope.Attrs = join.Attrs
+		join.On = l.lowerExpr(j.On.Expr, joinScope, false)
+		if join.On == nil {
 			return nil
 		}
 	}
-
-	return &ir.Join{
-		Type:    jt,
-		Left:    leftQ,
-		Right:   rightQ,
-		On:      onExpr,
-		Lateral: isLat,
-		Attrs:   combined,
-	}
+	return join
 }
 
 func (l *mysqlLowerer) lowerResultSetNode(n ast.ResultSetNode, sc *Scope) ir.Query {
@@ -692,6 +726,10 @@ func (l *mysqlLowerer) lowerResultSetNode(n ast.ResultSetNode, sc *Scope) ir.Que
 		alias := strings.ToLower(node.AsName.O)
 		switch src := node.Source.(type) {
 		case *ast.TableName:
+			if src.Schema.O != "" {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "FROM", "schema-qualified tables are not modeled", "")
+				return nil
+			}
 			tblName := strings.ToLower(src.Name.O)
 			attrs, ok := sc.LookupTable(tblName)
 			if !ok {
@@ -710,20 +748,28 @@ func (l *mysqlLowerer) lowerResultSetNode(n ast.ResultSetNode, sc *Scope) ir.Que
 				attrs[i].Table = alias
 			}
 			return &ir.Scan{Table: tblName, Alias: alias, Attrs: attrs}
-		case *ast.SelectStmt:
+		case *ast.SelectStmt, *ast.SetOprStmt:
+			if sel, ok := src.(*ast.SelectStmt); ok && len(l.jsonTables) > 0 && sel.Fields != nil && len(sel.Fields.Fields) == 1 {
+				field := sel.Fields.Fields[0]
+				if cols, ok := l.jsonTables[field.AsName.L]; ok {
+					delete(l.jsonTables, field.AsName.L)
+					return l.lowerJSONTable(alias, field.Expr, cols)
+				}
+			}
 			l.profile.HasSubqueries = true
-			sub := l.lowerSelect(src, sc)
+			sub := l.lowerSubquery(&ast.SubqueryExpr{Query: src}, sc)
 			if sub == nil {
 				return nil
 			}
-			return renameSubquery(sub, alias)
-		case *ast.SetOprStmt:
-			l.profile.HasSubqueries = true
-			sub := l.lowerSetOpr(src, sc)
-			if sub == nil {
+			if len(node.ColumnNames) > 0 && len(node.ColumnNames) != len(sub.OutputAttrs()) {
+				l.addBlocking(CodeColumnCountMismatch, CategorySchema, "FROM", "derived table column alias count mismatch", "")
 				return nil
 			}
-			return renameSubquery(sub, alias)
+			columns := make([]string, len(node.ColumnNames))
+			for i, col := range node.ColumnNames {
+				columns[i] = col.O
+			}
+			return renameRelation(l, sub, alias, columns)
 		default:
 			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "FROM",
 				fmt.Sprintf("unsupported FROM table source %T", src), "")
@@ -799,7 +845,7 @@ func (l *mysqlLowerer) lowerLimit(lim *ast.Limit, input ir.Query) ir.Query {
 	}
 	total := offset
 	if countPtr != nil {
-		total += *countPtr
+		total = addThreshold(total, *countPtr)
 	}
 	if total > l.profile.MaxLimitOffset {
 		l.profile.MaxLimitOffset = total
@@ -813,7 +859,8 @@ func (l *mysqlLowerer) lowerLimit(lim *ast.Limit, input ir.Query) ir.Query {
 	}
 }
 
-func (l *mysqlLowerer) makeMySQLParamRef(pm *test_driver.ParamMarkerExpr) *ir.ParamRef {
+func (l *mysqlLowerer) makeMySQLParamRef(pm *test_driver.ParamMarkerExpr) (ref *ir.ParamRef) {
+	defer func() { l.params = append(l.params, ref) }()
 	l.paramSeq++
 	idx := l.paramSeq
 	if pm != nil && pm.Order > 0 {
@@ -873,7 +920,11 @@ func assignMySQLParamOrders(stmt ast.StmtNode) {
 
 func (l *mysqlLowerer) lowerGroupOrOrderExpr(e ast.ExprNode, sc *Scope, projItems []ir.ProjectItem, isOrderBy bool) ir.Expr {
 	// Handle ordinal positional reference (`GROUP BY 1` or `ORDER BY 2 DESC`).
-	if pos, ok := extractMySQLIntLit(e); ok {
+	pos, ordinal := extractMySQLIntLit(e)
+	if p, ok := e.(*ast.PositionExpr); ok {
+		pos, ordinal = int64(p.N), true
+	}
+	if ordinal {
 		if pos >= 1 && int(pos) <= len(projItems) {
 			if isOrderBy {
 				a := sc.Attrs[pos-1]
@@ -911,6 +962,10 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return l.lowerExpr(n.Expr, sc, allowAgg)
 
 	case *ast.ColumnNameExpr:
+		if n.Name.Schema.O != "" {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COLUMN", "schema-qualified columns are not modeled", "")
+			return nil
+		}
 		tbl := n.Name.Table.O
 		col := n.Name.Name.O
 		res := sc.ResolveColumn(tbl, col)
@@ -932,7 +987,12 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return res.Col
 
 	case *test_driver.ValueExpr:
-		return lowerMySQLValue(n)
+		val := lowerMySQLValue(n)
+		if lit, ok := val.(*ir.Literal); ok && temporalType(lit.Type) && !validImplicitTime(lit.StrVal, lit.Type) {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, string(lit.Type), "invalid or ambiguous temporal literal", "")
+			return nil
+		}
+		return val
 
 	case *test_driver.ParamMarkerExpr:
 		return l.makeMySQLParamRef(n)
@@ -949,13 +1009,11 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		case opcode.Plus:
 			return arg
 		case opcode.Minus:
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull {
-				if lit.Type == schema.TypeInt {
-					return &ir.Literal{Type: schema.TypeInt, IntVal: -lit.IntVal}
+			if lit, ok := arg.(*ir.Literal); ok && lit.Type == schema.TypeInt && lit.Exact != "" {
+				if i, err := strconv.ParseInt("-"+lit.Exact, 10, 64); err == nil {
+					return &ir.Literal{Type: schema.TypeInt, IntVal: i}
 				}
-				if lit.Type == schema.TypeFloat {
-					return &ir.Literal{Type: schema.TypeFloat, FloatVal: -lit.FloatVal}
-				}
+				return &ir.Literal{Type: schema.TypeFloat, Exact: "-" + lit.Exact}
 			}
 			return &ir.UnaryExpr{Op: ir.UnaryNeg, Arg: arg, Type: arg.ExprType()}
 		case opcode.Not, opcode.Not2:
@@ -999,6 +1057,16 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return &ir.UnaryExpr{Op: op, Arg: arg, Type: schema.TypeBool}
 
 	case *ast.BinaryOperationExpr:
+		if op := mysqlComparison(n.Op); op != "" {
+			left := l.operands(n.L, sc, allowAgg)
+			if sub, ok := unwrapMySQL(n.R).(*ast.SubqueryExpr); ok && len(left) > 1 {
+				l.profile.HasSubqueries = true
+				return compareSubquery(l, &ir.InSubqueryExpr{
+					Exprs: left, Subquery: l.lowerSubquery(sub, sc), Op: op, Single: true,
+				})
+			}
+			return compareRows(l, op, left, l.operands(n.R, sc, allowAgg))
+		}
 		left := l.lowerExpr(n.L, sc, allowAgg)
 		right := l.lowerExpr(n.R, sc, allowAgg)
 		if left == nil || right == nil {
@@ -1022,6 +1090,10 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return and
 
 	case *ast.PatternInExpr:
+		args := l.operands(n.Expr, sc, allowAgg)
+		if len(args) == 0 {
+			return nil
+		}
 		if n.Sel != nil {
 			l.profile.HasSubqueries = true
 			subNode, ok := n.Sel.(*ast.SubqueryExpr)
@@ -1029,37 +1101,14 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "IN", "unsupported IN subquery", "")
 				return nil
 			}
-			var lhsExprs []ir.Expr
-			if row, ok := n.Expr.(*ast.RowExpr); ok {
-				for _, re := range row.Values {
-					ex := l.lowerExpr(re, sc, allowAgg)
-					if ex == nil {
-						return nil
-					}
-					lhsExprs = append(lhsExprs, ex)
-				}
-			} else {
-				ex := l.lowerExpr(n.Expr, sc, allowAgg)
-				if ex == nil {
-					return nil
-				}
-				lhsExprs = []ir.Expr{ex}
-			}
-			subQ := l.lowerSubquery(subNode, sc)
-			if subQ == nil {
-				return nil
-			}
-			if len(subQ.OutputAttrs()) != len(lhsExprs) {
-				l.addBlocking(CodeSubqueryMultiColumn, CategorySchema, "IN",
-					fmt.Sprintf("IN subquery returns %d columns, expected %d", len(subQ.OutputAttrs()), len(lhsExprs)), "")
-				return nil
-			}
-			return &ir.InSubqueryExpr{Exprs: lhsExprs, Subquery: subQ, Not: n.Not}
+			return compareSubquery(l, &ir.InSubqueryExpr{
+				Exprs: args, Subquery: l.lowerSubquery(subNode, sc), Op: ir.BinEq, Not: n.Not,
+			})
 		}
-		lhs := l.lowerExpr(n.Expr, sc, allowAgg)
-		if lhs == nil {
-			return nil
+		if len(args) > 1 {
+			return rowInList(l, args, n.List, n.Not, sc, allowAgg, l.operands)
 		}
+		lhs := args[0]
 		var list []ir.Expr
 		for _, item := range n.List {
 			ex := l.lowerExpr(item, sc, allowAgg)
@@ -1124,10 +1173,23 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		return &ir.ScalarSubqueryExpr{Subquery: subQ, Type: subQ.OutputAttrs()[0].Type}
 
 	case *ast.CompareSubqueryExpr:
-		l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, "ANY/ALL/SOME",
-			"quantified subquery comparisons (ANY/ALL/SOME) are not supported",
-			"rewrite `x = ANY (SELECT ...)` to `x IN (SELECT ...)`, or use MIN/MAX aggregation")
-		return nil
+		l.profile.HasSubqueries = true
+		sub, ok := unwrapMySQL(n.R).(*ast.SubqueryExpr)
+		if !ok {
+			l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, "ANY/ALL/SOME", "expected a subquery", "")
+			return nil
+		}
+		return compareSubquery(l, &ir.InSubqueryExpr{
+			Exprs: l.operands(n.L, sc, allowAgg), Subquery: l.lowerSubquery(sub, sc),
+			Op: mysqlComparison(n.Op), All: n.All,
+		})
+
+	case *ast.SetCollationExpr:
+		arg := l.lowerExpr(n.Expr, sc, allowAgg)
+		if arg == nil {
+			return nil
+		}
+		return &ir.FuncExpr{Name: "collate:" + n.Collate, Args: []ir.Expr{arg}, Type: arg.ExprType(), StrictNull: true}
 
 	case *ast.PatternLikeOrIlikeExpr:
 		lhs := l.lowerExpr(n.Expr, sc, allowAgg)
@@ -1138,6 +1200,9 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		ufName := "like"
 		if !n.IsLike {
 			ufName = "ilike"
+		}
+		if n.EscapeExplicit && n.Escape != '\\' {
+			ufName = fmt.Sprintf("%s_escape_%d", ufName, n.Escape)
 		}
 		recordUF(&l.profile, ufName)
 		res := ir.Expr(&ir.FuncExpr{
@@ -1188,9 +1253,7 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 			if baseVal != nil {
 				cond = &ir.BinaryExpr{Op: ir.BinEq, Left: baseVal, Right: cond, Type: schema.TypeBool}
 			}
-			if resType == schema.TypeUnknown && res.ExprType() != schema.TypeUnknown {
-				resType = res.ExprType()
-			}
+			resType = commonResultType(resType, res.ExprType())
 			whens = append(whens, ir.CaseWhen{Cond: cond, Result: res})
 		}
 		var elseExpr ir.Expr
@@ -1199,9 +1262,7 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 			if elseExpr == nil {
 				return nil
 			}
-			if resType == schema.TypeUnknown {
-				resType = elseExpr.ExprType()
-			}
+			resType = commonResultType(resType, elseExpr.ExprType())
 		}
 		if resType == schema.TypeUnknown {
 			resType = schema.TypeInt
@@ -1246,8 +1307,21 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 		}
 		if targetType == schema.TypeFloat {
 			l.profile.HasFloatOrAvg = true
+			if lit, ok := arg.(*ir.Literal); ok && lit.Type == schema.TypeString && !lit.IsNull {
+				text := strings.TrimSpace(lit.StrVal)
+				if text == "" {
+					l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CAST", "empty numeric literal", "")
+					return nil
+				}
+				arg = &ir.Literal{Type: schema.TypeFloat, Exact: text}
+			}
 		}
-		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Precision: prec, Scale: scale}
+		if temporalType(targetType) && !temporalType(arg.ExprType()) && arg.ExprType() != schema.TypeUnknown {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CAST", "unsupported conversion to a temporal type", "")
+			return nil
+		}
+		unsigned := n.Tp != nil && mysql.HasUnsignedFlag(n.Tp.GetFlag())
+		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Unsigned: unsigned, Precision: prec, Scale: scale}
 
 	case *ast.FuncCallExpr:
 		return l.lowerMySQLFunc(n, sc, allowAgg)
@@ -1273,6 +1347,11 @@ func (l *mysqlLowerer) lowerSubquery(sub *ast.SubqueryExpr, outerScope *Scope) i
 }
 
 func (l *mysqlLowerer) lowerMySQLBinaryOp(op opcode.Op, left, right ir.Expr) ir.Expr {
+	if (op == opcode.Plus || op == opcode.Minus) && (temporalType(left.ExprType()) || temporalType(right.ExprType())) {
+		l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, op.String(),
+			"numeric arithmetic on temporal operands is not supported; use an explicit INTERVAL", "")
+		return nil
+	}
 	switch op {
 	case opcode.Plus:
 		return &ir.BinaryExpr{Op: ir.BinAdd, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
@@ -1286,24 +1365,7 @@ func (l *mysqlLowerer) lowerMySQLBinaryOp(op opcode.Op, left, right ir.Expr) ir.
 	case opcode.IntDiv:
 		return &ir.BinaryExpr{Op: ir.BinIntDiv, Left: left, Right: right, Type: schema.TypeInt}
 	case opcode.Mod:
-		return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: schema.TypeInt}
-	case opcode.EQ:
-		l.checkStringEq(left, right)
-		return &ir.BinaryExpr{Op: ir.BinEq, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.NE:
-		l.checkStringEq(left, right)
-		return &ir.BinaryExpr{Op: ir.BinNeq, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.NullEQ:
-		l.checkStringEq(left, right)
-		return &ir.BinaryExpr{Op: ir.BinNullSafeEq, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.LT:
-		return &ir.BinaryExpr{Op: ir.BinLt, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.LE:
-		return &ir.BinaryExpr{Op: ir.BinLte, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.GT:
-		return &ir.BinaryExpr{Op: ir.BinGt, Left: left, Right: right, Type: schema.TypeBool}
-	case opcode.GE:
-		return &ir.BinaryExpr{Op: ir.BinGte, Left: left, Right: right, Type: schema.TypeBool}
+		return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
 	case opcode.LogicAnd:
 		return &ir.BinaryExpr{Op: ir.BinAnd, Left: left, Right: right, Type: schema.TypeBool}
 	case opcode.LogicOr:
@@ -1368,12 +1430,8 @@ func (l *mysqlLowerer) lowerMySQLAgg(n *ast.AggregateFuncExpr, sc *Scope) ir.Exp
 		if arg == nil {
 			return nil
 		}
-		tp := schema.TypeInt
-		if arg.ExprType() == schema.TypeFloat {
-			tp = schema.TypeFloat
-			l.profile.HasFloatOrAvg = true
-		}
-		return &ir.AggExpr{Func: ir.AggSum, Arg: arg, Distinct: n.Distinct, Type: tp}
+		// MySQL SUM of exact integers returns DECIMAL, not BIGINT.
+		return &ir.AggExpr{Func: ir.AggSum, Arg: arg, Distinct: n.Distinct, Type: schema.TypeFloat}
 
 	case "AVG":
 		if len(n.Args) != 1 {
@@ -1418,8 +1476,32 @@ func (l *mysqlLowerer) lowerMySQLAgg(n *ast.AggregateFuncExpr, sc *Scope) ir.Exp
 }
 
 func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg bool) ir.Expr {
+	if n.Schema.O != "" {
+		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "FUNC", "schema-qualified functions are not modeled", "")
+		return nil
+	}
 	fn := strings.ToUpper(n.FnName.O)
 	switch fn {
+	case "GROUPING":
+		if !allowAgg || l.inAgg || len(n.Args) == 0 || len(n.Args) > 63 {
+			l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUPING", "GROUPING requires 1 to 63 grouping expressions with WITH ROLLUP", "")
+			return nil
+		}
+		return sc.grouping(len(n.Args), func(i int) ir.Expr { return l.lowerExpr(n.Args[i], sc, false) })
+	case strings.ToUpper(ast.DateLiteral), strings.ToUpper(ast.TimestampLiteral):
+		tp := schema.TypeDate
+		if fn == strings.ToUpper(ast.TimestampLiteral) {
+			tp = schema.TypeTimestamp
+		}
+		if len(n.Args) == 1 {
+			if val, ok := n.Args[0].(*test_driver.ValueExpr); ok {
+				if lit := parseTemporalLiteral(val.Datum.GetString(), tp, false); lit != nil {
+					return lit
+				}
+			}
+		}
+		l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, string(tp), "invalid or unsupported temporal literal", "")
+		return nil
 	case "IF":
 		if len(n.Args) != 3 {
 			l.addBlocking(CodeSyntaxError, CategorySyntax, "IF", "IF() requires 3 arguments", "")
@@ -1431,10 +1513,7 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 		if cond == nil || thenE == nil || elseE == nil {
 			return nil
 		}
-		tp := thenE.ExprType()
-		if tp == schema.TypeUnknown {
-			tp = elseE.ExprType()
-		}
+		tp := commonResultType(thenE.ExprType(), elseE.ExprType())
 		return &ir.CaseExpr{Whens: []ir.CaseWhen{{Cond: cond, Result: thenE}}, Else: elseE, Type: tp}
 
 	case "IFNULL", "COALESCE":
@@ -1449,9 +1528,7 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 			if ex == nil {
 				return nil
 			}
-			if tp == schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown {
-				tp = ex.ExprType()
-			}
+			tp = commonResultType(tp, ex.ExprType())
 			args = append(args, ex)
 		}
 		if tp == schema.TypeUnknown {
@@ -1513,7 +1590,7 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 		if a == nil || b == nil {
 			return nil
 		}
-		return &ir.BinaryExpr{Op: ir.BinMod, Left: a, Right: b, Type: schema.TypeInt}
+		return &ir.BinaryExpr{Op: ir.BinMod, Left: a, Right: b, Type: promoteNumType(a.ExprType(), b.ExprType())}
 
 	case "DATEDIFF":
 		if len(n.Args) != 2 {
@@ -1525,9 +1602,21 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 		if a == nil || b == nil {
 			return nil
 		}
-		return &ir.BinaryExpr{Op: ir.BinSub, Left: a, Right: b, Type: schema.TypeInt}
+		if !temporalType(a.ExprType()) || !temporalType(b.ExprType()) {
+			l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn, "DATEDIFF requires two temporal operands", "")
+			return nil
+		}
+		return &ir.BinaryExpr{Op: ir.BinSub, Left: temporalCast(a, schema.TypeDate), Right: temporalCast(b, schema.TypeDate), Type: schema.TypeInt}
 
 	default:
+		if l.symbolicNow && len(n.Args) == 0 {
+			switch fn {
+			case "CURRENT_TIMESTAMP", "NOW":
+				return symbolicClock(dialect.MySQL, false)
+			case "CURRENT_DATE", "CURDATE":
+				return symbolicClock(dialect.MySQL, true)
+			}
+		}
 		if isVolatileFunc(fn) {
 			l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, fn,
 				fmt.Sprintf("non-deterministic or time-dependent function %s() cannot be formally verified as equivalent", fn),
@@ -1543,11 +1632,37 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 				}
 				args = append(args, ex)
 			}
+			if expr, handled := lowerTemporalFunc(dialect.MySQL, fn, args); handled {
+				if expr == nil {
+					l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn, "unsupported temporal function arguments or interval unit", "")
+				} else if fn == "CONVERT_TZ" {
+					l.addCaveat("MYSQL_TIME_ZONE_RANGE", CategoryLimitation, fn,
+						"checking both the narrow and extended MySQL 8.0 CONVERT_TZ ranges",
+						"confirm range-sensitive differences on the target server")
+				}
+				return expr
+			}
 			retType := spec.ReturnType
+			if fn == "GREATEST" || fn == "LEAST" {
+				if len(args) < 2 {
+					l.addBlocking(CodeSyntaxError, CategorySyntax, fn, "expected at least two arguments", "")
+					return nil
+				}
+				if exact := extremaType(args); exact != schema.TypeUnknown {
+					return &ir.FuncExpr{Name: spec.CanonicalName, Args: args, Type: exact, StrictNull: true}
+				}
+			}
 			if (fn == "GREATEST" || fn == "LEAST") && len(args) > 0 && args[0].ExprType() != schema.TypeUnknown {
 				retType = args[0].ExprType()
 			}
 			recordUF(&l.profile, spec.CanonicalName)
+			if fn == "JSON_OBJECT" && invalidJSONKeys(args) {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, fn, "JSON object keys must be non-NULL and paired with values", "")
+				return nil
+			}
+			if ex := normalizeMySQLJSONCall(spec.CanonicalName, args); ex != nil {
+				return ex
+			}
 			return &ir.FuncExpr{
 				Name:       spec.CanonicalName,
 				Args:       args,
@@ -1620,12 +1735,11 @@ func lowerMySQLValue(v *test_driver.ValueExpr) ir.Expr {
 	case test_driver.KindInt64:
 		return &ir.Literal{Type: schema.TypeInt, IntVal: v.Datum.GetInt64()}
 	case test_driver.KindUint64:
-		return &ir.Literal{Type: schema.TypeInt, IntVal: int64(v.Datum.GetUint64())}
+		return &ir.Literal{Type: schema.TypeInt, Exact: strconv.FormatUint(v.Datum.GetUint64(), 10)}
 	case test_driver.KindFloat32, test_driver.KindFloat64:
 		return &ir.Literal{Type: schema.TypeFloat, FloatVal: v.Datum.GetFloat64()}
 	case test_driver.KindMysqlDecimal:
-		f, _ := strconv.ParseFloat(v.Datum.GetMysqlDecimal().String(), 64)
-		return &ir.Literal{Type: schema.TypeFloat, FloatVal: f}
+		return &ir.Literal{Type: schema.TypeFloat, Exact: v.Datum.GetMysqlDecimal().String()}
 	case test_driver.KindString:
 		s := v.Datum.GetString()
 		if isISOTimestamp(s) {
@@ -1660,73 +1774,11 @@ func extractMySQLColNames(cols []*ast.ColumnName) []string {
 	return out
 }
 
-func renameSubquery(sub ir.Query, alias string) ir.Query {
-	attrs := make([]ir.Attr, len(sub.OutputAttrs()))
-	copy(attrs, sub.OutputAttrs())
-	if alias != "" {
-		for i := range attrs {
-			attrs[i].Table = alias
-		}
+func commonResultType(a, b schema.DataType) schema.DataType {
+	if a == schema.TypeUnknown || (a == schema.TypeDate && b == schema.TypeTimestamp) || (a == schema.TypeInt && b == schema.TypeFloat) {
+		return b
 	}
-	return &ir.Rename{Input: sub, Alias: alias, Attrs: attrs}
-}
-
-func buildNaturalJoinPred(leftAttrs, rightAttrs []ir.Attr) ir.Expr {
-	var preds []ir.Expr
-	for i, la := range leftAttrs {
-		for j, ra := range rightAttrs {
-			if la.Name != "" && la.Name == ra.Name {
-				preds = append(preds, &ir.BinaryExpr{
-					Op:    ir.BinEq,
-					Left:  &ir.ColRef{Index: i, Table: la.Table, Name: la.Name, Type: la.Type},
-					Right: &ir.ColRef{Index: len(leftAttrs) + j, Table: ra.Table, Name: ra.Name, Type: ra.Type},
-					Type:  schema.TypeBool,
-				})
-			}
-		}
-	}
-	return conjoin(preds)
-}
-
-func buildUsingPred(leftAttrs, rightAttrs []ir.Attr, cols []string) (ir.Expr, string) {
-	var preds []ir.Expr
-	for _, c := range cols {
-		li, ri := -1, -1
-		for i, a := range leftAttrs {
-			if a.Name == c {
-				li = i
-				break
-			}
-		}
-		for j, a := range rightAttrs {
-			if a.Name == c {
-				ri = j
-				break
-			}
-		}
-		if li == -1 || ri == -1 {
-			return nil, fmt.Sprintf("USING column %q not found on both sides of join", c)
-		}
-		la, ra := leftAttrs[li], rightAttrs[ri]
-		preds = append(preds, &ir.BinaryExpr{
-			Op:    ir.BinEq,
-			Left:  &ir.ColRef{Index: li, Table: la.Table, Name: la.Name, Type: la.Type},
-			Right: &ir.ColRef{Index: len(leftAttrs) + ri, Table: ra.Table, Name: ra.Name, Type: ra.Type},
-			Type:  schema.TypeBool,
-		})
-	}
-	return conjoin(preds), ""
-}
-
-func conjoin(preds []ir.Expr) ir.Expr {
-	if len(preds) == 0 {
-		return &ir.Literal{Type: schema.TypeBool, BoolVal: true}
-	}
-	cur := preds[0]
-	for _, p := range preds[1:] {
-		cur = &ir.BinaryExpr{Op: ir.BinAnd, Left: cur, Right: p, Type: schema.TypeBool}
-	}
-	return cur
+	return a
 }
 
 func promoteNumType(a, b schema.DataType) schema.DataType {
@@ -1738,20 +1790,50 @@ func promoteNumType(a, b schema.DataType) schema.DataType {
 
 func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, allowAgg bool) ir.Expr {
 	fn := strings.ToUpper(n.Name)
-	if !allowAgg {
+	if !allowAgg || sc.inWindow || l.inAgg {
 		l.addBlocking(CodeWindowFunction, CategorySchema, fn,
 			fmt.Sprintf("window function %s(...) OVER (...) is only allowed in SELECT and ORDER BY", fn),
 			"compute window functions in a CTE or derived table before filtering in WHERE")
 		return nil
 	}
+	if n.IgnoreNull || n.FromLast || n.Distinct {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "IGNORE NULLS, FROM LAST and DISTINCT window arguments are not supported", "")
+		return nil
+	}
+	sc.inWindow = true
+	defer func() { sc.inWindow = false }()
 	l.profile.HasWindowFunctions = true
 
+	var offset int64
+	var fallback ir.Expr
 	var wf ir.WindowFunc
 	var resType schema.DataType
 	var arg ir.Expr
 	var star bool
 
 	switch fn {
+	case "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE":
+		w, err := navigationArgs(fn, len(n.Args), func(i int) ir.Expr { return l.lowerExpr(n.Args[i], sc, true) },
+			func() (int64, bool) { return extractMySQLIntLit(n.Args[1]) }, &l.profile)
+		if err != nil {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, err.Error(), "")
+			return nil
+		}
+		if w == nil {
+			return nil
+		}
+		wf, arg, resType, offset, fallback = w.Func, w.Arg, w.Type, w.Offset, w.Default
+		l.issues = append(l.issues, windowTiesIssue(l.queryID, fn))
+	case "JSON_ARRAYAGG":
+		if len(n.Args) != 1 || n.Distinct {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "expected a single JSON_ARRAYAGG argument", "")
+			return nil
+		}
+		wf, resType = ir.WindowFunc(ir.AggJSON), ir.TypeJSON
+		arg = l.lowerExpr(n.Args[0], sc, false)
+		if arg == nil {
+			return nil
+		}
 	case "ROW_NUMBER":
 		wf = ir.WinRowNumber
 		resType = schema.TypeInt
@@ -1793,11 +1875,7 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 		switch fn {
 		case "SUM":
 			wf = ir.WinSum
-			resType = schema.TypeInt
-			if arg.ExprType() == schema.TypeFloat {
-				resType = schema.TypeFloat
-				l.profile.HasFloatOrAvg = true
-			}
+			resType = schema.TypeFloat
 		case "AVG":
 			wf = ir.WinAvg
 			resType = schema.TypeFloat
@@ -1812,30 +1890,17 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 	default:
 		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn,
 			fmt.Sprintf("window function %s(...) OVER (...) is not supported by bounded VeriEQL encoding", fn),
-			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX")
+			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN, MAX")
 		return nil
 	}
 
-	spec := n.Spec
+	spec := l.resolveWindow(&n.Spec)
+	if spec == nil {
+		return nil
+	}
 	partClause := spec.PartitionBy
 	ordClause := spec.OrderBy
 	frameClause := spec.Frame
-	if ref := spec.Ref.L; ref != "" {
-		base, ok := l.namedWindows[ref]
-		if !ok {
-			l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW", fmt.Sprintf("unknown named window %q", spec.Ref.O), "")
-			return nil
-		}
-		if partClause == nil {
-			partClause = base.PartitionBy
-		}
-		if ordClause == nil {
-			ordClause = base.OrderBy
-		}
-		if frameClause == nil {
-			frameClause = base.Frame
-		}
-	}
 
 	var partBy []ir.Expr
 	if partClause != nil {
@@ -1864,6 +1929,10 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 	}
 
 	var frame *ir.WindowFrame
+	if ir.IsCollection(resType) && (!validCollectionOrder(orderBy) || arg.ExprType() == schema.TypeUnknown) {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "JSON_ARRAYAGG requires a typed argument and numeric or temporal ORDER BY in OVER", "")
+		return nil
+	}
 	if frameClause != nil {
 		if frameClause.Type == ast.Groups {
 			l.addBlocking(CodeWindowFunction, CategoryUnsupported, "GROUPS FRAME",
@@ -1888,9 +1957,7 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 						"window frame offset must be a non-negative integer constant in ROWS mode", "")
 					return ir.WindowBound{}, false
 				}
-				if v+1 > l.profile.MaxWindowThreshold {
-					l.profile.MaxWindowThreshold = v + 1
-				}
+				l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 				return ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}, true
 			case ast.Following:
 				if fb.UnBounded {
@@ -1902,9 +1969,7 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 						"window frame offset must be a non-negative integer constant in ROWS mode", "")
 					return ir.WindowBound{}, false
 				}
-				if v+1 > l.profile.MaxWindowThreshold {
-					l.profile.MaxWindowThreshold = v + 1
-				}
+				l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 				return ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}, true
 			}
 			return ir.WindowBound{Kind: ir.BoundCurrentRow}, true
@@ -1917,12 +1982,20 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 		if !ok {
 			return nil
 		}
+		if sb.Kind == ir.BoundUnboundedFollowing || eb.Kind == ir.BoundUnboundedPreceding ||
+			sb.Kind == ir.BoundCurrentRow && eb.Kind == ir.BoundPreceding ||
+			sb.Kind == ir.BoundFollowing && (eb.Kind == ir.BoundCurrentRow || eb.Kind == ir.BoundPreceding) {
+			l.addBlocking(CodeWindowFunction, CategorySchema, "WINDOW FRAME", "invalid window frame boundaries", "")
+			return nil
+		}
 		frame = &ir.WindowFrame{Mode: mode, Start: sb, End: eb}
 	}
 
 	return &ir.WindowExpr{
 		Func:        wf,
 		Arg:         arg,
+		Offset:      offset,
+		Default:     fallback,
 		Star:        star,
 		Distinct:    n.Distinct,
 		PartitionBy: partBy,

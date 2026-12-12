@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"strings"
 
+	"eql/pkg/dialect"
 	"eql/pkg/ir"
 	"eql/pkg/schema"
 )
@@ -13,6 +14,7 @@ import (
 // (used as a CEGAR blocking clause on subsequent Z3 iterations).
 type ExcludedDB struct {
 	Tables []CounterexampleTable
+	Params map[string]any
 }
 
 // evalProjectWithWindows evaluates a Project operator whose items may contain WindowExprs.
@@ -86,10 +88,10 @@ func (e *encoder) evalProjectWithWindows(proj *ir.Project, in *SymRel) (*SymRel,
 
 	rows := make([]SymTuple, n)
 	for i, r := range in.Rows {
-		e.activeRowDel = r.Del
+		r.windows, r.windowIdx = winCache, i
 		cols := make([]SymVal, len(proj.Items))
 		for j, it := range proj.Items {
-			v, err := e.evalExprWithWindowCache(it.Expr, r, i, winCache)
+			v, err := e.evalExpr(it.Expr, r)
 			if err != nil {
 				return nil, err
 			}
@@ -97,7 +99,6 @@ func (e *encoder) evalProjectWithWindows(proj *ir.Project, in *SymRel) (*SymRel,
 		}
 		rows[i] = SymTuple{Del: r.Del, Cols: cols}
 	}
-	e.activeRowDel = False
 	rel := &SymRel{Attrs: proj.Attrs, Rows: rows}
 	if proj.Distinct {
 		rel = e.deduplicate(rel)
@@ -105,106 +106,10 @@ func (e *encoder) evalProjectWithWindows(proj *ir.Project, in *SymRel) (*SymRel,
 	return rel, nil
 }
 
-func (e *encoder) evalExprWithWindowCache(ex ir.Expr, row SymTuple, rowIdx int, cache map[*ir.WindowExpr][]SymVal) (SymVal, error) {
-	switch n := ex.(type) {
-	case *ir.WindowExpr:
-		if vals, ok := cache[n]; ok && rowIdx < len(vals) {
-			return vals[rowIdx], nil
-		}
-		return SymVal{}, fmt.Errorf("window expression not precomputed")
-	case *ir.UnaryExpr:
-		a, err := e.evalExprWithWindowCache(n.Arg, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyUnary(n.Op, a, n.Type), nil
-	case *ir.BinaryExpr:
-		l, err := e.evalExprWithWindowCache(n.Left, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		r, err := e.evalExprWithWindowCache(n.Right, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyBinary(n.Op, l, r, n.Type), nil
-	case *ir.CaseExpr:
-		var res SymVal
-		if n.Else != nil {
-			var err error
-			res, err = e.evalExprWithWindowCache(n.Else, row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			res = e.coerceType(res, n.Type)
-		} else {
-			res = nullValOfType(n.Type)
-		}
-		for i := len(n.Whens) - 1; i >= 0; i-- {
-			c, err := e.evalExprWithWindowCache(n.Whens[i].Cond, row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v, err := e.evalExprWithWindowCache(n.Whens[i].Result, row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			condTrue := And(Not(c.IsNull), toBoolTerm(c.Val))
-			res = iteSymVal(condTrue, v, res)
-		}
-		return res, nil
-	case *ir.CoalesceExpr:
-		res := nullValOfType(n.Type)
-		for i := len(n.Args) - 1; i >= 0; i-- {
-			v, err := e.evalExprWithWindowCache(n.Args[i], row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			v = e.coerceType(v, n.Type)
-			res = iteSymVal(Not(v.IsNull), v, res)
-		}
-		return res, nil
-	case *ir.NullIfExpr:
-		l, err := e.evalExprWithWindowCache(n.Left, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		r, err := e.evalExprWithWindowCache(n.Right, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		eq := And(Not(l.IsNull), Not(r.IsNull), e.symValEqVal(l, r))
-		return iteSymVal(eq, nullValOfType(l.Type), l), nil
-	case *ir.CastExpr:
-		a, err := e.evalExprWithWindowCache(n.Arg, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyCast(n, a), nil
-	case *ir.RoundExpr:
-		a, err := e.evalExprWithWindowCache(n.Arg, row, rowIdx, cache)
-		if err != nil {
-			return SymVal{}, err
-		}
-		return e.applyRound(a, n.Scale), nil
-	case *ir.FuncExpr:
-		args := make([]SymVal, len(n.Args))
-		for i, a := range n.Args {
-			v, err := e.evalExprWithWindowCache(a, row, rowIdx, cache)
-			if err != nil {
-				return SymVal{}, err
-			}
-			args[i] = v
-		}
-		return e.applyFuncExprVals(n, args), nil
-	default:
-		return e.evalExpr(ex, row)
-	}
-}
-
 // evalWindowExprAll computes one WindowExpr across all N rows in O(N^2) quantifier-free SMT.
 func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal, error) {
+	previous := e.active
+	defer func() { e.active = previous }()
 	n := len(rows)
 	out := make([]SymVal, n)
 	if n == 0 {
@@ -308,7 +213,47 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 		posInPart[i] = e.sc.Bind("wpos", Add(terms...))
 	}
 
+	var values []SymVal
 	switch w.Func {
+	case ir.WinLag, ir.WinLead, ir.WinFirstValue, ir.WinLastValue:
+		values = make([]SymVal, n)
+		for j, r := range rows {
+			v, err := e.evalExpr(w.Arg, r)
+			if err != nil {
+				return nil, err
+			}
+			values[j] = e.bindVal("warg", e.coerceType(v, w.Type))
+		}
+	}
+
+	switch w.Func {
+	case ir.WinLag, ir.WinLead:
+		// Offsets address the entire partition, independent of frame. A
+		// present NULL is a result, not a reason to use the default.
+		for i, r := range rows {
+			target := Sub(posInPart[i], IntLit(w.Offset))
+			if w.Func == ir.WinLead {
+				target = Add(posInPart[i], IntLit(w.Offset))
+			}
+			v := nullValOfType(w.Type)
+			found := make([]Term, n)
+			for j := range rows {
+				found[j] = e.sc.Bind("wmatch", And(Not(rows[j].Del), samePart[i][j], Eq(posInPart[j], target)))
+				v = iteSymVal(found[j], values[j], v)
+			}
+			if w.Default != nil {
+				present := Or(found...)
+				r.Del = Or(r.Del, present)
+				fallback, err := e.evalExpr(w.Default, r)
+				if err != nil {
+					return nil, err
+				}
+				v = iteSymVal(present, v, e.coerceType(fallback, w.Type))
+			}
+			out[i] = e.bindVal("wnav", v)
+		}
+		return out, nil
+
 	case ir.WinRowNumber:
 		for i := 0; i < n; i++ {
 			out[i] = SymVal{IsNull: False, Val: e.sc.Bind("rn", Add(posInPart[i], One)), Type: schema.TypeInt}
@@ -349,7 +294,8 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 		}
 		return out, nil
 
-	case ir.WinCount, ir.WinSum, ir.WinAvg, ir.WinMin, ir.WinMax:
+	case ir.WinCount, ir.WinSum, ir.WinAvg, ir.WinMin, ir.WinMax, ir.WinFirstValue, ir.WinLastValue,
+		ir.WindowFunc(ir.AggArray), ir.WindowFunc(ir.AggJSON), ir.WindowFunc(ir.AggJSONB):
 		// Build equivalent AggExpr and invoke evalAggFunc over each row's window frame!
 		var af ir.AggFunc
 		switch w.Func {
@@ -363,6 +309,8 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 			af = ir.AggMin
 		case ir.WinMax:
 			af = ir.AggMax
+		default:
+			af = ir.AggFunc(w.Func)
 		}
 		aggExpr := &ir.AggExpr{
 			Func:     af,
@@ -370,6 +318,18 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 			Star:     w.Star,
 			Distinct: w.Distinct,
 			Type:     w.Type,
+		}
+		if ir.IsCollection(w.Type) {
+			aggExpr.OrderBy = w.OrderBy
+			if w.Frame != nil && w.Frame.Mode == ir.FrameRows {
+				// ROWS can split peers even when the frame itself has no
+				// ties. Require deterministic positions within the partition.
+				for i, row := range rows {
+					for j, prev := range rows[:i] {
+						e.ties = append(e.ties, And(Not(row.Del), Not(prev.Del), samePart[i][j], eqOrd[i][j]))
+					}
+				}
+			}
 		}
 
 		// Determine effective SQL frame.
@@ -438,7 +398,30 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 					inFrame[j] = e.sc.Bind("wfr", And(inPart, loOK, hiOK))
 				}
 			}
+			if w.Func == ir.WinFirstValue || w.Func == ir.WinLastValue {
+				// Fold over slot order, retaining the extreme position, not
+				// the extreme value. Empty frames yield a typed NULL.
+				best := IntLit(int64(n))
+				if w.Func == ir.WinLastValue {
+					best = IntLit(-1)
+				}
+				v := nullValOfType(w.Type)
+				for j, member := range inFrame {
+					better := Lt(posInPart[j], best)
+					if w.Func == ir.WinLastValue {
+						better = Gt(posInPart[j], best)
+					}
+					take := e.sc.Bind("wtake", And(member, better))
+					best = e.sc.Bind("wbest", Ite(take, posInPart[j], best))
+					v = iteSymVal(take, values[j], v)
+				}
+				out[i] = e.bindVal("wv", v)
+				continue
+			}
+			outer := e.active
+			e.active = And(outer, Not(rows[i].Del))
 			v, err := e.evalAggFunc(aggExpr, rows, inFrame)
+			e.active = outer
 			if err != nil {
 				return nil, err
 			}
@@ -456,9 +439,9 @@ func (e *encoder) keysStrictlyBefore(keysA, keysB []SymVal, spec []ir.OrderKey) 
 		a, b := keysA[k], keysB[k]
 		var aLtB Term
 		if spec[k].Desc {
-			aLtB = Gt(a.Val, b.Val)
+			aLtB = e.lessThan(b, a)
 		} else {
-			aLtB = Lt(a.Val, b.Val)
+			aLtB = e.lessThan(a, b)
 		}
 		bothNonNull := And(Not(a.IsNull), Not(b.IsNull))
 		bothNull := And(a.IsNull, b.IsNull)
@@ -469,7 +452,7 @@ func (e *encoder) keysStrictlyBefore(keysA, keysB []SymVal, spec []ir.OrderKey) 
 			nullOrder = And(Not(a.IsNull), b.IsNull)
 		}
 		strictLt := Or(nullOrder, And(bothNonNull, aLtB))
-		equal := Or(bothNull, And(bothNonNull, Eq(a.Val, b.Val)))
+		equal := Or(bothNull, And(bothNonNull, e.symValEqVal(a, b)))
 		lexLt = Or(strictLt, And(equal, lexLt))
 	}
 	return lexLt
@@ -483,7 +466,10 @@ func (e *encoder) evalLateralJoin(j *ir.Join, left *SymRel) (*SymRel, error) {
 
 	for i := 0; i < len(left.Rows); i++ {
 		e.outerRows = append(e.outerRows, left.Rows[i])
+		outer := e.active
+		e.active = And(outer, Not(left.Rows[i].Del))
 		rightI, err := e.evalQuery(j.Right)
+		e.active = outer
 		e.outerRows = e.outerRows[:len(e.outerRows)-1]
 		if err != nil {
 			return nil, err
@@ -498,9 +484,7 @@ func (e *encoder) evalLateralJoin(j *ir.Join, left *SymRel) (*SymRel, error) {
 
 			onTrue := True
 			if j.On != nil {
-				e.activeRowDel = Not(bothActive)
 				pv, err := e.evalExpr(j.On, SymTuple{Del: Not(bothActive), Cols: combined})
-				e.activeRowDel = False
 				if err != nil {
 					return nil, err
 				}
@@ -524,53 +508,77 @@ func (e *encoder) evalLateralJoin(j *ir.Join, left *SymRel) (*SymRel, error) {
 	return &SymRel{Attrs: j.Attrs, Rows: rows}, nil
 }
 
-// applyNumericColumnBounds enforces exact SQL integer bit-width ranges (INT2/INT4/INT8)
-// and fixed-scale NUMERIC(p, s) grid constraints on base table columns when StrictNumeric or CheckOverflow is enabled.
-func (e *encoder) applyNumericColumnBounds(tblName string, rowIdx int, c schema.Column, del, isNull Term, col *SymVal) {
+// Apply the same SQL domains to columns, parameters and array elements.
+func (e *encoder) applyInputBounds(key string, del Term, col *SymVal) {
+	if e.req.Parameters != nil && e.req.Parameters.Inputs[key].ExplicitType {
+		e.constrainNumeric(del, col)
+		return
+	}
+	e.applyNumericBounds(del, col)
+}
+
+func (e *encoder) applyNumericBounds(del Term, col *SymVal) {
 	if !e.req.StrictNumeric && !e.req.CheckOverflow {
 		return
 	}
-	activeNonNull := And(Not(del), Not(isNull))
-	if c.Type == schema.TypeInt && c.BitWidth > 0 {
-		minT, maxT, ok := intBitWidthBounds(c.BitWidth)
+	e.constrainNumeric(del, col)
+}
+
+func (e *encoder) constrainNumeric(del Term, col *SymVal) {
+	activeNonNull := And(Not(del), Not(col.IsNull))
+	if col.Type == schema.TypeInt && col.BitWidth > 0 {
+		minT, maxT, ok := intBitWidthBounds(col.BitWidth, col.Unsigned)
 		if ok {
 			e.sc.Assert(Implies(activeNonNull, And(Gte(col.Val, minT), Lte(col.Val, maxT))))
 		}
 	}
-	if e.req.StrictNumeric && c.Type == schema.TypeFloat && c.Precision > 0 && c.Precision <= 100 && c.Scale >= 0 && c.Scale <= c.Precision {
+	if col.Type == schema.TypeFloat && col.Precision > 0 && col.Precision <= 1000 && col.Scale >= -1000 && col.Scale <= 1000 {
 		// Constrain NUMERIC(p, s) to exact base-10 multiples of 10^-s in [-(10^p - 1), 10^p - 1]
 		// using arbitrary-precision big.Int literals (handles NUMERIC(19,4), NUMERIC(36,18), etc.).
-		scaled := e.sc.DeclareConst(fmt.Sprintf("dec_%s_%d_%s", sanitizeSMT(tblName), rowIdx, sanitizeSMT(c.Name)), SortInt)
-		maxScaled := new(big.Int).Sub(Pow10BigInt(c.Precision), big.NewInt(1))
-		negMaxScaled := new(big.Int).Neg(maxScaled)
-		e.sc.Assert(Implies(activeNonNull, And(Gte(scaled, BigIntLit(negMaxScaled)), Lte(scaled, BigIntLit(maxScaled)))))
-		e.sc.Assert(Implies(Or(del, isNull), Eq(scaled, Zero)))
-		if c.Scale == 0 {
-			e.sc.Assert(Implies(activeNonNull, Eq(col.Val, ToReal(scaled))))
+		scaled := e.sc.DeclareConst("dec_"+col.Val.Raw, SortInt)
+		maxScaled := BigIntLit(new(big.Int).Sub(Pow10BigInt(col.Precision), big.NewInt(1)))
+		minScaled := Neg(maxScaled)
+		if col.Unsigned {
+			minScaled = Zero
+		}
+		e.sc.Assert(Implies(activeNonNull, And(Gte(scaled, minScaled), Lte(scaled, maxScaled))))
+		e.sc.Assert(Implies(Not(activeNonNull), Eq(scaled, Zero)))
+		if col.Scale < 0 {
+			e.sc.Assert(Implies(activeNonNull, Eq(col.Val, Mul(ToReal(scaled), Pow10RealTerm(-col.Scale)))))
 		} else {
-			e.sc.Assert(Implies(activeNonNull, Eq(Mul(col.Val, Pow10RealTerm(c.Scale)), ToReal(scaled))))
+			e.sc.Assert(Implies(activeNonNull, Eq(Mul(col.Val, Pow10RealTerm(col.Scale)), ToReal(scaled))))
 		}
 		col.HasFixedScale = true
 		col.ScaledInt = scaled
 	}
 }
 
-// recordIntOverflow checks whether an integer arithmetic result exceeds its SQL bit-width
-// on an active row, appending the condition to the current query's overflow slice.
+const (
+	errOverflow int64 = iota + 1
+	errDivisionByZero
+	errCardinality
+)
+
+// Keep the first runtime error in evaluation order, not a constraint that
+// silently excludes the database or a placeholder result (e.g. NULL).
+func (e *encoder) recordError(kind int64, condition Term) {
+	if e.curQuery == 0 {
+		return
+	}
+	code := &e.errors[e.curQuery-1]
+	raised := And(e.active, condition, Eq(*code, Zero))
+	*code = e.sc.Bind("err", Ite(raised, IntLit(kind), *code))
+}
+
 func (e *encoder) recordIntOverflow(res SymVal) {
 	if !e.req.CheckOverflow || res.Type != schema.TypeInt || res.BitWidth <= 0 || res.Val.Sort != SortInt {
 		return
 	}
-	minT, maxT, ok := intBitWidthBounds(res.BitWidth)
+	minT, maxT, ok := intBitWidthBounds(res.BitWidth, res.Unsigned)
 	if !ok {
 		return
 	}
-	ov := e.sc.Bind("ovf", And(Not(e.activeRowDel), Not(res.IsNull), Or(Lt(res.Val, minT), Gt(res.Val, maxT))))
-	if e.curQuery == 1 {
-		e.q1Overflows = append(e.q1Overflows, ov)
-	} else if e.curQuery == 2 {
-		e.q2Overflows = append(e.q2Overflows, ov)
-	}
+	e.recordError(errOverflow, And(Not(res.IsNull), Or(Lt(res.Val, minT), Gt(res.Val, maxT))))
 }
 
 // applyRound implements SQL half-away-from-zero rounding: ROUND(x, scale).
@@ -658,99 +666,165 @@ func (e *encoder) applyRound(a SymVal, scale int) SymVal {
 
 // applyCast applies CastExpr including NUMERIC(p, s) rounding and INT bit-width overflow tracking.
 func (e *encoder) applyCast(c *ir.CastExpr, a SymVal) SymVal {
-	if c.TargetType == schema.TypeFloat && c.Precision > 0 && (e.req.StrictNumeric || c.Scale >= 0) {
+	if c.TargetType == schema.TypeFloat && c.Precision > 0 {
 		res := e.applyRound(a, c.Scale)
 		res.Precision = c.Precision
 		res.Scale = c.Scale
+		if res.ScaledInt.Raw != "" {
+			limit := BigIntLit(Pow10BigInt(c.Precision))
+			if e.req.Dialect == dialect.MySQL {
+				// MySQL SELECT clips DECIMAL casts to the representable range.
+				hi := Sub(limit, One)
+				lo := Neg(hi)
+				k := res.ScaledInt
+				res.ScaledInt = e.sc.Bind("clip", Ite(Lt(k, lo), lo, Ite(Gt(k, hi), hi, k)))
+				res.Val = RealDiv(ToReal(res.ScaledInt), Pow10RealTerm(c.Scale))
+			} else if e.req.CheckOverflow {
+				e.recordError(errOverflow, And(Not(res.IsNull), Gte(Abs(res.ScaledInt), limit)))
+			}
+		}
 		return res
+	}
+	if c.TargetType == schema.TypeInt && a.Val.Sort == SortReal {
+		a = e.applyRound(a, 0)
+		a = SymVal{IsNull: a.IsNull, Val: ToInt(a.Val), Type: schema.TypeInt}
 	}
 	res := e.coerceType(a, c.TargetType)
 	if c.BitWidth > 0 {
-		res.BitWidth = c.BitWidth
+		res.BitWidth, res.Unsigned = c.BitWidth, c.Unsigned
+		if e.req.Dialect == dialect.MySQL && c.BitWidth == 64 && res.Type == schema.TypeInt {
+			// SIGNED/UNSIGNED casts reinterpret the low 64 bits.
+			lo, _, _ := intBitWidthBounds(64, c.Unsigned)
+			v := Sub(res.Val, lo)
+			res.Val = Add(lo, Term{Raw: "(mod " + v.Raw + " 18446744073709551616)", Sort: SortInt})
+		}
 		e.recordIntOverflow(res)
 	}
 	return res
 }
 
-// encodeExcludedModels adds CEGAR blocking clauses excluding previously refuted spurious models.
-func (e *encoder) encodeExcludedModels() {
+// encodeExcludedModels only blocks complete, losslessly representable assignments.
+// Both base tables and arrays use active-prefix symmetry breaking.
+func (e *encoder) encodeExcludedModels() error {
 	for _, ex := range e.req.ExcludedModels {
+		if len(ex.Tables) != len(e.baseTables) || len(ex.Params) != len(e.params)+len(e.arrays) {
+			return fmt.Errorf("cannot exclude incomplete database or parameter assignment")
+		}
 		var matchAll []Term
-		for _, tbl := range ex.Tables {
-			rel, ok := e.baseTables[strings.ToLower(tbl.Table)]
-			if !ok {
-				continue
+		match := func(col SymVal, value any) error {
+			if value == nil {
+				matchAll = append(matchAll, col.IsNull)
+				return nil
 			}
-			for i := 0; i < len(rel.Rows); i++ {
+			// Never re-intern synthetic strings/dates or round a real to an
+			// approximate literal. We cannot recover those solver terms.
+			var lit Term
+			switch v := value.(type) {
+			case bool:
+				if col.Type == schema.TypeBool {
+					lit = BoolLit(v)
+				}
+			case int64:
+				if col.Type == schema.TypeInt {
+					lit = IntLit(v)
+				}
+			case int:
+				if col.Type == schema.TypeInt {
+					lit = IntLit(int64(v))
+				}
+			}
+			if lit.Raw == "" {
+				return fmt.Errorf("cannot losslessly exclude %s value (%T)", col.Type, value)
+			}
+			matchAll = append(matchAll, Not(col.IsNull), Eq(col.Val, lit))
+			return nil
+		}
+		seen := make(map[string]bool)
+		for _, tbl := range ex.Tables {
+			name := strings.ToLower(tbl.Table)
+			rel := e.baseTables[name]
+			if rel == nil || seen[name] || len(tbl.Rows) > len(rel.Rows) || len(tbl.Columns) != len(rel.Attrs) {
+				return fmt.Errorf("invalid table %q in exclusion", name)
+			}
+			seen[name] = true
+			for i, attr := range rel.Attrs {
+				if tbl.Columns[i] != attr.Name {
+					return fmt.Errorf("column mismatch excluding %s.%s", name, attr.Name)
+				}
+			}
+			for i, slot := range rel.Rows {
 				if i >= len(tbl.Rows) {
-					matchAll = append(matchAll, rel.Rows[i].Del)
+					matchAll = append(matchAll, slot.Del)
 					continue
 				}
-				matchAll = append(matchAll, Not(rel.Rows[i].Del))
 				row := tbl.Rows[i]
-				for c := 0; c < len(rel.Rows[i].Cols) && c < len(row); c++ {
-					col := rel.Rows[i].Cols[c]
-					if row[c] == nil {
-						matchAll = append(matchAll, col.IsNull)
-					} else {
-						matchAll = append(matchAll, Not(col.IsNull))
-						if lit, ok := e.anyToTerm(row[c], col.Type); ok {
-							matchAll = append(matchAll, Eq(col.Val, lit))
-						}
+				if len(row) != len(slot.Cols) {
+					return fmt.Errorf("incomplete row excluding %s", name)
+				}
+				matchAll = append(matchAll, Not(slot.Del))
+				for j, col := range slot.Cols {
+					if err := match(col, row[j]); err != nil {
+						return err
 					}
 				}
 			}
 		}
-		if len(matchAll) > 0 {
-			e.sc.Assert(Not(And(matchAll...)))
+		for _, name := range e.paramOrder {
+			v, ok := ex.Params[name]
+			if !ok || e.arrays[name] != nil {
+				return fmt.Errorf("missing or ambiguous parameter %q in exclusion", name)
+			}
+			if err := match(e.params[name], v); err != nil {
+				return err
+			}
 		}
+		for _, name := range e.arrayOrder {
+			arr := e.arrays[name]
+			v, ok := ex.Params[name]
+			if !ok {
+				return fmt.Errorf("missing array %q in exclusion", name)
+			}
+			if v == nil {
+				matchAll = append(matchAll, arr.IsNull)
+				continue
+			}
+			items, ok := v.([]any)
+			if !ok || len(items) > len(arr.Elems) {
+				return fmt.Errorf("invalid array %q in exclusion", name)
+			}
+			matchAll = append(matchAll, Not(arr.IsNull))
+			for i, el := range arr.Elems {
+				if i >= len(items) {
+					matchAll = append(matchAll, el.Del)
+					continue
+				}
+				matchAll = append(matchAll, Not(el.Del))
+				if err := match(el.Cols[0], items[i]); err != nil {
+					return err
+				}
+			}
+		}
+		if len(matchAll) == 0 {
+			return fmt.Errorf("cannot exclude an empty assignment")
+		}
+		e.sc.Assert(Not(And(matchAll...)))
 	}
+	return nil
 }
 
-func (e *encoder) anyToTerm(v any, tp schema.DataType) (Term, bool) {
-	switch val := v.(type) {
-	case bool:
-		return BoolLit(val), true
-	case int:
-		return IntLit(int64(val)), true
-	case int64:
-		if tp == schema.TypeFloat {
-			return RealLit(float64(val)), true
-		}
-		return IntLit(val), true
-	case float64:
-		if tp == schema.TypeInt {
-			return IntLit(int64(val)), true
-		}
-		return RealLit(val), true
-	case string:
-		if tp == schema.TypeDate {
-			return IntLit(e.internDate(val)), true
-		}
-		if tp == schema.TypeTimestamp {
-			return IntLit(e.internTimestamp(val)), true
-		}
-		return IntLit(e.internString(val)), true
-	default:
-		return Term{}, false
-	}
-}
-
-func intBitWidthBounds(bw int) (minT, maxT Term, ok bool) {
-	switch bw {
-	case 8:
-		return IntLit(-128), IntLit(127), true
-	case 16:
-		return IntLit(-32768), IntLit(32767), true
-	case 24:
-		return IntLit(-8388608), IntLit(8388607), true
-	case 32:
-		return IntLit(-2147483648), IntLit(2147483647), true
-	case 64:
-		return Term{Raw: "(- 9223372036854775808)", Sort: SortInt}, IntLit(9223372036854775807), true
-	default:
+func intBitWidthBounds(bw int, unsigned bool) (minT, maxT Term, ok bool) {
+	if bw <= 0 || bw > 64 {
 		return Term{}, Term{}, false
 	}
+	minT = Zero
+	if !unsigned {
+		bw--
+	}
+	limit := new(big.Int).Lsh(big.NewInt(1), uint(bw))
+	if !unsigned {
+		minT = Neg(BigIntLit(limit))
+	}
+	return minT, BigIntLit(limit.Sub(limit, big.NewInt(1))), true
 }
 
 func containsWindowExpr(e ir.Expr) bool {

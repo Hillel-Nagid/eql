@@ -31,6 +31,14 @@ func (r Result) FormatCompact() string {
 	fmt.Fprintf(&b, "VERDICT: %s | ACTION: %s | DIALECT: %s | SEMANTICS: %s | BOUND: %s | TIME: %dms\n",
 		r.Verdict, r.NextAction, r.Dialect, r.Semantics, boundStr, r.TotalElapsedMS)
 	fmt.Fprintf(&b, "SUMMARY: %s\n", r.Summary)
+	fmt.Fprintf(&b, "EVIDENCE: %s | SCOPE: %s | COVERAGE: %s | FIDELITY: %s | CONTRACT: %s | WITNESS: %s\n",
+		r.Equivalence, r.Scope, r.Coverage, r.ModelingFidelity, r.ApplicationStatus, r.CounterexampleState)
+	if len(r.BlockingAssumptions) > 0 {
+		fmt.Fprintf(&b, "REQUIRES: %s\n", strings.Join(r.BlockingAssumptions, ", "))
+	}
+	if r.Inspection != nil {
+		fmt.Fprintf(&b, "PROFILE: q1=%v q2=%v constraints=%d estimated_cost=%d\n", r.Inspection.Q1.TablesReferenced, r.Inspection.Q2.TablesReferenced, len(r.Inspection.Constraints), r.Inspection.EstimatedCost)
+	}
 
 	if len(r.BlockingIssues) > 0 {
 		b.WriteString("BLOCKING ISSUES:\n")

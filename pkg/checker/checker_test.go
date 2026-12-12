@@ -60,8 +60,8 @@ func TestCheckerEndToEndLLMLoop(t *testing.T) {
 		if res.Verdict != checker.VerdictEquivalentBounded || res.VerifiedBound != 3 {
 			t.Fatalf("expected EQUIVALENT_BOUNDED at bound 3, got %+v", res)
 		}
-		if res.NextAction != checker.ActionAcceptRewrite {
-			t.Fatalf("expected ActionAcceptRewrite, got %s", res.NextAction)
+		if res.NextAction != checker.ActionBenchmark || res.SafeToAutoAccept {
+			t.Fatalf("expected a separate performance check, got %s", res.NextAction)
 		}
 	})
 
@@ -91,8 +91,7 @@ func TestCheckerEndToEndLLMLoop(t *testing.T) {
 		t.Logf("Compact LLM output:\n%s", compact)
 	})
 
-	t.Run("unsupported_pg18_window_lag_fast_fail", func(t *testing.T) {
-		// ROW_NUMBER is now supported; LAG/LEAD remain outside the formal subset and fast-fail cleanly.
+	t.Run("pg18_window_lag_first_row_is_null", func(t *testing.T) {
 		res := checker.Check(context.Background(), checker.Request{
 			Dialect:  dialect.Postgres,
 			DDL:      pgDDL,
@@ -100,8 +99,8 @@ func TestCheckerEndToEndLLMLoop(t *testing.T) {
 			Q2:       `SELECT id, total FROM orders`,
 			MaxBound: 3,
 		})
-		if res.Verdict != checker.VerdictUnsupported || res.NextAction != checker.ActionFallbackDBTest {
-			t.Fatalf("expected UNSUPPORTED + fallback_to_db_testing, got %+v", res)
+		if res.Verdict != checker.VerdictNotEquivalent || res.Counterexample == nil || res.Counterexample.Bound != 1 {
+			t.Fatalf("expected a one-row LAG counterexample, got %+v", res)
 		}
 	})
 
@@ -233,11 +232,11 @@ func TestAllSixImprovementsEndToEnd(t *testing.T) {
 
 	t.Run("improvement_6_strict_numeric_and_overflow_check", func(t *testing.T) {
 		ddl := `CREATE TABLE nums (id INT PRIMARY KEY, x SMALLINT NOT NULL);`
-		// x + x + x vs 3 * x is identical in pure integer math, wait: x + 1 - 1 vs x overflows SMALLINT when x = 32767!
+		// x + x can overflow SMALLINT; x + 1 would promote to INT4.
 		res := checker.Check(context.Background(), checker.Request{
 			Dialect:       dialect.Postgres,
 			DDL:           ddl,
-			Q1:            `SELECT id, x + 1 - 1 FROM nums`,
+			Q1:            `SELECT id, x + x - x FROM nums`,
 			Q2:            `SELECT id, x FROM nums`,
 			MaxBound:      2,
 			StrictNumeric: true,

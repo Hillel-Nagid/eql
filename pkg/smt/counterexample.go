@@ -1,11 +1,13 @@
 package smt
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"eql/pkg/ir"
 	"eql/pkg/schema"
 )
 
@@ -24,6 +26,7 @@ type QueryOutput struct {
 
 // Counterexample is a minimal concrete database instance refuting equivalence of Q1 and Q2.
 type Counterexample struct {
+	Bindings     map[string]string     `json:"bindings,omitempty"`
 	Bound        int                   `json:"bound"`
 	Semantics    string                `json:"semantics"` // "bag" or "list"
 	Tables       []CounterexampleTable `json:"tables"`
@@ -32,10 +35,14 @@ type Counterexample struct {
 	Q2Result     QueryOutput           `json:"q2_result"`
 	Q1Overflow   bool                  `json:"q1_overflow,omitempty"`
 	Q2Overflow   bool                  `json:"q2_overflow,omitempty"`
+	Q1Error      string                `json:"q1_error,omitempty"`
+	Q2Error      string                `json:"q2_error,omitempty"`
 	DiffSummary  string                `json:"diff_summary"`
 	LiveVerified bool                  `json:"live_verified,omitempty"`
 	LiveStatus   string                `json:"live_status,omitempty"` // "confirmed", "spurious_filtered", "skipped"
 	Minimized    bool                  `json:"minimized,omitempty"`
+	Explanation  *Explanation          `json:"explanation,omitempty"`
+	Fixture      *ReplayFixture        `json:"fixture,omitempty"`
 }
 
 func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel) *Counterexample {
@@ -80,64 +87,45 @@ func (e *encoder) decodeCounterexample(vals map[string]ModelVal, r1, r2 *SymRel)
 		})
 	}
 
-	if len(e.paramOrder) > 0 || len(e.arrayOrder) > 0 {
-		ce.Params = make(map[string]any, len(e.paramOrder)+len(e.arrayOrder))
-		for _, pname := range e.paramOrder {
-			pv := e.params[pname]
-			isNull := !isConstTerm(pv.IsNull) && vals[pv.IsNull.Raw].BoolVal
-			if pv.IsNull.Raw == "true" {
-				isNull = true
-			}
-			if isNull {
-				ce.Params[pname] = nil
-			} else {
-				ce.Params[pname] = e.decodeScalar(vals[pv.Val.Raw], pv.Type)
-			}
-		}
-		for _, aname := range e.arrayOrder {
-			arr := e.arrays[aname]
-			isNull := !isConstTerm(arr.IsNull) && vals[arr.IsNull.Raw].BoolVal
-			if arr.IsNull.Raw == "true" {
-				isNull = true
-			}
-			if isNull {
-				ce.Params[aname] = nil
-				continue
-			}
-			items := make([]any, 0, len(arr.Elems))
-			for _, el := range arr.Elems {
-				if vals[el.Del.Raw].BoolVal {
-					continue
-				}
-				elNull := !isConstTerm(el.Cols[0].IsNull) && vals[el.Cols[0].IsNull.Raw].BoolVal
-				if elNull {
-					items = append(items, nil)
-				} else {
-					items = append(items, e.decodeScalar(vals[el.Cols[0].Val.Raw], arr.ElemType))
-				}
-			}
-			ce.Params[aname] = items
-		}
-	}
+	ce.Params = e.decodeParameters(vals)
 
 	ce.Q1Result = e.decodeQueryOutput(vals, r1, e.q1OutSym)
 	ce.Q2Result = e.decodeQueryOutput(vals, r2, e.q2OutSym)
-	if e.q1ErrVar != "" {
-		ce.Q1Overflow = vals[e.q1ErrVar].BoolVal
-	}
-	if e.q2ErrVar != "" {
-		ce.Q2Overflow = vals[e.q2ErrVar].BoolVal
-	}
-	if ce.Q1Overflow != ce.Q2Overflow {
-		if ce.Q1Overflow {
-			ce.DiffSummary = "asymmetric integer overflow: q1 overflows its SQL integer type (runtime error) while q2 succeeds"
-		} else {
-			ce.DiffSummary = "asymmetric integer overflow: q2 overflows its SQL integer type (runtime error) while q1 succeeds"
+	decodeError := func(name string, output *QueryOutput) (string, bool) {
+		code := vals[name].IntVal
+		if code != 0 {
+			output.Rows = nil
 		}
+		switch code {
+		case errOverflow:
+			return "numeric overflow", true
+		case errDivisionByZero:
+			return "division by zero", false
+		case errCardinality:
+			return "scalar subquery returned multiple rows", false
+		}
+		return "", false
+	}
+	ce.Q1Error, ce.Q1Overflow = decodeError(e.q1ErrVar, &ce.Q1Result)
+	ce.Q2Error, ce.Q2Overflow = decodeError(e.q2ErrVar, &ce.Q2Result)
+	if e.rewriteLimitErrorVar != "" && vals[e.rewriteLimitErrorVar].BoolVal {
+		ce.Q2Error = "negative LIMIT/OFFSET"
+		ce.Q2Result.Rows = nil
+	}
+	if ce.Q1Error != ce.Q2Error {
+		ce.DiffSummary = fmt.Sprintf("runtime error mismatch: q1=%s, q2=%s", resultStatus(ce.Q1Error), resultStatus(ce.Q2Error))
 	} else {
 		ce.DiffSummary = summarizeDiff(ce.Q1Result.Rows, ce.Q2Result.Rows, e.req.UseListSemantics)
 	}
+	ce.Explanation = e.explain(ce, vals, r1, r2)
 	return ce
+}
+
+func resultStatus(err string) string {
+	if err == "" {
+		return "success"
+	}
+	return err
 }
 
 func (e *encoder) decodeQueryOutput(vals map[string]ModelVal, rel *SymRel, bound []boundRow) QueryOutput {
@@ -154,6 +142,8 @@ func (e *encoder) decodeQueryOutput(vals map[string]ModelVal, rel *SymRel, bound
 		for c := range br.valVar {
 			if vals[br.nullVar[c]].BoolVal {
 				row[c] = nil
+			} else if ir.IsCollection(br.types[c]) {
+				row[c] = e.decodeCollection(vals, vals[br.valVar[c]].IntVal)
 			} else {
 				row[c] = e.decodeScalar(vals[br.valVar[c]], br.types[c])
 			}
@@ -167,8 +157,18 @@ func (e *encoder) decodeScalar(mv ModelVal, tp schema.DataType) any {
 	switch tp {
 	case schema.TypeBool:
 		return mv.BoolVal
-	case schema.TypeFloat:
-		return formatFloatCompact(mv.FloatVal)
+	case schema.TypeFloat, schema.TypeInt:
+		if mv.exact == nil {
+			return nil
+		}
+		if mv.exact.IsInt() && mv.exact.Num().IsInt64() {
+			return mv.IntVal
+		}
+		if digits, exact := mv.exact.FloatPrec(); exact {
+			return json.Number(mv.exact.FloatString(digits))
+		}
+		// A non-terminating rational cannot be represented by a JSON number.
+		return mv.exact.RatString()
 	case schema.TypeString:
 		if s, ok := e.idToStr[mv.IntVal]; ok {
 			return s

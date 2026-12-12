@@ -120,13 +120,13 @@ func TestVeriEQLLimitationsDetection(t *testing.T) {
 			t.Fatalf("[%s] expected ROW_NUMBER to be supported with caveat, got issues: %+v", d, pa.Issues)
 		}
 
-		// Unsupported window function (LAG) is still rejected
+		// LAG also depends on the order of peers.
 		pa = AnalyzePair(d,
 			"SELECT id, LAG(salary) OVER (ORDER BY id) FROM users",
 			"SELECT id, salary FROM users",
 			s, AnalyzeOptions{MaxBound: 3})
-		if pa.CanVerify() || !hasCode(pa.Issues, CodeWindowFunction) {
-			t.Fatalf("[%s] expected WINDOW_FUNCTION for unsupported LAG, got issues: %+v", d, pa.Issues)
+		if !pa.CanVerify() || !hasCode(pa.Issues, CodeWindowTiesCaveat) {
+			t.Fatalf("[%s] expected LAG to be supported with caveat, got issues: %+v", d, pa.Issues)
 		}
 
 		// Recursive CTE
@@ -189,13 +189,17 @@ func TestPostgres18SpecificFeatures(t *testing.T) {
 		t.Fatalf("expected NON_DETERMINISTIC_FUNC for PG18 uuidv7(), got: %+v", pa.Issues)
 	}
 
-	// Unsupported PG DISTINCT ON
+	// DISTINCT ON retains hidden sort keys and strips the synthetic row number.
 	pa = AnalyzePair(dialect.Postgres,
 		"SELECT DISTINCT ON (dept_id) id FROM users ORDER BY dept_id, salary DESC",
 		"SELECT id FROM users",
 		s, AnalyzeOptions{MaxBound: 3})
-	if pa.CanVerify() || !hasCode(pa.Issues, CodeDistinctOn) {
-		t.Fatalf("expected DISTINCT_ON_UNSUPPORTED, got: %+v", pa.Issues)
+	if !pa.CanVerify() || !hasCode(pa.Issues, CodeWindowTiesCaveat) || pa.Q1.Profile.OutputColumns != 1 {
+		t.Fatalf("expected supported DISTINCT ON with tie caveat, got: %+v", pa.Issues)
+	}
+	a := AnalyzeSingle(dialect.Postgres, "q", "SELECT DISTINCT ON (dept_id) id FROM users ORDER BY salary, dept_id", s)
+	if !a.HasBlocking() || !hasCode(a.Issues, CodeDistinctOn) {
+		t.Fatalf("expected rejection of invalid DISTINCT ON order, got: %+v", a.Issues)
 	}
 
 	// PG FILTER (WHERE ...) is now automatically desugared into CASE WHEN!

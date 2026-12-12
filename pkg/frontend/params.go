@@ -69,9 +69,8 @@ func PreprocessParams(d dialect.Dialect, sql string) (string, map[int]ParamMeta)
 				if isArray {
 					m.IsArray = true
 				}
-				if !nullable {
-					m.Nullable = false
-				}
+				// A repeated arg must not erase an explicit narg occurrence.
+				m.Nullable = m.Nullable || nullable
 				meta[idx] = m
 			}
 			fmt.Fprintf(&out, "$%d", idx)
@@ -240,6 +239,17 @@ func PreprocessParams(d dialect.Dialect, sql string) (string, map[int]ParamMeta)
 		i++
 	}
 
+	if d == dialect.MySQL {
+		// Repeated named macros have separate positional markers in MySQL.
+		nullable := make(map[string]bool)
+		for _, m := range meta {
+			nullable[m.Name] = nullable[m.Name] || m.Nullable
+		}
+		for i, m := range meta {
+			m.Nullable = nullable[m.Name]
+			meta[i] = m
+		}
+	}
 	return out.String(), meta
 }
 
@@ -391,102 +401,127 @@ func isISOTimestamp(s string) bool {
 	return true
 }
 
-// unifyParamTypes infers missing ParamRef / ArrayAnyExpr types from expression context
-// (binary comparisons, casts, IN lists, LIMIT/OFFSET) and unifies them across Q1 and Q2.
-func unifyParamTypes(q1, q2 ir.Query) {
-	type paramInfo struct {
-		tp        schema.DataType
-		bitWidth  int
-		precision int
-		scale     int
-		collation string
-		nullable  bool
-		seen      bool
-	}
-	info := make(map[string]*paramInfo)
-	record := func(name string, tp schema.DataType, bw, prec, scale int, coll string) {
+// ParameterInput describes the domain inferred from one query, before remapping.
+type ParameterInput struct {
+	ir.ParamRef
+	LimitOrOffset         bool
+	RecommendedArrayBound int64
+	incompatible          bool
+	usedAsScalar          bool
+}
+
+// InferParams infers types separately so a rewrite cannot narrow the original
+// parameter domain (including nullability, integer width, or collation).
+func InferParams(q ir.Query) map[string]*ParameterInput {
+	info, _ := inferParams(q)
+	return info
+}
+
+func inferParams(q ir.Query) (map[string]*ParameterInput, error) {
+	var arrayErr error
+	info := make(map[string]*ParameterInput)
+	record := func(name string, tp schema.DataType, bw, prec, scale int, coll string, unsigned bool) {
 		key := strings.ToLower(name)
 		pi, ok := info[key]
 		if !ok {
-			pi = &paramInfo{tp: schema.TypeUnknown, nullable: true}
+			pi = &ParameterInput{ParamRef: ir.ParamRef{Name: key, Type: schema.TypeUnknown}}
 			info[key] = pi
 		}
-		if pi.tp == schema.TypeUnknown && tp != schema.TypeUnknown {
-			pi.tp = tp
+		if pi.Type == schema.TypeUnknown && tp != schema.TypeUnknown {
+			pi.Type = tp
+		} else if tp != schema.TypeUnknown && pi.Type != tp && pi.IsArray {
+			pi.incompatible = true
 		}
-		if pi.bitWidth == 0 && bw > 0 {
-			pi.bitWidth = bw
+		if pi.BitWidth == 0 && bw > 0 {
+			pi.BitWidth, pi.Unsigned = bw, unsigned
 		}
-		if pi.precision == 0 && prec > 0 {
-			pi.precision = prec
-			pi.scale = scale
+		if pi.Precision == 0 && prec > 0 {
+			pi.Precision = prec
+			pi.Scale = scale
 		}
-		if pi.collation == "" && coll != "" {
-			pi.collation = coll
+		if pi.Collation == "" && coll != "" {
+			pi.Collation = coll
 		}
 	}
-	recordNull := func(name string, nullable bool) {
-		key := strings.ToLower(name)
-		pi, ok := info[key]
-		if !ok {
-			pi = &paramInfo{tp: schema.TypeUnknown, nullable: nullable, seen: true}
-			info[key] = pi
-			return
-		}
-		if !pi.seen {
-			pi.nullable = nullable
-			pi.seen = true
-		} else if !nullable {
-			// If declared non-null (e.g. sqlc.arg) anywhere, honor non-nullability.
-			pi.nullable = false
-		}
+	recordUse := func(name string, nullable, array bool) {
+		pi := info[strings.ToLower(name)]
+		pi.Nullable = pi.Nullable || nullable
+		pi.usedAsScalar = pi.usedAsScalar || !array
+		pi.IsArray = pi.IsArray || array
 	}
 
-	exprMeta := func(e ir.Expr) (schema.DataType, int, int, int, string) {
+	exprMeta := func(e ir.Expr) (schema.DataType, int, int, int, string, bool) {
 		switch n := e.(type) {
 		case *ir.ColRef:
-			return n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation
+			return n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation, n.Unsigned
 		case *ir.ParamRef:
-			return n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation
+			return n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation, n.Unsigned
 		case *ir.CastExpr:
-			return n.TargetType, n.BitWidth, n.Precision, n.Scale, ""
+			return n.TargetType, n.BitWidth, n.Precision, n.Scale, "", n.Unsigned
 		default:
 			if e != nil {
-				return e.ExprType(), 0, 0, 0, ""
+				return e.ExprType(), 0, 0, 0, "", false
 			}
-			return schema.TypeUnknown, 0, 0, 0, ""
+			return schema.TypeUnknown, 0, 0, 0, "", false
 		}
+	}
+	infer := func(name string, e ir.Expr) {
+		tp, bw, pr, sc, co, unsigned := exprMeta(e)
+		record(name, tp, bw, pr, sc, co, unsigned)
 	}
 
 	var collectExpr func(ex ir.Expr)
+	var collectOutput func(ex ir.Expr)
 	var collectQuery func(q ir.Query)
 
+	arrayThreshold := func(left, right ir.Expr) {
+		array, ok := left.(*ir.ArrayCardinalityExpr)
+		literal, constant := right.(*ir.Literal)
+		if !ok || !constant || literal.Type != schema.TypeInt || literal.IsNull || literal.IntVal < 0 {
+			return
+		}
+		if p := info[strings.ToLower(array.ArrayParam)]; p != nil {
+			p.RecommendedArrayBound = max(p.RecommendedArrayBound, addThreshold(literal.IntVal, 1))
+		}
+	}
+
 	collectExpr = func(ex ir.Expr) {
+		if ex != nil && ir.IsCollection(ex.ExprType()) {
+			arrayErr = fmt.Errorf("ordered collection results support projection and NULL tests only")
+			return
+		}
+		collectOutput(ex)
+	}
+	collectOutput = func(ex ir.Expr) {
 		if ex == nil {
 			return
 		}
 		switch n := ex.(type) {
 		case *ir.ParamRef:
-			record(n.Name, n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation)
-			recordNull(n.Name, n.Nullable)
+			infer(n.Name, n)
+			recordUse(n.Name, n.Nullable, n.IsArray)
 		case *ir.CastExpr:
 			if p, ok := n.Arg.(*ir.ParamRef); ok {
-				record(p.Name, n.TargetType, n.BitWidth, n.Precision, n.Scale, "")
+				infer(p.Name, n)
 			}
 			collectExpr(n.Arg)
 		case *ir.BinaryExpr:
 			if p, ok := n.Left.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Right)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Right)
 			}
 			if p, ok := n.Right.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Left)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Left)
 			}
 			collectExpr(n.Left)
 			collectExpr(n.Right)
+			arrayThreshold(n.Left, n.Right)
+			arrayThreshold(n.Right, n.Left)
 		case *ir.UnaryExpr:
-			collectExpr(n.Arg)
+			if n.Op == ir.UnaryIsNull || n.Op == ir.UnaryIsNotNull {
+				collectOutput(n.Arg)
+			} else {
+				collectExpr(n.Arg)
+			}
 		case *ir.CaseExpr:
 			for _, w := range n.Whens {
 				collectExpr(w.Cond)
@@ -494,38 +529,36 @@ func unifyParamTypes(q1, q2 ir.Query) {
 			}
 			collectExpr(n.Else)
 		case *ir.CoalesceExpr:
-			var firstTp schema.DataType = schema.TypeUnknown
-			var bw, pr, sc int
-			var co string
+			var first ir.Expr
 			for _, a := range n.Args {
-				if _, isP := a.(*ir.ParamRef); !isP {
-					t, b, p2, s2, c2 := exprMeta(a)
-					if t != schema.TypeUnknown && firstTp == schema.TypeUnknown {
-						firstTp, bw, pr, sc, co = t, b, p2, s2, c2
-					}
+				if _, isP := a.(*ir.ParamRef); !isP && a.ExprType() != schema.TypeUnknown {
+					first = a
+					break
 				}
 			}
 			for _, a := range n.Args {
-				if p, ok := a.(*ir.ParamRef); ok && firstTp != schema.TypeUnknown {
-					record(p.Name, firstTp, bw, pr, sc, co)
+				if p, ok := a.(*ir.ParamRef); ok && first != nil {
+					infer(p.Name, first)
 				}
 				collectExpr(a)
 			}
 		case *ir.NullIfExpr:
 			if p, ok := n.Left.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Right)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Right)
 			}
 			if p, ok := n.Right.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Left)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Left)
 			}
 			collectExpr(n.Left)
 			collectExpr(n.Right)
 		case *ir.RoundExpr:
 			collectExpr(n.Arg)
 		case *ir.WindowExpr:
+			if p, ok := n.Default.(*ir.ParamRef); ok {
+				infer(p.Name, n.Arg)
+			}
 			collectExpr(n.Arg)
+			collectExpr(n.Default)
 			for _, p := range n.PartitionBy {
 				collectExpr(p)
 			}
@@ -533,15 +566,19 @@ func unifyParamTypes(q1, q2 ir.Query) {
 				collectExpr(o.Expr)
 			}
 		case *ir.InListExpr:
-			ltp, lbw, lpr, lsc, lco := exprMeta(n.Expr)
 			for _, it := range n.List {
-				if p, ok := it.(*ir.ParamRef); ok && ltp != schema.TypeUnknown {
-					record(p.Name, ltp, lbw, lpr, lsc, lco)
+				if p, ok := it.(*ir.ParamRef); ok && n.Expr.ExprType() != schema.TypeUnknown {
+					infer(p.Name, n.Expr)
 				}
 				collectExpr(it)
 			}
 			collectExpr(n.Expr)
 		case *ir.InSubqueryExpr:
+			for _, attr := range n.Subquery.OutputAttrs() {
+				if ir.IsCollection(attr.Type) {
+					arrayErr = fmt.Errorf("IN with collection results is not supported")
+				}
+			}
 			for _, e := range n.Exprs {
 				collectExpr(e)
 			}
@@ -552,14 +589,20 @@ func unifyParamTypes(q1, q2 ir.Query) {
 			collectQuery(n.Subquery)
 		case *ir.AggExpr:
 			collectExpr(n.Arg)
+			collectExpr(n.Filter)
+			for _, key := range n.OrderBy {
+				collectExpr(key.Expr)
+			}
 		case *ir.ArrayAnyExpr:
 			if n.ElemType == schema.TypeUnknown && n.Elem != nil {
 				n.ElemType = n.Elem.ExprType()
 			}
-			record(n.ArrayParam, n.ElemType, 0, 0, 0, "")
+			record(n.ArrayParam, n.ElemType, n.BitWidth, 0, 0, "", false)
+			recordUse(n.ArrayParam, n.Nullable, true)
 			collectExpr(n.Elem)
 		case *ir.ArrayCardinalityExpr:
-			record(n.ArrayParam, n.ElemType, 0, 0, 0, "")
+			record(n.ArrayParam, n.ElemType, n.BitWidth, 0, 0, "", false)
+			recordUse(n.ArrayParam, n.Nullable, true)
 		case *ir.FuncExpr:
 			for _, a := range n.Args {
 				collectExpr(a)
@@ -572,6 +615,20 @@ func unifyParamTypes(q1, q2 ir.Query) {
 			return
 		}
 		switch n := q.(type) {
+		case *ir.ArrayScan:
+			for _, input := range n.Inputs {
+				if p := input.Param; p != nil {
+					key := strings.ToLower(p.Name)
+					if prev := info[key]; prev != nil && prev.Type != schema.TypeUnknown && (prev.Type != p.Type || prev.BitWidth > 0 && p.BitWidth > 0 && prev.BitWidth != p.BitWidth) {
+						prev.incompatible = true
+					}
+					infer(p.Name, p)
+					recordUse(p.Name, p.Nullable, true)
+				}
+				for _, el := range input.Elements {
+					collectExpr(el)
+				}
+			}
 		case *ir.Values:
 			for _, row := range n.Rows {
 				for _, e := range row {
@@ -584,7 +641,7 @@ func unifyParamTypes(q1, q2 ir.Query) {
 		case *ir.Project:
 			collectQuery(n.Input)
 			for _, it := range n.Items {
-				collectExpr(it.Expr)
+				collectOutput(it.Expr)
 			}
 		case *ir.Rename:
 			collectQuery(n.Input)
@@ -599,9 +656,15 @@ func unifyParamTypes(q1, q2 ir.Query) {
 			}
 			collectExpr(n.Having)
 			for _, it := range n.Items {
-				collectExpr(it.Expr)
+				collectOutput(it.Expr)
 			}
 		case *ir.SetOp:
+			for i, attr := range n.Left.OutputAttrs() {
+				r := n.Right.OutputAttrs()[i].Type
+				if (ir.IsCollection(attr.Type) || ir.IsCollection(r)) && attr.Type != r {
+					arrayErr = fmt.Errorf("incompatible collection results in set operation")
+				}
+			}
 			collectQuery(n.Left)
 			collectQuery(n.Right)
 		case *ir.With:
@@ -617,62 +680,62 @@ func unifyParamTypes(q1, q2 ir.Query) {
 		case *ir.Limit:
 			collectQuery(n.Input)
 			if p, ok := n.CountExpr.(*ir.ParamRef); ok {
-				record(p.Name, schema.TypeInt, 64, 0, 0, "")
+				record(p.Name, schema.TypeInt, 64, 0, 0, "", false)
+				info[strings.ToLower(p.Name)].LimitOrOffset = true
 			}
 			if p, ok := n.OffsetExpr.(*ir.ParamRef); ok {
-				record(p.Name, schema.TypeInt, 64, 0, 0, "")
+				record(p.Name, schema.TypeInt, 64, 0, 0, "", false)
+				info[strings.ToLower(p.Name)].LimitOrOffset = true
 			}
 			collectExpr(n.CountExpr)
 			collectExpr(n.OffsetExpr)
 		}
 	}
 
-	collectQuery(q1)
-	collectQuery(q2)
+	collectQuery(q)
+	return info, arrayErr
+}
 
+// applyParams binds local placeholders to the supplied source parameters. It
+// operates on IR nodes, never by replacing text in SQL literals or comments.
+func applyParams(q ir.Query, info map[string]*ParameterInput) {
 	if len(info) == 0 {
 		return
 	}
 
-	// Pass 2: stamp unified types back onto every ParamRef / Array node.
+	// A node shared by SELECT and ORDER BY must only be renamed once.
+	seen := make(map[ir.Expr]bool)
 	var applyExpr func(ex ir.Expr)
 	var applyQuery func(q ir.Query)
 
 	applyExpr = func(ex ir.Expr) {
-		if ex == nil {
+		if ex == nil || seen[ex] {
 			return
 		}
+		seen[ex] = true
 		switch n := ex.(type) {
 		case *ir.ParamRef:
 			if pi, ok := info[strings.ToLower(n.Name)]; ok {
-				if pi.tp != schema.TypeUnknown {
-					n.Type = pi.tp
-				} else if n.Type == schema.TypeUnknown {
-					n.Type = schema.TypeInt
-				}
-				if n.BitWidth == 0 {
-					n.BitWidth = pi.bitWidth
-				}
-				if n.Precision == 0 {
-					n.Precision = pi.precision
-					n.Scale = pi.scale
-				}
-				if n.Collation == "" {
-					n.Collation = pi.collation
-				}
-				n.Nullable = pi.nullable
+				index := n.Index
+				*n = pi.ParamRef
+				n.Index = index
 			}
 		case *ir.ArrayAnyExpr:
-			if pi, ok := info[strings.ToLower(n.ArrayParam)]; ok && pi.tp != schema.TypeUnknown {
-				n.ElemType = pi.tp
+			if pi, ok := info[strings.ToLower(n.ArrayParam)]; ok {
+				n.ArrayParam, n.ElemType, n.Nullable, n.BitWidth = pi.Name, pi.Type, pi.Nullable, pi.BitWidth
 			}
 			applyExpr(n.Elem)
 		case *ir.ArrayCardinalityExpr:
-			if pi, ok := info[strings.ToLower(n.ArrayParam)]; ok && pi.tp != schema.TypeUnknown {
-				n.ElemType = pi.tp
+			if pi, ok := info[strings.ToLower(n.ArrayParam)]; ok {
+				n.ArrayParam, n.ElemType, n.Nullable, n.BitWidth = pi.Name, pi.Type, pi.Nullable, pi.BitWidth
 			}
 		case *ir.UnaryExpr:
 			applyExpr(n.Arg)
+			if p, ok := n.Arg.(*ir.ParamRef); ok && p.IsArray && (n.Op == ir.UnaryIsNull || n.Op == ir.UnaryIsNotNull) {
+				// NULL array and empty array are distinct. Cardinality is NULL
+				// exactly for the former, and uses the same slots as ANY/ALL.
+				n.Arg = &ir.ArrayCardinalityExpr{ArrayParam: p.Name, ElemType: p.Type, Nullable: p.Nullable}
+			}
 		case *ir.BinaryExpr:
 			applyExpr(n.Left)
 			applyExpr(n.Right)
@@ -695,6 +758,7 @@ func unifyParamTypes(q1, q2 ir.Query) {
 			applyExpr(n.Arg)
 		case *ir.WindowExpr:
 			applyExpr(n.Arg)
+			applyExpr(n.Default)
 			for _, p := range n.PartitionBy {
 				applyExpr(p)
 			}
@@ -717,6 +781,10 @@ func unifyParamTypes(q1, q2 ir.Query) {
 			applyQuery(n.Subquery)
 		case *ir.AggExpr:
 			applyExpr(n.Arg)
+			applyExpr(n.Filter)
+			for _, key := range n.OrderBy {
+				applyExpr(key.Expr)
+			}
 		case *ir.FuncExpr:
 			for _, a := range n.Args {
 				applyExpr(a)
@@ -729,6 +797,8 @@ func unifyParamTypes(q1, q2 ir.Query) {
 			return
 		}
 		switch n := q.(type) {
+		case *ir.ArrayScan:
+			n.WalkInputs(applyExpr)
 		case *ir.Values:
 			for _, row := range n.Rows {
 				for _, e := range row {
@@ -784,6 +854,58 @@ func unifyParamTypes(q1, q2 ir.Query) {
 		}
 	}
 
-	applyQuery(q1)
-	applyQuery(q2)
+	applyQuery(q)
+}
+
+// ParameterBinder can refine the source domain and rename rewrite parameters
+// before unification. Keys are local names, ParameterInput.Name is the bound name.
+type ParameterBinder func(source, rewrite map[string]*ParameterInput) error
+
+func unifyParamTypes(q1, q2 ir.Query, bind ParameterBinder) error {
+	source, err := inferParams(q1)
+	if err != nil {
+		return err
+	}
+	rewrite, err := inferParams(q2)
+	if err != nil {
+		return err
+	}
+	for _, params := range []map[string]*ParameterInput{source, rewrite} {
+		for name, p := range params {
+			if p.incompatible || p.IsArray && p.usedAsScalar {
+				return fmt.Errorf("incompatible array parameter %q", name)
+			}
+		}
+	}
+	if bind != nil {
+		if err := bind(source, rewrite); err != nil {
+			return err
+		}
+	}
+	for _, p := range source {
+		if p.Type == schema.TypeUnknown {
+			p.Type = schema.TypeInt
+		}
+	}
+	for name, p := range rewrite {
+		if original := source[p.Name]; original != nil {
+			if p.IsArray && p.Type != schema.TypeUnknown && p.Type != original.Type {
+				return fmt.Errorf("incompatible array element types for parameter %q", name)
+			}
+			if p.IsArray != original.IsArray {
+				return fmt.Errorf("parameter %q cannot be bound as both scalar and array", p.Name)
+			}
+			rewrite[name] = original
+		} else {
+			// An additional rewrite input cannot supply its own assumptions.
+			p.Nullable = true
+			p.BitWidth = 0
+			if p.Type == schema.TypeUnknown {
+				p.Type = schema.TypeInt
+			}
+		}
+	}
+	applyParams(q1, source)
+	applyParams(q2, rewrite)
+	return nil
 }

@@ -16,17 +16,21 @@ import (
 type pgLowerer struct {
 	queryID      string
 	schema       *schema.Schema
+	symbolicNow  bool
 	profile      QueryProfile
 	issues       []Issue
 	inAgg        bool
 	namedWindows map[string]*pg_query.WindowDef
 	paramMeta    map[int]ParamMeta
+	params       []*ir.ParamRef
+	rowTables    map[*Scope]*schema.Table
 }
 
-func analyzePostgres(queryID, sql string, s *schema.Schema) *SingleAnalysis {
+func analyzePostgres(queryID, sql string, s *schema.Schema, opts AnalyzeOptions) *SingleAnalysis {
 	l := &pgLowerer{
-		queryID: queryID,
-		schema:  s,
+		queryID:     queryID,
+		schema:      s,
+		symbolicNow: opts.SymbolicNow,
 	}
 	trimmed := strings.TrimSpace(sql)
 	if trimmed == "" {
@@ -74,10 +78,11 @@ func analyzePostgres(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 
 func (l *pgLowerer) finish(q ir.Query) *SingleAnalysis {
 	return &SingleAnalysis{
-		QueryID: l.queryID,
-		IR:      q,
-		Profile: l.profile,
-		Issues:  l.issues,
+		QueryID:    l.queryID,
+		IR:         q,
+		Profile:    l.profile,
+		Issues:     l.issues,
+		Parameters: parameters(l.params),
 	}
 }
 
@@ -121,7 +126,6 @@ func (l *pgLowerer) lowerWithClause(wc *pg_query.WithClause, sc *Scope) ([]ir.CT
 		return nil, sc
 	}
 	nextScope := sc.Child()
-	nextScope.Outer = sc.Outer
 
 	var ctes []ir.CTE
 	for _, cn := range wc.GetCtes() {
@@ -158,6 +162,7 @@ func (l *pgLowerer) lowerWithClause(wc *pg_query.WithClause, sc *Scope) ([]ir.CT
 			}
 			for i, col := range aliasCols {
 				attrs[i].Name = strings.ToLower(col)
+				attrs[i].Label = col
 			}
 		}
 		for i := range attrs {
@@ -188,17 +193,26 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		return nil
 	}
 	prevWin := l.namedWindows
+	defer func() { l.namedWindows = prevWin }()
 	if len(st.GetWindowClause()) > 0 {
 		l.namedWindows = make(map[string]*pg_query.WindowDef, len(st.GetWindowClause()))
 		for _, wn := range st.GetWindowClause() {
 			if wd := wn.GetWindowDef(); wd != nil && wd.GetName() != "" {
-				l.namedWindows[strings.ToLower(wd.GetName())] = wd
+				name := wd.GetName()
+				if l.namedWindows[name] != nil {
+					l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW", fmt.Sprintf("duplicate window %q", name), "")
+					return nil
+				}
+				resolved := l.resolveWindow(wd, true)
+				if resolved == nil {
+					return nil
+				}
+				l.namedWindows[name] = resolved
 			}
 		}
 	} else {
 		l.namedWindows = nil
 	}
-	defer func() { l.namedWindows = prevWin }()
 
 	// Handle Set Operations (UNION / INTERSECT / EXCEPT).
 	if st.GetOp() != pg_query.SetOperation_SETOP_NONE && st.GetOp() != pg_query.SetOperation_SET_OPERATION_UNDEFINED {
@@ -206,13 +220,6 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		leftQ := l.lowerSelect(st.GetLarg(), baseScope)
 		rightQ := l.lowerSelect(st.GetRarg(), baseScope)
 		if leftQ == nil || rightQ == nil {
-			return nil
-		}
-		if len(leftQ.OutputAttrs()) != len(rightQ.OutputAttrs()) {
-			l.addBlocking(CodeColumnCountMismatch, CategorySchema, "SET_OP",
-				fmt.Sprintf("set operation branch column count mismatch (%d vs %d)",
-					len(leftQ.OutputAttrs()), len(rightQ.OutputAttrs())),
-				"ensure both branches of UNION/INTERSECT/EXCEPT project the same number of columns")
 			return nil
 		}
 		var op ir.SetOpType
@@ -235,59 +242,29 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			} else {
 				op = ir.SetExcept
 			}
+		default:
+			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "SET_OP", "unknown set operator", "")
+			return nil
 		}
-		cur := ir.Query(&ir.SetOp{
-			Op:    op,
-			Left:  leftQ,
-			Right: rightQ,
-			Attrs: leftQ.OutputAttrs(),
-		})
-		if len(st.GetSortClause()) > 0 {
-			outScope := baseScope.Child()
-			outScope.Outer = baseScope.Outer
-			outScope.Attrs = cur.OutputAttrs()
-			cur = l.lowerSortClause(st.GetSortClause(), cur, outScope, nil)
-			if cur == nil {
-				return nil
-			}
-		}
-		if st.GetLimitCount() != nil || st.GetLimitOffset() != nil {
-			cur = l.lowerLimit(st.GetLimitCount(), st.GetLimitOffset(), st.GetLimitOption(), cur)
-			if cur == nil {
-				return nil
-			}
-		}
-		if len(ctes) > 0 {
-			return &ir.With{CTEs: ctes, Main: cur}
-		}
-		return cur
+		return l.finishCompound(st, baseScope, ctes, makeSetOp(l, op, leftQ, rightQ))
 	}
 
 	// Handle inline VALUES (...).
 	if len(st.GetValuesLists()) > 0 {
-		return l.lowerValues(st.GetValuesLists(), "", nil, baseScope)
+		sc := baseScope.Child()
+		sc.Attrs = []ir.Attr{} // VALUES expressions evaluate over a zero-column tuple.
+		return l.finishCompound(st, baseScope, ctes, l.lowerValues(st.GetValuesLists(), sc))
 	}
 
-	// Check DISTINCT vs DISTINCT ON.
-	isDistinct := false
-	if len(st.GetDistinctClause()) > 0 {
-		// In pg_query, plain SELECT DISTINCT has a single nil/empty Node in DistinctClause;
-		// SELECT DISTINCT ON (expr, ...) has non-empty expression nodes.
-		if len(st.GetDistinctClause()) == 1 && st.GetDistinctClause()[0].GetNode() == nil {
-			isDistinct = true
-		} else {
-			l.addBlocking(CodeDistinctOn, CategoryUnsupported, "DISTINCT ON",
-				"PostgreSQL DISTINCT ON (...) is not supported by VeriEQL (row selection depends on ORDER BY tie-breaking)",
-				"rewrite DISTINCT ON using GROUP BY + MIN/MAX or verify against Postgres directly")
-			return nil
-		}
-	}
+	// Plain DISTINCT has one empty node; DISTINCT ON lists its key expressions.
+	distinct := st.GetDistinctClause()
+	isDistinct := len(distinct) == 1 && distinct[0].GetNode() == nil
 
 	sc := baseScope.Child()
 	var fromQ ir.Query
 	if len(st.GetFromClause()) == 0 {
 		// SELECT without FROM evaluates against a single 0-column row.
-		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: nil}
+		fromQ = &ir.Values{Rows: [][]ir.Expr{{}}, Attrs: []ir.Attr{}}
 	} else {
 		for _, fn := range st.GetFromClause() {
 			var leftScope *Scope
@@ -305,12 +282,23 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			if fromQ == nil {
 				fromQ = nextQ
 			} else {
-				combined := append(slices.Clone(fromQ.OutputAttrs()), nextQ.OutputAttrs()...)
-				fromQ = &ir.Join{Type: ir.JoinCross, Left: fromQ, Right: nextQ, Lateral: isLat, Attrs: combined}
+				join := newJoin(l, fromQ, nextQ, ir.JoinCross, isLat)
+				if join == nil {
+					return nil
+				}
+				fromQ = join
 			}
 		}
 	}
 	sc.Attrs = fromQ.OutputAttrs()
+	if scan, ok := fromQ.(*ir.Scan); ok {
+		if _, cte := sc.CTEs[scan.Table]; !cte {
+			if l.rowTables == nil {
+				l.rowTables = make(map[*Scope]*schema.Table)
+			}
+			l.rowTables[sc], _ = sc.Schema.TableByName(scan.Table)
+		}
+	}
 	for _, a := range sc.Attrs {
 		if a.Type == schema.TypeTimestamp {
 			l.profile.HasTimestampColumn = true
@@ -346,24 +334,18 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 		// Check wildcard `*` or `t.*`.
 		if cr := rt.GetVal().GetColumnRef(); cr != nil && pgHasStar(cr) {
-			tblFilter := pgStarTable(cr)
-			matched := false
-			for i, a := range sc.Attrs {
-				if tblFilter != "" && a.Table != tblFilter {
-					continue
-				}
-				matched = true
-				items = append(items, ir.ProjectItem{
-					Expr:  &ir.ColRef{Index: i, Table: a.Table, Name: a.Name, Type: a.Type},
-					Alias: a.Name,
-					Type:  a.Type,
-				})
+			if len(cr.GetFields()) > 2 {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "SELECT *", "schema-qualified wildcards are not modeled", "")
+				return nil
 			}
-			if !matched {
+			tblFilter := pgStarTable(cr)
+			expanded := wildcardItems(sc.Attrs, tblFilter)
+			if len(expanded) == 0 {
 				l.addBlocking(CodeUnknownTable, CategorySchema, "SELECT *",
 					fmt.Sprintf("wildcard %s.* does not match any table in FROM", tblFilter), "")
 				return nil
 			}
+			items = append(items, expanded...)
 			continue
 		}
 		expr := l.lowerExpr(rt.GetVal(), sc, true)
@@ -384,6 +366,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		items = append(items, ir.ProjectItem{
 			Expr:  expr,
 			Alias: alias,
+			Label: rt.GetName(),
 			Type:  expr.ExprType(),
 		})
 	}
@@ -394,33 +377,19 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 	isAggQuery := hasGroupBy || hasAgg || hasHaving
 	origProjCount := len(items)
 
-	var groupExprs []ir.Expr
+	var groupExprs, allowed []ir.Expr
+	var sets groupingSets
 	var havingExpr ir.Expr
 	if isAggQuery {
 		l.profile.HasAggregates = true
-		if hasGroupBy {
-			for _, gn := range st.GetGroupClause() {
-				if gn.GetGroupingSet() != nil {
-					l.addBlocking(CodeGroupingSets, CategoryUnsupported, "GROUPING SETS / ROLLUP / CUBE",
-						"GROUP BY ROLLUP / CUBE / GROUPING SETS is not supported by VeriEQL",
-						"expand grouping sets into explicit UNION ALL of GROUP BY queries")
-					return nil
-				}
-				ge := l.lowerGroupOrOrderExpr(gn, sc, items, false)
-				if ge == nil {
-					return nil
-				}
-				if ContainsAgg(ge) {
-					l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
-						"aggregate functions cannot appear in GROUP BY", "")
-					return nil
-				}
-				groupExprs = append(groupExprs, ge)
-			}
+		groupExprs, sets = l.lowerGroupingSets(st, sc, items)
+		if sets == nil {
+			return nil
 		}
 
+		allowed = append(slices.Clone(groupExprs), sc.groupDependencies(fromQ, sets.commonKeys(groupExprs), dialect.Postgres)...)
 		for _, it := range items {
-			if bad, ok := ValidateGroupByExpr(it.Expr, groupExprs); !ok {
+			if bad, ok := ValidateGroupByExpr(it.Expr, allowed); !ok {
 				l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUP BY",
 					fmt.Sprintf("non-aggregated column %q in SELECT must appear in GROUP BY or be used in an aggregate function", bad),
 					"add the column to GROUP BY or wrap it in an aggregate function")
@@ -433,12 +402,24 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			if havingExpr == nil {
 				return nil
 			}
-			if bad, ok := ValidateGroupByExpr(havingExpr, groupExprs); !ok {
+			if hasWindow(havingExpr) {
+				l.addBlocking(CodeWindowFunction, CategorySchema, "HAVING", "window functions are not allowed in HAVING", "")
+				return nil
+			}
+			if bad, ok := ValidateGroupByExpr(havingExpr, allowed); !ok {
 				l.addBlocking(CodeInvalidGroupBy, CategorySchema, "HAVING",
 					fmt.Sprintf("non-aggregated column %q in HAVING must appear in GROUP BY or be aggregated", bad), "")
 				return nil
 			}
 			l.inspectCountThreshold(havingExpr)
+		}
+	}
+
+	var distinctKeys []ir.Expr
+	if len(distinct) > 0 && !isDistinct {
+		distinctKeys = l.distinctKeys(distinct, sc, &items, isAggQuery, allowed)
+		if distinctKeys == nil {
+			return nil
 		}
 	}
 
@@ -475,14 +456,17 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 				keyRef = &ir.ColRef{Index: int(pos - 1), Name: it.Alias, Type: it.Type}
 			} else {
 				// First check bare output alias match in SELECT list.
-				if cr := sb.GetNode().GetColumnRef(); cr != nil {
+				if cr := sb.GetNode().GetColumnRef(); cr != nil && !pgHasStar(cr) {
 					parts := pgExtractStrings(cr.GetFields())
 					if len(parts) == 1 {
 						want := strings.ToLower(parts[0])
 						for i := 0; i < origProjCount; i++ {
 							if items[i].Alias == want {
+								if keyRef != nil && !sameExpr(items[keyRef.Index].Expr, items[i].Expr) {
+									l.addBlocking(CodeAmbiguousColumn, CategorySchema, "ORDER BY", fmt.Sprintf("ambiguous name %q", want), "")
+									return nil
+								}
 								keyRef = &ir.ColRef{Index: i, Name: items[i].Alias, Type: items[i].Type}
-								break
 							}
 						}
 					}
@@ -493,12 +477,16 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 							"for SELECT DISTINCT, ORDER BY expressions must appear in the select list", "")
 						return nil
 					}
-					expr := l.lowerExpr(sb.GetNode(), sc, isAggQuery)
+					expr := l.lowerExpr(sb.GetNode(), sc, true)
 					if expr == nil {
 						return nil
 					}
+					if !isAggQuery && ContainsAgg(expr) {
+						l.addBlocking(CodeInvalidGroupBy, CategoryUnsupported, "ORDER BY", "aggregation only in ORDER BY is not supported", "")
+						return nil
+					}
 					if isAggQuery {
-						if bad, ok := ValidateGroupByExpr(expr, groupExprs); !ok {
+						if bad, ok := ValidateGroupByExpr(expr, allowed); !ok {
 							l.addBlocking(CodeInvalidGroupBy, CategorySchema, "ORDER BY",
 								fmt.Sprintf("non-aggregated column %q in ORDER BY must appear in GROUP BY", bad), "")
 							return nil
@@ -518,12 +506,9 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 
+	outAttrs := projectAttrs(items, sc.Attrs)
 	if isAggQuery {
-		outAttrs := make([]ir.Attr, len(items))
-		for i, it := range items {
-			outAttrs[i] = ir.Attr{Name: it.Alias, Type: it.Type, Nullable: true}
-		}
-		cur = &ir.Aggregate{
+		agg := &ir.Aggregate{
 			Input:    cur,
 			GroupBy:  groupExprs,
 			Having:   havingExpr,
@@ -531,19 +516,13 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 			Distinct: isDistinct,
 			Attrs:    outAttrs,
 		}
-	} else {
-		outAttrs := make([]ir.Attr, len(items))
-		for i, it := range items {
-			tbl := ""
-			nullable := true
-			if cr, ok := it.Expr.(*ir.ColRef); ok {
-				tbl = cr.Table
-				if cr.Index >= 0 && cr.Index < len(sc.Attrs) {
-					nullable = sc.Attrs[cr.Index].Nullable
-				}
-			}
-			outAttrs[i] = ir.Attr{Table: tbl, Name: it.Alias, Type: it.Type, Nullable: nullable}
+		var err error
+		cur, err = sc.groupedQuery(agg, sets)
+		if err != nil {
+			l.addBlocking(CodeGroupingSets, CategoryUnsupported, "GROUP BY", err.Error(), "")
+			return nil
 		}
+	} else {
 		cur = &ir.Project{
 			Input:    cur,
 			Items:    items,
@@ -552,6 +531,12 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 
+	if len(distinctKeys) > 0 {
+		cur = l.distinctOn(cur, distinctKeys, sortKeys, items)
+		if cur == nil {
+			return nil
+		}
+	}
 	if len(sortKeys) > 0 {
 		cur = &ir.Sort{Input: cur, Keys: sortKeys}
 	}
@@ -563,7 +548,7 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		}
 	}
 
-	if len(items) > origProjCount {
+	if len(cur.OutputAttrs()) > origProjCount {
 		curAttrs := cur.OutputAttrs()
 		stripItems := make([]ir.ProjectItem, origProjCount)
 		stripAttrs := make([]ir.Attr, origProjCount)
@@ -587,6 +572,10 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 
 func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 	if rv := n.GetRangeVar(); rv != nil {
+		if rv.GetSchemaname() != "" || rv.GetCatalogname() != "" {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "FROM", "schema-qualified tables are not modeled", "")
+			return nil
+		}
 		tblName := strings.ToLower(rv.GetRelname())
 		attrs, ok := sc.LookupTable(tblName)
 		if !ok {
@@ -603,10 +592,15 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			alias = strings.ToLower(rv.GetAlias().GetAliasname())
 		}
 		colAliases := pgExtractStrings(rv.GetAlias().GetColnames())
+		if len(colAliases) > len(attrs) {
+			l.addBlocking(CodeColumnCountMismatch, CategorySchema, "FROM", "too many table column aliases", "")
+			return nil
+		}
 		for i := range attrs {
 			attrs[i].Table = alias
 			if i < len(colAliases) {
 				attrs[i].Name = strings.ToLower(colAliases[i])
+				attrs[i].Label = colAliases[i]
 			}
 		}
 		return &ir.Scan{Table: tblName, Alias: alias, Attrs: attrs}
@@ -651,47 +645,30 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			return nil
 		}
 
-		leftAttrs := leftQ.OutputAttrs()
-		rightAttrs := rightQ.OutputAttrs()
-		combined := make([]ir.Attr, 0, len(leftAttrs)+len(rightAttrs))
-		for _, a := range leftAttrs {
-			if jt == ir.JoinRight || jt == ir.JoinFull {
-				a.Nullable = true
-			}
-			combined = append(combined, a)
+		join := newJoin(l, leftQ, rightQ, jt, isLat)
+		if join == nil {
+			return nil
 		}
-		for _, a := range rightAttrs {
-			if jt == ir.JoinLeft || jt == ir.JoinFull {
-				a.Nullable = true
-			}
-			combined = append(combined, a)
-		}
-
-		joinScope := sc.Child()
-		joinScope.Attrs = combined
-
-		var onExpr ir.Expr
-		if je.GetIsNatural() {
-			onExpr = buildNaturalJoinPred(leftAttrs, rightAttrs)
-		} else if len(je.GetUsingClause()) > 0 {
+		var result ir.Query = join
+		if je.GetIsNatural() || len(je.GetUsingClause()) > 0 {
 			cols := pgExtractStrings(je.GetUsingClause())
-			for i := range cols {
-				cols[i] = strings.ToLower(cols[i])
-			}
-			var errMsg string
-			onExpr, errMsg = buildUsingPred(leftAttrs, rightAttrs, cols)
-			if errMsg != "" {
-				l.addBlocking(CodeUnknownColumn, CategorySchema, "JOIN USING", errMsg, "")
+			alias := strings.ToLower(je.GetJoinUsingAlias().GetAliasname())
+			result = mergeJoinKeys(l, dialect.Postgres, join, cols, alias)
+			if result == nil {
 				return nil
 			}
 		} else if je.GetQuals() != nil {
-			onExpr = l.lowerExpr(je.GetQuals(), joinScope, false)
-			if onExpr == nil {
+			joinScope := sc.Child()
+			joinScope.Attrs = join.Attrs
+			join.On = l.lowerExpr(je.GetQuals(), joinScope, false)
+			if join.On == nil {
 				return nil
 			}
 		}
-
-		return &ir.Join{Type: jt, Left: leftQ, Right: rightQ, On: onExpr, Lateral: isLat, Attrs: combined}
+		if alias := je.GetAlias(); alias != nil {
+			return renameRelation(l, result, strings.ToLower(alias.GetAliasname()), pgExtractStrings(alias.GetColnames()))
+		}
+		return result
 	}
 
 	if rs := n.GetRangeSubselect(); rs != nil {
@@ -710,31 +687,15 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 			alias = strings.ToLower(rs.GetAlias().GetAliasname())
 			colAliases = pgExtractStrings(rs.GetAlias().GetColnames())
 		}
-		if len(subSel.GetValuesLists()) > 0 {
-			return l.lowerValues(subSel.GetValuesLists(), alias, colAliases, sc)
-		}
 		subQ := l.lowerSelect(subSel, sc)
 		if subQ == nil {
 			return nil
 		}
-		attrs := make([]ir.Attr, len(subQ.OutputAttrs()))
-		copy(attrs, subQ.OutputAttrs())
-		for i := range attrs {
-			if alias != "" {
-				attrs[i].Table = alias
-			}
-			if i < len(colAliases) {
-				attrs[i].Name = strings.ToLower(colAliases[i])
-			}
-		}
-		return &ir.Rename{Input: subQ, Alias: alias, Attrs: attrs}
+		return renameRelation(l, subQ, alias, colAliases)
 	}
 
-	if n.GetRangeFunction() != nil {
-		l.addBlocking(CodeSetReturningFunc, CategoryUnsupported, "SET_RETURNING_FUNCTION",
-			"set-returning functions in FROM (e.g. UNNEST, GENERATE_SERIES, JSONB_EACH) are not supported by VeriEQL",
-			"verify queries using set-returning functions against Postgres directly")
-		return nil
+	if rf := n.GetRangeFunction(); rf != nil {
+		return l.lowerPGUnnest(rf, sc)
 	}
 	if n.GetRangeTableSample() != nil {
 		l.addBlocking(CodeTableSampleUnsupported, CategoryUnsupported, "TABLESAMPLE",
@@ -747,7 +708,33 @@ func (l *pgLowerer) lowerFromNode(n *pg_query.Node, sc *Scope) ir.Query {
 	return nil
 }
 
-func (l *pgLowerer) lowerValues(lists []*pg_query.Node, alias string, colAliases []string, sc *Scope) ir.Query {
+// VALUES and set operations have the same statement-level modifiers. Apply
+// them inside the query block, before an enclosing FROM alias renames it.
+func (l *pgLowerer) finishCompound(st *pg_query.SelectStmt, sc *Scope, ctes []ir.CTE, q ir.Query) ir.Query {
+	if q == nil {
+		return nil
+	}
+	if len(st.GetSortClause()) > 0 {
+		out := sc.Child()
+		out.Attrs = q.OutputAttrs()
+		q = l.lowerSortClause(st.GetSortClause(), q, out, wildcardItems(out.Attrs, ""))
+		if q == nil {
+			return nil
+		}
+	}
+	if st.GetLimitCount() != nil || st.GetLimitOffset() != nil {
+		q = l.lowerLimit(st.GetLimitCount(), st.GetLimitOffset(), st.GetLimitOption(), q)
+		if q == nil {
+			return nil
+		}
+	}
+	if len(ctes) != 0 {
+		return &ir.With{CTEs: ctes, Main: q}
+	}
+	return q
+}
+
+func (l *pgLowerer) lowerValues(lists []*pg_query.Node, sc *Scope) ir.Query {
 	var rows [][]ir.Expr
 	var colCount int
 	var colTypes []schema.DataType
@@ -765,8 +752,14 @@ func (l *pgLowerer) lowerValues(lists []*pg_query.Node, alias string, colAliases
 			row = append(row, ex)
 			if len(colTypes) <= i {
 				colTypes = append(colTypes, ex.ExprType())
-			} else if colTypes[i] == schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown {
-				colTypes[i] = ex.ExprType()
+			} else {
+				tp, ok := commonColumnType(colTypes[i], ex.ExprType())
+				if !ok {
+					l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "VALUES",
+						fmt.Sprintf("cannot model VALUES coercion in column %d", i+1), "cast to a common type")
+					return nil
+				}
+				colTypes[i] = tp
 			}
 		}
 		if colCount == 0 {
@@ -781,16 +774,13 @@ func (l *pgLowerer) lowerValues(lists []*pg_query.Node, alias string, colAliases
 	attrs := make([]ir.Attr, colCount)
 	for i := 0; i < colCount; i++ {
 		name := fmt.Sprintf("column%d", i+1)
-		if i < len(colAliases) {
-			name = strings.ToLower(colAliases[i])
-		}
 		tp := colTypes[i]
 		if tp == schema.TypeUnknown {
 			tp = schema.TypeInt
 		}
-		attrs[i] = ir.Attr{Table: alias, Name: name, Type: tp, Nullable: true}
+		attrs[i] = ir.Attr{Name: name, Type: tp, Nullable: true}
 	}
-	return &ir.Values{Alias: alias, Rows: rows, Attrs: attrs}
+	return &ir.Values{Rows: rows, Attrs: attrs}
 }
 
 func (l *pgLowerer) lowerSortClause(sortNodes []*pg_query.Node, input ir.Query, outScope *Scope, projItems []ir.ProjectItem) ir.Query {
@@ -837,6 +827,16 @@ func (l *pgLowerer) lowerLimit(countNode, offsetNode *pg_query.Node, opt pg_quer
 	var countExpr ir.Expr
 	var offset int64
 	var offsetExpr ir.Expr
+	// LIMIT ALL is parsed as a NULL constant, and OFFSET NULL means zero.
+	if countNode.GetAConst().GetIsnull() {
+		countNode = nil
+	}
+	if offsetNode.GetAConst().GetIsnull() {
+		offsetNode = nil
+	}
+	if countNode == nil && offsetNode == nil {
+		return input
+	}
 	if countNode != nil {
 		if v, ok := pgExtractIntConst(countNode); ok {
 			if v < 0 {
@@ -875,7 +875,7 @@ func (l *pgLowerer) lowerLimit(countNode, offsetNode *pg_query.Node, opt pg_quer
 	}
 	total := offset
 	if countPtr != nil {
-		total += *countPtr
+		total = addThreshold(total, *countPtr)
 	}
 	if total > l.profile.MaxLimitOffset {
 		l.profile.MaxLimitOffset = total
@@ -897,6 +897,9 @@ func (l *pgLowerer) extractPGParam(n *pg_query.Node) *ir.ParamRef {
 		return l.makePGParamRef(int(pr.GetNumber()))
 	}
 	if tc := n.GetTypeCast(); tc != nil {
+		if l.unsupportedTypeName(tc.GetTypeName()) {
+			return nil
+		}
 		p := l.extractPGParam(tc.GetArg())
 		if p != nil && tc.GetTypeName() != nil {
 			rawType := pgExtractTypeName(tc.GetTypeName())
@@ -911,7 +914,8 @@ func (l *pgLowerer) extractPGParam(n *pg_query.Node) *ir.ParamRef {
 	return nil
 }
 
-func (l *pgLowerer) makePGParamRef(num int) *ir.ParamRef {
+func (l *pgLowerer) makePGParamRef(num int) (ref *ir.ParamRef) {
+	defer func() { l.params = append(l.params, ref) }()
 	l.profile.HasSymbolicParams = true
 	if m, ok := l.paramMeta[num]; ok {
 		return &ir.ParamRef{
@@ -944,7 +948,7 @@ func (l *pgLowerer) lowerGroupOrOrderExpr(n *pg_query.Node, sc *Scope, projItems
 		return nil
 	}
 	if !isOrderBy {
-		if cr := n.GetColumnRef(); cr != nil {
+		if cr := n.GetColumnRef(); cr != nil && !pgHasStar(cr) {
 			parts := pgExtractStrings(cr.GetFields())
 			if len(parts) == 1 {
 				res := sc.ResolveColumn("", parts[0])
@@ -969,8 +973,12 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 
 	if cr := n.GetColumnRef(); cr != nil {
 		parts := pgExtractStrings(cr.GetFields())
-		if len(parts) == 0 {
+		if len(parts) == 0 || pgHasStar(cr) {
 			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COLUMN_REF", "unexpected wildcard in expression", "")
+			return nil
+		}
+		if len(parts) > 2 {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COLUMN", "schema-qualified columns are not modeled", "")
 			return nil
 		}
 		var tbl, col string
@@ -1007,20 +1015,30 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(iv.GetIval())}
 		}
 		if fv := ac.GetFval(); fv != nil {
-			f, _ := strconv.ParseFloat(fv.GetFval(), 64)
+			// PostgreSQL's parser also stores integers outside int4 as Fval.
+			text := fv.GetFval()
+			if i, err := strconv.ParseInt(text, 10, 64); err == nil {
+				return &ir.Literal{Type: schema.TypeInt, IntVal: i}
+			}
 			l.profile.HasFloatOrAvg = true
-			return &ir.Literal{Type: schema.TypeFloat, FloatVal: f}
+			return &ir.Literal{Type: schema.TypeFloat, Exact: text}
 		}
 		if bv := ac.GetBoolval(); bv != nil {
 			return &ir.Literal{Type: schema.TypeBool, BoolVal: bv.GetBoolval()}
 		}
 		if sv := ac.GetSval(); sv != nil {
 			s := sv.GetSval()
-			if isISOTimestamp(s) {
-				return &ir.Literal{Type: schema.TypeTimestamp, StrVal: s}
-			}
-			if isISODate(s) {
-				return &ir.Literal{Type: schema.TypeDate, StrVal: s}
+			if isISOTimestamp(s) || isISODate(s) {
+				tp := schema.TypeTimestamp
+				if isISODate(s) {
+					tp = schema.TypeDate
+				}
+				if validImplicitTime(s, tp) {
+					return &ir.Literal{Type: tp, StrVal: s}
+				}
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, string(tp),
+					"invalid or ambiguous temporal literal; use explicit TIMESTAMP or TIMESTAMPTZ for nonzero offsets", "")
+				return nil
 			}
 			return &ir.Literal{Type: schema.TypeString, StrVal: s}
 		}
@@ -1062,15 +1080,20 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 	}
 
 	if nt := n.GetNullTest(); nt != nil {
-		arg := l.lowerExpr(nt.GetArg(), sc, allowAgg)
-		if arg == nil {
-			return nil
-		}
 		op := ir.UnaryIsNull
 		if nt.GetNulltesttype() == pg_query.NullTestType_IS_NOT_NULL {
 			op = ir.UnaryIsNotNull
 		}
-		return &ir.UnaryExpr{Op: op, Arg: arg, Type: schema.TypeBool}
+		// A row containing both NULL and non-NULL fields satisfies neither
+		// IS NULL nor IS NOT NULL.
+		args := l.operands(nt.GetArg(), sc, allowAgg)
+		if args == nil {
+			return nil
+		}
+		for i, arg := range args {
+			args[i] = &ir.UnaryExpr{Op: op, Arg: arg, Type: schema.TypeBool}
+		}
+		return conjoin(args)
 	}
 
 	if bt := n.GetBooleanTest(); bt != nil {
@@ -1123,9 +1146,7 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			if baseVal != nil {
 				cond = &ir.BinaryExpr{Op: ir.BinEq, Left: baseVal, Right: cond, Type: schema.TypeBool}
 			}
-			if resType == schema.TypeUnknown && res.ExprType() != schema.TypeUnknown {
-				resType = res.ExprType()
-			}
+			resType = commonResultType(resType, res.ExprType())
 			whens = append(whens, ir.CaseWhen{Cond: cond, Result: res})
 		}
 		var elseExpr ir.Expr
@@ -1134,9 +1155,7 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			if elseExpr == nil {
 				return nil
 			}
-			if resType == schema.TypeUnknown {
-				resType = elseExpr.ExprType()
-			}
+			resType = commonResultType(resType, elseExpr.ExprType())
 		}
 		if resType == schema.TypeUnknown {
 			resType = schema.TypeInt
@@ -1152,9 +1171,7 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			if ex == nil {
 				return nil
 			}
-			if tp == schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown {
-				tp = ex.ExprType()
-			}
+			tp = commonResultType(tp, ex.ExprType())
 			args = append(args, ex)
 		}
 		if tp == schema.TypeUnknown {
@@ -1183,7 +1200,11 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		if mm.GetOp() == pg_query.MinMaxOp_IS_LEAST {
 			ufName = "least"
 		}
-		recordUF(&l.profile, ufName)
+		if exact := extremaType(args); exact != schema.TypeUnknown {
+			tp = exact
+		} else {
+			recordUF(&l.profile, ufName)
+		}
 		return &ir.FuncExpr{
 			Name:       ufName,
 			Args:       args,
@@ -1193,22 +1214,42 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 	}
 
 	if cc := n.GetCollateClause(); cc != nil {
+		if len(cc.GetCollname()) > 1 {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "COLLATE", "schema-qualified collations are not modeled", "")
+			return nil
+		}
 		arg := l.lowerExpr(cc.GetArg(), sc, allowAgg)
 		if arg == nil {
 			return nil
 		}
 		collName := strings.Join(pgExtractStrings(cc.GetCollname()), ".")
-		if col, ok := arg.(*ir.ColRef); ok && collName != "" {
-			cp := *col
-			cp.Collation = collName
-			return &cp
-		}
-		return arg
+		return &ir.FuncExpr{Name: "collate:" + collName, Args: []ir.Expr{arg}, Type: arg.ExprType(), StrictNull: true}
 	}
 
 	if tc := n.GetTypeCast(); tc != nil {
+		if l.unsupportedTypeName(tc.GetTypeName()) {
+			return nil
+		}
 		rawType := pgExtractTypeName(tc.GetTypeName())
 		targetType := schema.NormalizeSQLType(rawType)
+		if strings.EqualFold(rawType, "interval") {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "INTERVAL",
+				"only literal intervals added to or subtracted from temporal values are supported", "")
+			return nil
+		}
+		if temporalType(targetType) && len(tc.GetTypeName().GetArrayBounds()) == 0 {
+			if len(tc.GetTypeName().GetTypmods()) > 0 {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, rawType, "timestamp precision casts are not supported", "")
+				return nil
+			}
+			if val := tc.GetArg().GetAConst().GetSval(); val != nil {
+				if lit := parseTemporalLiteral(val.GetSval(), targetType, strings.EqualFold(rawType, "timestamptz")); lit != nil {
+					return lit
+				}
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, rawType, "invalid or unsupported temporal literal", "")
+				return nil
+			}
+		}
 		bw, prec, scale := schema.ParseNumericSpec(rawType)
 		if mods := tc.GetTypeName().GetTypmods(); len(mods) > 0 && targetType == schema.TypeFloat {
 			upper := strings.ToUpper(rawType)
@@ -1236,21 +1277,25 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		if arg == nil {
 			return nil
 		}
-		// Handle `DATE '2024-01-01'` and `TIMESTAMP '2024-01-01 00:00:00'` literal casts.
-		if targetType == schema.TypeDate {
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull && (lit.Type == schema.TypeString || lit.Type == schema.TypeDate) {
-				return &ir.Literal{Type: schema.TypeDate, StrVal: lit.StrVal}
+		if strings.EqualFold(rawType, "jsonb") && len(tc.GetTypeName().GetArrayBounds()) == 0 {
+			if doc := jsonLiteral(arg); doc != nil {
+				return doc
 			}
+			recordUF(&l.profile, "jsonb_cast")
+			return jsonCall("jsonb_cast", arg)
 		}
-		if targetType == schema.TypeTimestamp {
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull && (lit.Type == schema.TypeString || lit.Type == schema.TypeDate || lit.Type == schema.TypeTimestamp) {
-				return &ir.Literal{Type: schema.TypeTimestamp, StrVal: lit.StrVal}
+		if lit, ok := arg.(*ir.Literal); ok && lit.Type == schema.TypeString && !lit.IsNull &&
+			(targetType == schema.TypeFloat || targetType == schema.TypeInt) {
+			text := strings.TrimSpace(lit.StrVal)
+			if text == "" {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CAST", "empty numeric literal", "")
+				return nil
 			}
+			arg = &ir.Literal{Type: schema.TypeFloat, Exact: text}
 		}
-		if strings.EqualFold(rawType, "interval") {
-			if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull {
-				return &ir.Literal{Type: schema.TypeString, StrVal: "interval:" + lit.StrVal}
-			}
+		if temporalType(targetType) && !temporalType(arg.ExprType()) && arg.ExprType() != schema.TypeUnknown {
+			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, rawType, "unsupported conversion to a temporal type", "")
+			return nil
 		}
 		if targetType == schema.TypeFloat {
 			l.profile.HasFloatOrAvg = true
@@ -1258,8 +1303,27 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Precision: prec, Scale: scale}
 	}
 
+	if g := n.GetGroupingFunc(); g != nil {
+		if !allowAgg || l.inAgg || len(g.GetArgs()) == 0 || len(g.GetArgs()) > 31 {
+			l.addBlocking(CodeInvalidGroupBy, CategorySchema, "GROUPING", "GROUPING requires 1 to 31 grouping expressions in a grouped query", "")
+			return nil
+		}
+		return sc.grouping(len(g.GetArgs()), func(i int) ir.Expr { return l.lowerExpr(g.GetArgs()[i], sc, false) })
+	}
 	if fc := n.GetFuncCall(); fc != nil {
 		return l.lowerPGFuncCall(fc, sc, allowAgg)
+	}
+	if ja := n.GetJsonArrayAgg(); ja != nil {
+		c := ja.GetConstructor()
+		if c.GetOutput() != nil || c.GetOver() != nil || ja.GetAbsentOnNull() ||
+			ja.GetArg().GetFormat().GetFormatType() == pg_query.JsonFormatType_JS_FORMAT_JSON {
+			l.addBlocking(CodeUnsupportedAggregate, CategoryUnsupported, "JSON_ARRAYAGG",
+				"only ordered JSON_ARRAYAGG with NULL ON NULL and default JSON format is supported", "")
+			return nil
+		}
+		return l.lowerPGCollection("JSON_AGG", &pg_query.FuncCall{
+			Args: []*pg_query.Node{ja.GetArg().GetRawExpr()}, AggFilter: c.GetAggFilter(), AggOrder: c.GetAggOrder(),
+		}, sc, allowAgg)
 	}
 
 	if sl := n.GetSubLink(); sl != nil {
@@ -1267,6 +1331,14 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 	}
 
 	if svf := n.GetSqlvalueFunction(); svf != nil {
+		if l.symbolicNow {
+			switch svf.GetOp() {
+			case pg_query.SQLValueFunctionOp_SVFOP_CURRENT_DATE:
+				return symbolicClock(dialect.Postgres, true)
+			case pg_query.SQLValueFunctionOp_SVFOP_CURRENT_TIMESTAMP:
+				return symbolicClock(dialect.Postgres, false)
+			}
+		}
 		l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, svf.GetOp().String(),
 			fmt.Sprintf("time/session-dependent SQL value function %s cannot be formally verified as equivalent", svf.GetOp().String()),
 			"replace CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_USER with explicit parameters or verify via runtime testing")
@@ -1286,6 +1358,10 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 }
 
 func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) ir.Expr {
+	if len(ae.GetName()) > 1 {
+		l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "OPERATOR", "schema-qualified operators are not modeled", "")
+		return nil
+	}
 	opName := strings.Join(pgExtractStrings(ae.GetName()), "")
 
 	switch ae.GetKind() {
@@ -1319,34 +1395,55 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			return nil
 		}
 		isAll := ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_OP_ALL
-		var binOp ir.BinaryOp
-		switch opName {
-		case "=":
-			binOp = ir.BinEq
-		case "<>", "!=":
-			binOp = ir.BinNeq
-		case "<":
-			binOp = ir.BinLt
-		case "<=":
-			binOp = ir.BinLte
-		case ">":
-			binOp = ir.BinGt
-		case ">=":
-			binOp = ir.BinGte
-		default:
+		binOp := pgComparison(opName)
+		if binOp == "" {
 			l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, opName+" ANY/ALL",
 				fmt.Sprintf("quantified array operator %q is not supported", opName), "")
 			return nil
 		}
-		// Literal ARRAY[a, b, c]
-		if arr := ae.GetRexpr().GetArrayExpr(); arr != nil {
+		// Literal ARRAY[a, b, c], including explicitly typed empty arrays.
+		rhs := ae.GetRexpr()
+		elementType := schema.TypeUnknown
+		var elementWidth int
+		if cast := rhs.GetTypeCast(); cast != nil && (cast.GetArg().GetAArrayExpr() != nil || cast.GetArg().GetAConst().GetIsnull()) {
+			tn := cast.GetTypeName()
+			if l.unsupportedTypeName(tn) {
+				return nil
+			}
+			raw := pgExtractTypeName(tn)
+			elementType = schema.NormalizeSQLType(raw)
+			elementWidth, _, _ = schema.ParseNumericSpec(raw)
+			if len(tn.GetArrayBounds()) != 1 || len(tn.GetTypmods()) != 0 || elementType == schema.TypeUnknown {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "ANY/ALL", "unsupported array cast", "")
+				return nil
+			}
+			rhs = cast.GetArg()
+		}
+		if rhs.GetAConst().GetIsnull() {
+			return boolBinary(ir.BinEq, lhs, &ir.Literal{IsNull: true, Type: lhs.ExprType()})
+		}
+		if arr := rhs.GetAArrayExpr(); arr != nil {
 			var elems []ir.Expr
 			for _, el := range arr.GetElements() {
 				ex := l.lowerExpr(el, sc, allowAgg)
 				if ex == nil {
 					return nil
 				}
+				if elementType != schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown && elementType != ex.ExprType() {
+					l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "ANY/ALL", "implicit array element conversion is not modeled", "")
+					return nil
+				}
+				if elementType != schema.TypeUnknown {
+					ex = &ir.CastExpr{Arg: ex, TargetType: elementType, BitWidth: elementWidth}
+				}
 				elems = append(elems, ex)
+			}
+			if len(elems) == 0 {
+				if elementType == schema.TypeUnknown {
+					l.addBlocking(CodeUnsupportedExpr, CategorySchema, "ANY/ALL", "empty array requires a type", "cast ARRAY[] to the desired array type")
+					return nil
+				}
+				return &ir.InListExpr{Expr: lhs, Not: isAll}
 			}
 			if !isAll && binOp == ir.BinEq {
 				return &ir.InListExpr{Expr: lhs, List: elems, Not: false}
@@ -1355,9 +1452,6 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 				return &ir.InListExpr{Expr: lhs, List: elems, Not: true}
 			}
 			// General op ANY/ALL over literal ARRAY[...]: expand directly.
-			if len(elems) == 0 {
-				return &ir.Literal{Type: schema.TypeBool, BoolVal: isAll}
-			}
 			combOp := ir.BinOr
 			if isAll {
 				combOp = ir.BinAnd
@@ -1386,6 +1480,7 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 				Elem:       lhs,
 				ArrayParam: p.Name,
 				ElemType:   elemType,
+				BitWidth:   p.BitWidth,
 				Op:         binOp,
 				All:        isAll,
 				Nullable:   p.Nullable,
@@ -1405,26 +1500,24 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 		return &ir.NullIfExpr{Left: left, Right: right, Type: left.ExprType()}
 
 	case pg_query.A_Expr_Kind_AEXPR_DISTINCT, pg_query.A_Expr_Kind_AEXPR_NOT_DISTINCT:
-		left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
-		right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
-		if left == nil || right == nil {
-			return nil
-		}
-		l.checkStringEq(left, right)
 		op := ir.BinIsDistinctFrom
 		if ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_NOT_DISTINCT {
 			op = ir.BinNullSafeEq
 		}
-		return &ir.BinaryExpr{Op: op, Left: left, Right: right, Type: schema.TypeBool}
+		return compareRows(l, op, l.operands(ae.GetLexpr(), sc, allowAgg), l.operands(ae.GetRexpr(), sc, allowAgg))
 
 	case pg_query.A_Expr_Kind_AEXPR_IN:
-		lhs := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
-		if lhs == nil {
-			return nil
-		}
 		lst := ae.GetRexpr().GetList()
 		if lst == nil {
 			l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "IN", "unsupported IN list expression", "")
+			return nil
+		}
+		if ae.GetLexpr().GetRowExpr() != nil {
+			args := l.operands(ae.GetLexpr(), sc, allowAgg)
+			return rowInList(l, args, lst.GetItems(), opName == "<>", sc, allowAgg, l.operands)
+		}
+		lhs := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+		if lhs == nil {
 			return nil
 		}
 		var items []ir.Expr
@@ -1466,25 +1559,23 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 
 	case pg_query.A_Expr_Kind_AEXPR_BETWEEN, pg_query.A_Expr_Kind_AEXPR_NOT_BETWEEN,
 		pg_query.A_Expr_Kind_AEXPR_BETWEEN_SYM, pg_query.A_Expr_Kind_AEXPR_NOT_BETWEEN_SYM:
-		val := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+		val := l.operands(ae.GetLexpr(), sc, allowAgg)
 		lst := ae.GetRexpr().GetList()
 		if val == nil || lst == nil || len(lst.GetItems()) != 2 {
 			return nil
 		}
-		lo := l.lowerExpr(lst.GetItems()[0], sc, allowAgg)
-		hi := l.lowerExpr(lst.GetItems()[1], sc, allowAgg)
+		lo := l.operands(lst.GetItems()[0], sc, allowAgg)
+		hi := l.operands(lst.GetItems()[1], sc, allowAgg)
 		if lo == nil || hi == nil {
 			return nil
 		}
-		inRange := func(a, b ir.Expr) ir.Expr {
-			return &ir.BinaryExpr{
-				Op:    ir.BinAnd,
-				Left:  &ir.BinaryExpr{Op: ir.BinGte, Left: val, Right: a, Type: schema.TypeBool},
-				Right: &ir.BinaryExpr{Op: ir.BinLte, Left: val, Right: b, Type: schema.TypeBool},
-				Type:  schema.TypeBool,
-			}
+		inRange := func(a, b []ir.Expr) ir.Expr {
+			return boolBinary(ir.BinAnd, compareRows(l, ir.BinGte, val, a), compareRows(l, ir.BinLte, val, b))
 		}
 		pred := inRange(lo, hi)
+		if l.hasBlocking() {
+			return nil
+		}
 		if ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_BETWEEN_SYM || ae.GetKind() == pg_query.A_Expr_Kind_AEXPR_NOT_BETWEEN_SYM {
 			pred = &ir.BinaryExpr{Op: ir.BinOr, Left: pred, Right: inRange(hi, lo), Type: schema.TypeBool}
 		}
@@ -1494,6 +1585,12 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 		return pred
 
 	case pg_query.A_Expr_Kind_AEXPR_OP:
+		if ae.GetLexpr() != nil && (opName == "+" || opName == "-") && pgInterval(ae.GetRexpr()) {
+			return l.lowerInterval(ae.GetLexpr(), ae.GetRexpr(), opName == "-", sc, allowAgg)
+		}
+		if opName == "+" && pgInterval(ae.GetLexpr()) {
+			return l.lowerInterval(ae.GetRexpr(), ae.GetLexpr(), false, sc, allowAgg)
+		}
 		// Unary prefix operator (Lexpr == nil).
 		if ae.GetLexpr() == nil {
 			arg := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
@@ -1504,20 +1601,35 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			case "+":
 				return arg
 			case "-":
-				if lit, ok := arg.(*ir.Literal); ok && !lit.IsNull {
-					if lit.Type == schema.TypeInt {
-						return &ir.Literal{Type: schema.TypeInt, IntVal: -lit.IntVal}
-					}
-					if lit.Type == schema.TypeFloat {
-						return &ir.Literal{Type: schema.TypeFloat, FloatVal: -lit.FloatVal}
-					}
-				}
 				return &ir.UnaryExpr{Op: ir.UnaryNeg, Arg: arg, Type: arg.ExprType()}
 			default:
 				l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, opName,
 					fmt.Sprintf("unsupported PostgreSQL unary operator %q", opName), "")
 				return nil
 			}
+		}
+
+		if op := pgComparison(opName); op != "" {
+			left := l.operands(ae.GetLexpr(), sc, allowAgg)
+			if sl := ae.GetRexpr().GetSubLink(); len(left) > 1 && sl.GetSubLinkType() == pg_query.SubLinkType_EXPR_SUBLINK && sl.GetSubselect().GetSelectStmt() != nil {
+				l.profile.HasSubqueries = true
+				return compareSubquery(l, &ir.InSubqueryExpr{
+					Exprs: left, Subquery: l.lowerSelect(sl.GetSubselect().GetSelectStmt(), sc), Op: op, Single: true,
+				})
+			}
+			right := l.operands(ae.GetRexpr(), sc, allowAgg)
+			if len(left) == 1 && len(right) == 1 && (op == ir.BinEq || op == ir.BinNeq) {
+				if l.isJSONB(left[0], sc) {
+					if doc := jsonLiteral(right[0]); doc != nil {
+						right[0] = doc
+					}
+				} else if l.isJSONB(right[0], sc) {
+					if doc := jsonLiteral(left[0]); doc != nil {
+						left[0] = doc
+					}
+				}
+			}
+			return compareRows(l, op, left, right)
 		}
 
 		// Regex, string concat, and JSON/JSONB operators -> sound Uninterpreted Functions.
@@ -1543,6 +1655,13 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 				return &ir.UnaryExpr{Op: ir.UnaryNot, Arg: res, Type: schema.TypeBool}
 			}
 			return res
+		case "^@":
+			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
+			if left == nil || right == nil {
+				return nil
+			}
+			return &ir.FuncExpr{Name: "starts_with", Args: []ir.Expr{left, right}, Type: schema.TypeBool, StrictNull: true}
 		case "||":
 			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
 			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
@@ -1558,9 +1677,18 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			}
 		case "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&":
 			left := l.lowerExpr(ae.GetLexpr(), sc, allowAgg)
+			if left != nil && (opName == "#>" || opName == "#>>") {
+				if path, ok := pgJSONPath(ae.GetRexpr()); ok {
+					recordUF(&l.profile, "json_path")
+					return jsonPath(left, path, opName == "#>>")
+				}
+			}
 			right := l.lowerExpr(ae.GetRexpr(), sc, allowAgg)
 			if left == nil || right == nil {
 				return nil
+			}
+			if s := ae.GetRexpr().GetAConst().GetSval(); s != nil {
+				right = jsonString(s.GetSval())
 			}
 			var ufName string
 			retType := schema.TypeString
@@ -1603,10 +1731,27 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 		if left == nil || right == nil {
 			return nil
 		}
+		if (opName == "+" || opName == "-") && (temporalType(left.ExprType()) || temporalType(right.ExprType())) {
+			if opName == "+" && left.ExprType() == schema.TypeInt && right.ExprType() == schema.TypeDate {
+				left, right = right, left
+			}
+			if left.ExprType() == schema.TypeDate && right.ExprType() == schema.TypeInt {
+				return &ir.BinaryExpr{Op: ir.BinaryOp(opName), Left: left, Right: right, Type: schema.TypeDate}
+			}
+			if opName == "-" && left.ExprType() == schema.TypeDate && right.ExprType() == schema.TypeDate {
+				return &ir.BinaryExpr{Op: ir.BinSub, Left: left, Right: right, Type: schema.TypeInt}
+			}
+			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, opName, "unsupported temporal arithmetic", "")
+			return nil
+		}
 		switch opName {
 		case "+":
 			return &ir.BinaryExpr{Op: ir.BinAdd, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
 		case "-":
+			if l.isJSONB(left, sc) {
+				recordUF(&l.profile, "jsonb_delete")
+				return jsonDelete(left, right)
+			}
 			return &ir.BinaryExpr{Op: ir.BinSub, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
 		case "*":
 			return &ir.BinaryExpr{Op: ir.BinMul, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
@@ -1617,21 +1762,7 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			}
 			return &ir.BinaryExpr{Op: ir.BinDiv, Left: left, Right: right, Type: tp}
 		case "%":
-			return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: schema.TypeInt}
-		case "=":
-			l.checkStringEq(left, right)
-			return &ir.BinaryExpr{Op: ir.BinEq, Left: left, Right: right, Type: schema.TypeBool}
-		case "<>", "!=":
-			l.checkStringEq(left, right)
-			return &ir.BinaryExpr{Op: ir.BinNeq, Left: left, Right: right, Type: schema.TypeBool}
-		case "<":
-			return &ir.BinaryExpr{Op: ir.BinLt, Left: left, Right: right, Type: schema.TypeBool}
-		case "<=":
-			return &ir.BinaryExpr{Op: ir.BinLte, Left: left, Right: right, Type: schema.TypeBool}
-		case ">":
-			return &ir.BinaryExpr{Op: ir.BinGt, Left: left, Right: right, Type: schema.TypeBool}
-		case ">=":
-			return &ir.BinaryExpr{Op: ir.BinGte, Left: left, Right: right, Type: schema.TypeBool}
+			return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
 		default:
 			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, opName,
 				fmt.Sprintf("unsupported PostgreSQL binary operator %q", opName), "")
@@ -1646,6 +1777,10 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 
 func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg bool) ir.Expr {
 	parts := pgExtractStrings(fc.GetFuncname())
+	if len(parts) > 1 && (len(parts) != 2 || parts[0] != "pg_catalog") {
+		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "FUNC", "schema-qualified functions are not modeled", "")
+		return nil
+	}
 	if len(parts) == 0 {
 		l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, "FUNC", "empty function call", "")
 		return nil
@@ -1654,6 +1789,9 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 
 	if fc.GetOver() != nil {
 		return l.lowerPGWindowFunc(fn, fc, sc, allowAgg)
+	}
+	if ir.IsCollection(collectionType(fn)) {
+		return l.lowerPGCollection(fn, fc, sc, allowAgg)
 	}
 	if len(fc.GetAggOrder()) > 0 || fc.GetAggWithinGroup() {
 		l.addBlocking(CodeUnsupportedAggregate, CategoryUnsupported, fn,
@@ -1754,7 +1892,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		}
 
 	case "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
-		"STRING_AGG", "ARRAY_AGG", "JSON_AGG", "JSONB_AGG", "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG",
+		"STRING_AGG", "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG",
 		"BIT_AND", "BIT_OR", "BIT_XOR", "PERCENTILE_CONT", "PERCENTILE_DISC", "MODE":
 		l.addBlocking(CodeUnsupportedAggregate, CategoryUnsupported, fn,
 			fmt.Sprintf("aggregate function %s is not supported by VeriEQL", fn),
@@ -1803,7 +1941,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		if a == nil || b == nil {
 			return nil
 		}
-		return &ir.BinaryExpr{Op: ir.BinMod, Left: a, Right: b, Type: schema.TypeInt}
+		return &ir.BinaryExpr{Op: ir.BinMod, Left: a, Right: b, Type: promoteNumType(a.ExprType(), b.ExprType())}
 
 	case "NULLIF":
 		if len(fc.GetArgs()) != 2 {
@@ -1822,13 +1960,19 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 			l.addBlocking(CodeSyntaxError, CategorySyntax, "CARDINALITY", "CARDINALITY requires 1 argument", "")
 			return nil
 		}
-		if arr := fc.GetArgs()[0].GetArrayExpr(); arr != nil {
-			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.GetElements()))}
+		if isPGArrayConstructor(fc.GetArgs()[0]) {
+			arr, _, ok := l.lowerPGArrayInput(fc.GetArgs()[0], sc)
+			if !ok {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, fn, "expected a one-dimensional array", "")
+				return nil
+			}
+			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.Elements))}
 		}
 		if p := l.extractPGParam(fc.GetArgs()[0]); p != nil {
 			return &ir.ArrayCardinalityExpr{
 				ArrayParam:  p.Name,
 				ElemType:    p.Type,
+				BitWidth:    p.BitWidth,
 				NullOnEmpty: false,
 				Nullable:    p.Nullable,
 			}
@@ -1848,16 +1992,22 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 				"ARRAY_LENGTH only supports dimension 1", "")
 			return nil
 		}
-		if arr := fc.GetArgs()[0].GetArrayExpr(); arr != nil {
-			if len(arr.GetElements()) == 0 {
+		if isPGArrayConstructor(fc.GetArgs()[0]) {
+			arr, _, ok := l.lowerPGArrayInput(fc.GetArgs()[0], sc)
+			if !ok {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, fn, "expected a one-dimensional array", "")
+				return nil
+			}
+			if len(arr.Elements) == 0 {
 				return &ir.Literal{IsNull: true, Type: schema.TypeInt}
 			}
-			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.GetElements()))}
+			return &ir.Literal{Type: schema.TypeInt, IntVal: int64(len(arr.Elements))}
 		}
 		if p := l.extractPGParam(fc.GetArgs()[0]); p != nil {
 			return &ir.ArrayCardinalityExpr{
 				ArrayParam:  p.Name,
 				ElemType:    p.Type,
+				BitWidth:    p.BitWidth,
 				NullOnEmpty: true,
 				Nullable:    p.Nullable,
 			}
@@ -1867,6 +2017,9 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		return nil
 
 	default:
+		if l.symbolicNow && (fn == "NOW" || fn == "TRANSACTION_TIMESTAMP") && len(fc.GetArgs()) == 0 {
+			return symbolicClock(dialect.Postgres, false)
+		}
 		if isVolatileFunc(fn) {
 			l.addBlocking(CodeNonDeterministicFunc, CategoryUnsupported, fn,
 				fmt.Sprintf("non-deterministic/volatile PostgreSQL function %s() cannot be formally verified as equivalent", fn),
@@ -1874,13 +2027,32 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 			return nil
 		}
 		if spec, ok := lookupDeterministicUF(dialect.Postgres, fn); ok {
+			if fn == "TO_JSONB" && len(fc.GetArgs()) == 1 {
+				if obj := l.jsonRow(fc.GetArgs()[0], sc); obj != nil {
+					recordUF(&l.profile, "to_jsonb")
+					return obj
+				}
+			}
 			var args []ir.Expr
 			for _, a := range fc.GetArgs() {
 				ex := l.lowerExpr(a, sc, allowAgg)
 				if ex == nil {
 					return nil
 				}
+				if s := a.GetAConst().GetSval(); s != nil && strings.HasPrefix(fn, "JSON") {
+					ex = jsonString(s.GetSval())
+				}
 				args = append(args, ex)
+			}
+			if (fn == "JSONB_BUILD_OBJECT" || fn == "JSON_BUILD_OBJECT") && invalidJSONKeys(args) {
+				l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, fn, "JSON object keys must be non-NULL and paired with values", "")
+				return nil
+			}
+			if expr, handled := lowerTemporalFunc(dialect.Postgres, fn, args); handled {
+				if expr == nil {
+					l.addBlocking(CodeUnsupportedFunction, CategoryUnsupported, fn, "unsupported temporal function arguments or time zone", "")
+				}
+				return expr
 			}
 			retType := spec.ReturnType
 			// Preserve argument type for GREATEST / LEAST if known.
@@ -1888,6 +2060,9 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 				retType = args[0].ExprType()
 			}
 			recordUF(&l.profile, spec.CanonicalName)
+			if ex := normalizeJSONCall(spec.CanonicalName, args); ex != nil {
+				return ex
+			}
 			return &ir.FuncExpr{
 				Name:       spec.CanonicalName,
 				Args:       args,
@@ -1919,42 +2094,16 @@ func (l *pgLowerer) lowerPGSubLink(sl *pg_query.SubLink, sc *Scope, allowAgg boo
 	case pg_query.SubLinkType_EXISTS_SUBLINK:
 		return &ir.ExistsExpr{Subquery: subQ, Not: false}
 
-	case pg_query.SubLinkType_ANY_SUBLINK:
+	case pg_query.SubLinkType_ANY_SUBLINK, pg_query.SubLinkType_ALL_SUBLINK, pg_query.SubLinkType_ROWCOMPARE_SUBLINK:
 		opName := strings.Join(pgExtractStrings(sl.GetOperName()), "")
-		if opName != "" && opName != "=" {
-			l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, opName+" ANY",
-				fmt.Sprintf("quantified comparison `%s ANY (SELECT ...)` is not supported", opName),
-				"rewrite using MIN/MAX scalar subquery or IN")
-			return nil
+		if opName == "" && sl.GetSubLinkType() == pg_query.SubLinkType_ANY_SUBLINK {
+			opName = "=" // IN
 		}
-		var lhsExprs []ir.Expr
-		if row := sl.GetTestexpr().GetRowExpr(); row != nil {
-			for _, re := range row.GetArgs() {
-				ex := l.lowerExpr(re, sc, allowAgg)
-				if ex == nil {
-					return nil
-				}
-				lhsExprs = append(lhsExprs, ex)
-			}
-		} else {
-			ex := l.lowerExpr(sl.GetTestexpr(), sc, allowAgg)
-			if ex == nil {
-				return nil
-			}
-			lhsExprs = []ir.Expr{ex}
-		}
-		if len(subQ.OutputAttrs()) != len(lhsExprs) {
-			l.addBlocking(CodeSubqueryMultiColumn, CategorySchema, "IN",
-				fmt.Sprintf("IN subquery returns %d columns, expected %d", len(subQ.OutputAttrs()), len(lhsExprs)), "")
-			return nil
-		}
-		return &ir.InSubqueryExpr{Exprs: lhsExprs, Subquery: subQ, Not: false}
-
-	case pg_query.SubLinkType_ALL_SUBLINK:
-		l.addBlocking(CodeQuantifiedSubquery, CategoryUnsupported, "ALL (subquery)",
-			"quantified `ALL (SELECT ...)` subqueries are not supported",
-			"rewrite `x <> ALL (SELECT ...)` to `x NOT IN (SELECT ...)` or use MIN/MAX")
-		return nil
+		return compareSubquery(l, &ir.InSubqueryExpr{
+			Exprs: l.operands(sl.GetTestexpr(), sc, allowAgg), Subquery: subQ, Op: pgComparison(opName),
+			All:    sl.GetSubLinkType() == pg_query.SubLinkType_ALL_SUBLINK,
+			Single: sl.GetSubLinkType() == pg_query.SubLinkType_ROWCOMPARE_SUBLINK,
+		})
 
 	case pg_query.SubLinkType_EXPR_SUBLINK:
 		if len(subQ.OutputAttrs()) != 1 {
@@ -2036,6 +2185,16 @@ func pgExtractIntConst(n *pg_query.Node) (int64, bool) {
 	return 0, false
 }
 
+func (l *pgLowerer) unsupportedTypeName(tn *pg_query.TypeName) bool {
+	parts := pgExtractStrings(tn.GetNames())
+	// The parser inserts pg_catalog on built-in types such as INT.
+	if len(parts) > 1 && (len(parts) != 2 || parts[0] != "pg_catalog") {
+		l.addBlocking(CodeUnsupportedExpr, CategoryUnsupported, "CAST", "schema-qualified types are not modeled", "")
+		return true
+	}
+	return false
+}
+
 func pgExtractTypeName(tn *pg_query.TypeName) string {
 	if tn == nil {
 		return ""
@@ -2054,7 +2213,8 @@ func pgIsLateralNode(n *pg_query.Node) bool {
 	if rs := n.GetRangeSubselect(); rs != nil {
 		return rs.GetLateral()
 	}
-	return false
+	// PostgreSQL table functions are implicitly lateral.
+	return n.GetRangeFunction() != nil
 }
 
 // PG18 FRAMEOPTION_* bitmask constants from parsenodes.h.
@@ -2076,14 +2236,22 @@ const (
 )
 
 func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scope, allowAgg bool) ir.Expr {
-	if !allowAgg {
+	if !allowAgg || sc.inWindow || l.inAgg {
 		l.addBlocking(CodeWindowFunction, CategorySchema, fn,
 			fmt.Sprintf("window function %s(...) OVER (...) is only allowed in SELECT and ORDER BY", fn),
 			"compute window functions in a CTE or derived table before filtering in WHERE")
 		return nil
 	}
+	if fc.GetAggDistinct() || len(fc.GetAggOrder()) != 0 || fc.GetAggWithinGroup() {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "DISTINCT and ordered arguments are not supported in window functions", "")
+		return nil
+	}
+	sc.inWindow = true
+	defer func() { sc.inWindow = false }()
 	l.profile.HasWindowFunctions = true
 
+	var offset int64
+	var fallback ir.Expr
 	var wf ir.WindowFunc
 	var resType schema.DataType
 	var arg ir.Expr
@@ -2107,6 +2275,37 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 	}
 
 	switch fn {
+	case "ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE":
+		if filterPred != nil || fc.GetAggStar() {
+			l.addBlocking(CodeWindowFunction, CategorySchema, fn, "FILTER and * require an aggregate window function", "")
+			return nil
+		}
+	}
+	switch fn {
+	case "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE":
+		args := fc.GetArgs()
+		w, err := navigationArgs(fn, len(args), func(i int) ir.Expr { return l.lowerExpr(args[i], sc, true) },
+			func() (int64, bool) { return pgExtractIntConst(args[1]) }, &l.profile)
+		if err != nil {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, err.Error(), "")
+			return nil
+		}
+		if w == nil {
+			return nil
+		}
+		wf, arg, resType, offset, fallback = w.Func, w.Arg, w.Type, w.Offset, w.Default
+		l.issues = append(l.issues, windowTiesIssue(l.queryID, fn))
+	case "ARRAY_AGG", "JSON_AGG", "JSONB_AGG":
+		if len(fc.GetArgs()) != 1 || filterPred != nil || len(fc.GetAggOrder()) > 0 ||
+			fc.GetAggDistinct() || fc.GetAggWithinGroup() || fc.GetFuncVariadic() {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "expected a single argument with ordering in OVER", "")
+			return nil
+		}
+		wf, resType = ir.WindowFunc(fn), collectionType(fn)
+		arg = l.lowerExpr(fc.GetArgs()[0], sc, false)
+		if arg == nil {
+			return nil
+		}
 	case "ROW_NUMBER":
 		wf = ir.WinRowNumber
 		resType = schema.TypeInt
@@ -2168,36 +2367,19 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 	default:
 		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn,
 			fmt.Sprintf("window function %s(...) OVER (...) is not supported by bounded VeriEQL encoding", fn),
-			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX")
+			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN, MAX")
 		return nil
 	}
 
-	wd := fc.GetOver()
-	// Merge referenced named WINDOW definition if present (`OVER w`).
+	wd := l.resolveWindow(fc.GetOver(), false)
+	if wd == nil {
+		return nil
+	}
 	partNodes := wd.GetPartitionClause()
 	ordNodes := wd.GetOrderClause()
 	frameOpts := wd.GetFrameOptions()
 	startOff := wd.GetStartOffset()
 	endOff := wd.GetEndOffset()
-	if ref := strings.ToLower(wd.GetRefname()); ref != "" {
-		base, ok := l.namedWindows[ref]
-		if !ok {
-			l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW",
-				fmt.Sprintf("unknown named window %q", wd.GetRefname()), "")
-			return nil
-		}
-		if len(partNodes) == 0 {
-			partNodes = base.GetPartitionClause()
-		}
-		if len(ordNodes) == 0 {
-			ordNodes = base.GetOrderClause()
-		}
-		if frameOpts&pgFrameNonDefault == 0 {
-			frameOpts = base.GetFrameOptions()
-			startOff = base.GetStartOffset()
-			endOff = base.GetEndOffset()
-		}
-	}
 
 	var partBy []ir.Expr
 	for _, pn := range partNodes {
@@ -2213,6 +2395,10 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 		sb := on.GetSortBy()
 		if sb == nil {
 			continue
+		}
+		if sb.GetSortbyDir() == pg_query.SortByDir_SORTBY_USING {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "window ORDER BY USING is not supported", "")
+			return nil
 		}
 		desc := sb.GetSortbyDir() == pg_query.SortByDir_SORTBY_DESC
 		nullsFirst := dialect.Postgres.DefaultNullsFirst(desc)
@@ -2230,6 +2416,10 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 	}
 
 	var frame *ir.WindowFrame
+	if ir.IsCollection(resType) && (!validCollectionOrder(orderBy) || arg.ExprType() == schema.TypeUnknown) {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "collection windows require a typed argument and numeric or temporal ORDER BY", "")
+		return nil
+	}
 	if frameOpts&pgFrameNonDefault != 0 {
 		var ok bool
 		frame, ok = l.lowerPGWindowFrame(frameOpts, startOff, endOff)
@@ -2241,6 +2431,8 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 	return &ir.WindowExpr{
 		Func:        wf,
 		Arg:         arg,
+		Offset:      offset,
+		Default:     fallback,
 		Star:        star,
 		Distinct:    fc.GetAggDistinct(),
 		PartitionBy: partBy,
@@ -2286,9 +2478,7 @@ func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.No
 			return nil, false
 		}
 		startB = ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}
-		if v+1 > l.profile.MaxWindowThreshold {
-			l.profile.MaxWindowThreshold = v + 1
-		}
+		l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 	case opts&pgFrameStartOffsetFollowing != 0:
 		v, ok := pgExtractIntConst(startOff)
 		if !ok || v < 0 || mode == ir.FrameRange {
@@ -2297,9 +2487,7 @@ func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.No
 			return nil, false
 		}
 		startB = ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}
-		if v+1 > l.profile.MaxWindowThreshold {
-			l.profile.MaxWindowThreshold = v + 1
-		}
+		l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 	default:
 		startB = ir.WindowBound{Kind: ir.BoundUnboundedPreceding}
 	}
@@ -2319,9 +2507,7 @@ func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.No
 				return nil, false
 			}
 			endB = ir.WindowBound{Kind: ir.BoundPreceding, Offset: v}
-			if v+1 > l.profile.MaxWindowThreshold {
-				l.profile.MaxWindowThreshold = v + 1
-			}
+			l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 		case opts&pgFrameEndOffsetFollowing != 0:
 			v, ok := pgExtractIntConst(endOff)
 			if !ok || v < 0 || mode == ir.FrameRange {
@@ -2330,9 +2516,7 @@ func (l *pgLowerer) lowerPGWindowFrame(opts int32, startOff, endOff *pg_query.No
 				return nil, false
 			}
 			endB = ir.WindowBound{Kind: ir.BoundFollowing, Offset: v}
-			if v+1 > l.profile.MaxWindowThreshold {
-				l.profile.MaxWindowThreshold = v + 1
-			}
+			l.profile.MaxWindowThreshold = max(l.profile.MaxWindowThreshold, addThreshold(v, 1))
 		}
 	}
 

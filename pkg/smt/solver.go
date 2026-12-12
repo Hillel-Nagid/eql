@@ -5,8 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -37,6 +37,7 @@ type ModelVal struct {
 	BoolVal  bool
 	IntVal   int64
 	FloatVal float64
+	exact    *big.Rat
 }
 
 // Solver invokes an external Z3 binary via SMT-LIB2 over stdin/stdout.
@@ -195,6 +196,15 @@ func parseSExprNode(tokens []string, idx *int) (sexpr, error) {
 	return sexpr{list: list}, nil
 }
 
+func modelNumber(raw string, kind Sort, exact *big.Rat) ModelVal {
+	mv := ModelVal{Raw: raw, Kind: kind, exact: exact}
+	if exact.IsInt() && exact.Num().IsInt64() {
+		mv.IntVal = exact.Num().Int64()
+	}
+	mv.FloatVal, _ = exact.Float64()
+	return mv
+}
+
 func decodeSExprVal(node sexpr) (ModelVal, error) {
 	if len(node.list) == 0 {
 		a := node.atom
@@ -204,13 +214,14 @@ func decodeSExprVal(node sexpr) (ModelVal, error) {
 		if a == "false" {
 			return ModelVal{Raw: a, Kind: SortBool, BoolVal: false}, nil
 		}
-		if iv, err := strconv.ParseInt(a, 10, 64); err == nil {
-			return ModelVal{Raw: a, Kind: SortInt, IntVal: iv, FloatVal: float64(iv)}, nil
+		if v, ok := new(big.Rat).SetString(a); ok {
+			kind := SortInt
+			if strings.ContainsAny(a, ".eE") || !v.IsInt() {
+				kind = SortReal
+			}
+			return modelNumber(a, kind, v), nil
 		}
-		if fv, err := strconv.ParseFloat(a, 64); err == nil {
-			return ModelVal{Raw: a, Kind: SortReal, FloatVal: fv}, nil
-		}
-		return ModelVal{Raw: a, Kind: SortInt}, nil
+		return ModelVal{}, fmt.Errorf("unsupported model atom %q", a)
 	}
 
 	op := node.list[0].atom
@@ -221,12 +232,9 @@ func decodeSExprVal(node sexpr) (ModelVal, error) {
 			if err != nil {
 				return ModelVal{}, err
 			}
-			return ModelVal{
-				Raw:      "(- " + sub.Raw + ")",
-				Kind:     sub.Kind,
-				IntVal:   -sub.IntVal,
-				FloatVal: -sub.FloatVal,
-			}, nil
+			if sub.exact != nil {
+				return modelNumber("(- "+sub.Raw+")", sub.Kind, new(big.Rat).Neg(sub.exact)), nil
+			}
 		}
 	case "/":
 		if len(node.list) == 3 {
@@ -238,16 +246,11 @@ func decodeSExprVal(node sexpr) (ModelVal, error) {
 			if err != nil {
 				return ModelVal{}, err
 			}
-			val := 0.0
-			if den.FloatVal != 0 {
-				val = num.FloatVal / den.FloatVal
+			if num.exact != nil && den.exact != nil && den.exact.Sign() != 0 {
+				val := new(big.Rat).Quo(num.exact, den.exact)
+				return modelNumber(fmt.Sprintf("(/ %s %s)", num.Raw, den.Raw), SortReal, val), nil
 			}
-			return ModelVal{
-				Raw:      fmt.Sprintf("(/ %s %s)", num.Raw, den.Raw),
-				Kind:     SortReal,
-				FloatVal: val,
-			}, nil
 		}
 	}
-	return ModelVal{Raw: fmt.Sprintf("%v", node)}, nil
+	return ModelVal{}, fmt.Errorf("unsupported model expression %q", op)
 }

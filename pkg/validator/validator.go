@@ -3,17 +3,13 @@ package validator
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
-
-	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"eql/pkg/dialect"
 	"eql/pkg/schema"
@@ -22,12 +18,13 @@ import (
 
 // Outcome describes the ground-truth result of executing Q1 and Q2 on a concrete database.
 type Outcome struct {
-	Confirmed  bool    `json:"confirmed"`
-	Q1Rows     [][]any `json:"q1_rows,omitempty"`
-	Q2Rows     [][]any `json:"q2_rows,omitempty"`
-	Q1Err      string  `json:"q1_err,omitempty"`
-	Q2Err      string  `json:"q2_err,omitempty"`
-	DiffReason string  `json:"diff_reason,omitempty"`
+	Confirmed    bool    `json:"confirmed"`
+	Inconclusive bool    `json:"inconclusive,omitempty"`
+	Q1Rows       [][]any `json:"q1_rows,omitempty"`
+	Q2Rows       [][]any `json:"q2_rows,omitempty"`
+	Q1Err        string  `json:"q1_err,omitempty"`
+	Q2Err        string  `json:"q2_err,omitempty"`
+	DiffReason   string  `json:"diff_reason,omitempty"`
 }
 
 // Validator validates a candidate counterexample database against a live SQL engine.
@@ -41,6 +38,33 @@ type Validator interface {
 		tables []smt.CounterexampleTable,
 		listSemantics bool,
 	) (Outcome, error)
+}
+
+// CandidateValidator can replay symbolic bindings, including NULL and arrays.
+type CandidateValidator interface {
+	ValidateCandidate(context.Context, dialect.Dialect, string, *schema.Schema, string, string, *smt.Counterexample, bool) (Outcome, error)
+}
+
+// ValidateCandidate preserves compatibility with table-only validators without
+// ever silently discarding parameters.
+func ValidateCandidate(ctx context.Context, v Validator, d dialect.Dialect, ddl string, s *schema.Schema, q1, q2 string, ce *smt.Counterexample, list bool) (Outcome, error) {
+	if ce == nil || v == nil {
+		return Outcome{Inconclusive: true}, fmt.Errorf("missing validator or counterexample")
+	}
+	var out Outcome
+	var err error
+	if cv, ok := v.(CandidateValidator); ok {
+		out, err = cv.ValidateCandidate(ctx, d, ddl, s, q1, q2, ce, list)
+	} else if len(ce.Params) != 0 {
+		return Outcome{Inconclusive: true}, fmt.Errorf("validator cannot replay parameters")
+	} else {
+		out, err = v.Validate(ctx, d, ddl, s, q1, q2, ce.Tables, list)
+	}
+	if err != nil || out.Inconclusive || (out.Q1Err != "" && out.Q2Err != "") {
+		out.Confirmed = false
+		out.Inconclusive = true
+	}
+	return out, err
 }
 
 // SQLValidator validates counterexamples on a live PostgreSQL 18 or MySQL 8.0 database
@@ -63,140 +87,7 @@ func (v *SQLValidator) Validate(
 	tables []smt.CounterexampleTable,
 	listSemantics bool,
 ) (Outcome, error) {
-	driver := "pgx"
-	if d == dialect.MySQL {
-		driver = "mysql"
-	}
-	db, err := sql.Open(driver, v.DSN)
-	if err != nil {
-		return Outcome{}, fmt.Errorf("open %s connection: %w", d, err)
-	}
-	defer db.Close()
-
-	return ValidateOnDB(ctx, db, d, ddl, s, q1, q2, tables, listSemantics)
-}
-
-// ValidateOnDB runs isolated counterexample validation against an existing *sql.DB.
-func ValidateOnDB(
-	ctx context.Context,
-	db *sql.DB,
-	d dialect.Dialect,
-	ddl string,
-	s *schema.Schema,
-	q1, q2 string,
-	tables []smt.CounterexampleTable,
-	listSemantics bool,
-) (Outcome, error) {
-	if ddl == "" && s != nil {
-		ddl = SynthesizeDDL(d, s)
-	}
-
-	if d == dialect.Postgres {
-		return validatePostgres(ctx, db, ddl, s, q1, q2, tables, listSemantics)
-	}
-	return validateMySQL(ctx, db, ddl, s, q1, q2, tables, listSemantics)
-}
-
-func validatePostgres(
-	ctx context.Context,
-	db *sql.DB,
-	ddl string,
-	s *schema.Schema,
-	q1, q2 string,
-	tables []smt.CounterexampleTable,
-	listSemantics bool,
-) (Outcome, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return Outcome{}, fmt.Errorf("begin postgres tx: %w", err)
-	}
-	defer tx.Rollback()
-
-	tmpSchema := "eql_tmp_" + randHex(6)
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA %s", tmpSchema)); err != nil {
-		return Outcome{}, fmt.Errorf("create temp schema: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL search_path TO %s", tmpSchema)); err != nil {
-		return Outcome{}, fmt.Errorf("set search_path: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, ddl); err != nil {
-		return Outcome{}, fmt.Errorf("apply DDL in temp schema: %w", err)
-	}
-
-	// Insert counterexample rows in FK-safe topological order.
-	ordered := OrderTablesForInsert(tables, s)
-	for _, tbl := range ordered {
-		for _, ins := range BuildInsertStatements(dialect.Postgres, tbl) {
-			if _, err := tx.ExecContext(ctx, ins); err != nil {
-				// Counterexample violates an unmodeled DB constraint (e.g. complex CHECK/trigger) -> spurious!
-				return Outcome{
-					Confirmed:  false,
-					DiffReason: fmt.Sprintf("counterexample rejected by database constraint during INSERT into %s: %v", tbl.Table, err),
-				}, nil
-			}
-		}
-	}
-
-	// Run Q1 and Q2 inside savepoints so a runtime error (e.g. INT4 overflow / div-by-0) in one does not abort the tx.
-	q1Rows, q1Err := queryWithSavepoint(ctx, tx, "sp_q1", q1)
-	q2Rows, q2Err := queryWithSavepoint(ctx, tx, "sp_q2", q2)
-
-	return CompareOutcomes(q1Rows, q1Err, q2Rows, q2Err, listSemantics), nil
-}
-
-func validateMySQL(
-	ctx context.Context,
-	db *sql.DB,
-	ddl string,
-	s *schema.Schema,
-	q1, q2 string,
-	tables []smt.CounterexampleTable,
-	listSemantics bool,
-) (Outcome, error) {
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return Outcome{}, fmt.Errorf("acquire mysql conn: %w", err)
-	}
-	defer conn.Close()
-
-	// Use an ephemeral isolated database rather than CREATE TEMPORARY TABLE so that:
-	// 1. Self-referencing queries do not fail with MySQL Error 1137 ("Can't reopen table").
-	// 2. FOREIGN KEY constraints and ALTER TABLE DDL statements are fully enforced.
-	tmpDB := "eql_tmp_" + randHex(6)
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE `%s`", tmpDB)); err != nil {
-		return Outcome{}, fmt.Errorf("create MySQL ephemeral database %s: %w", tmpDB, err)
-	}
-	defer func() {
-		dropCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = conn.ExecContext(dropCtx, fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", tmpDB))
-	}()
-
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf("USE `%s`", tmpDB)); err != nil {
-		return Outcome{}, fmt.Errorf("use MySQL ephemeral database %s: %w", tmpDB, err)
-	}
-
-	for _, stmt := range splitSQLStatements(ddl) {
-		if _, err := conn.ExecContext(ctx, stmt); err != nil {
-			return Outcome{}, fmt.Errorf("apply MySQL DDL in ephemeral DB: %w", err)
-		}
-	}
-
-	ordered := OrderTablesForInsert(tables, s)
-	for _, tbl := range ordered {
-		for _, ins := range BuildInsertStatements(dialect.MySQL, tbl) {
-			if _, err := conn.ExecContext(ctx, ins); err != nil {
-				return Outcome{
-					Confirmed:  false,
-					DiffReason: fmt.Sprintf("counterexample rejected by MySQL constraint on %s: %v", tbl.Table, err),
-				}, nil
-			}
-		}
-	}
-
-	q1Rows, q1Err := execSelect(ctx, conn, q1)
-	q2Rows, q2Err := execSelect(ctx, conn, q2)
-	return CompareOutcomes(q1Rows, q1Err, q2Rows, q2Err, listSemantics), nil
+	return v.ValidateCandidate(ctx, d, ddl, s, q1, q2, &smt.Counterexample{Tables: tables}, listSemantics)
 }
 
 // Minimize performs 1-minimal delta-debugging on a confirmed counterexample by
@@ -215,6 +106,11 @@ func Minimize(
 		return ce, false, nil
 	}
 	cur := cloneTables(ce.Tables)
+	replay := func(tables []smt.CounterexampleTable) (Outcome, error) {
+		trial := *ce
+		trial.Tables = tables
+		return ValidateCandidate(ctx, v, d, ddl, s, q1, q2, &trial, listSemantics)
+	}
 	changed := false
 	improved := true
 	for improved {
@@ -223,9 +119,9 @@ func Minimize(
 			for ri := len(cur[ti].Rows) - 1; ri >= 0; ri-- {
 				cand := cloneTables(cur)
 				cand[ti].Rows = append(cand[ti].Rows[:ri], cand[ti].Rows[ri+1:]...)
-				out, err := v.Validate(ctx, d, ddl, s, q1, q2, cand, listSemantics)
+				out, err := replay(cand)
 				if err != nil {
-					return ce, changed, err
+					return ce, false, err
 				}
 				if out.Confirmed {
 					cur = cand
@@ -240,12 +136,14 @@ func Minimize(
 		return ce, false, nil
 	}
 	// Re-run once on the final minimized tables to capture exact outputs & diff summary.
-	finalOut, err := v.Validate(ctx, d, ddl, s, q1, q2, cur, listSemantics)
-	if err != nil {
-		return ce, changed, err
+	finalOut, err := replay(cur)
+	if err != nil || !finalOut.Confirmed {
+		return ce, false, err
 	}
 	outCE := *ce
 	outCE.Tables = cur
+	outCE.Q1Error, outCE.Q2Error = finalOut.Q1Err, finalOut.Q2Err
+	outCE.Q1Overflow, outCE.Q2Overflow = false, false
 	outCE.Q1Result = smt.QueryOutput{Columns: ce.Q1Result.Columns, Rows: finalOut.Q1Rows}
 	outCE.Q2Result = smt.QueryOutput{Columns: ce.Q2Result.Columns, Rows: finalOut.Q2Rows}
 	if finalOut.DiffReason != "" {
@@ -257,76 +155,45 @@ func Minimize(
 	return &outCE, true, nil
 }
 
-// CompareOutcomes compares live-DB results (including asymmetric runtime errors) under bag or list semantics.
-func CompareOutcomes(q1Rows [][]any, q1Err error, q2Rows [][]any, q2Err error, listSemantics bool) Outcome {
-	out := Outcome{
-		Q1Rows: q1Rows,
-		Q2Rows: q2Rows,
-	}
-	if q1Err != nil {
-		out.Q1Err = q1Err.Error()
-	}
-	if q2Err != nil {
-		out.Q2Err = q2Err.Error()
-	}
-	if (q1Err != nil) != (q2Err != nil) {
-		out.Confirmed = true
-		if q1Err != nil {
-			out.DiffReason = fmt.Sprintf("asymmetric runtime error: q1 failed (%s) while q2 succeeded", out.Q1Err)
-		} else {
-			out.DiffReason = fmt.Sprintf("asymmetric runtime error: q2 failed (%s) while q1 succeeded", out.Q2Err)
-		}
-		return out
-	}
-	if q1Err != nil && q2Err != nil {
-		out.Confirmed = false
-		out.DiffReason = "both queries raised runtime errors on this input"
-		return out
-	}
-
-	if len(q1Rows) != len(q2Rows) {
-		out.Confirmed = true
-		out.DiffReason = fmt.Sprintf("live DB row count differs: q1 returns %d row(s), q2 returns %d row(s)", len(q1Rows), len(q2Rows))
-		return out
-	}
-	if listSemantics {
-		for i := range q1Rows {
-			if canonicalRow(q1Rows[i]) != canonicalRow(q2Rows[i]) {
-				out.Confirmed = true
-				out.DiffReason = fmt.Sprintf("live DB row %d differs (list semantics): q1=%s vs q2=%s",
-					i, canonicalRow(q1Rows[i]), canonicalRow(q2Rows[i]))
-				return out
+// CompareOutcomes also accepts untyped driver values from table-only validators.
+func CompareOutcomes(a [][]any, aErr error, b [][]any, bErr error, list bool) Outcome {
+	sets := [2]ResultSet{{Err: aErr}, {Err: bErr}}
+	for i, rows := range [][][]any{a, b} {
+		for _, row := range rows {
+			cells := make([]Cell, len(row))
+			for j, v := range row {
+				c, err := cell(fmt.Sprintf("%T", v), v)
+				if err != nil {
+					return Outcome{Inconclusive: true, DiffReason: err.Error()}
+				}
+				cells[j] = c
 			}
+			sets[i].Rows = append(sets[i].Rows, cells)
 		}
-		out.Confirmed = false
-		out.DiffReason = "live DB returned identical rows under list semantics (SMT counterexample was spurious)"
-		return out
 	}
+	out := outcome(sets, list)
+	out.Q1Rows, out.Q2Rows = a, b
+	return out
+}
 
-	m1 := make(map[string]int, len(q1Rows))
-	m2 := make(map[string]int, len(q2Rows))
-	for _, r := range q1Rows {
-		m1[canonicalRow(r)]++
+func outcome(sets [2]ResultSet, list bool) Outcome {
+	a, b := sets[0], sets[1]
+	out := Outcome{Q1Rows: a.values(), Q2Rows: b.values()}
+	if a.Err != nil {
+		out.Q1Err = a.Err.Error()
 	}
-	for _, r := range q2Rows {
-		m2[canonicalRow(r)]++
+	if b.Err != nil {
+		out.Q2Err = b.Err.Error()
 	}
-	for k, c1 := range m1 {
-		if m2[k] != c1 {
-			out.Confirmed = true
-			out.DiffReason = fmt.Sprintf("live DB bag differs on row %s: q1 has %d, q2 has %d", k, c1, m2[k])
-			return out
-		}
+	m, err := Compare(a, b, list)
+	if err != nil {
+		out.Inconclusive, out.DiffReason = true, err.Error()
+	} else if m != nil {
+		detail, _ := json.Marshal(m)
+		out.Confirmed, out.DiffReason = true, "live DB mismatch: "+string(detail)
+	} else {
+		out.DiffReason = "live DB returned identical typed results"
 	}
-	for k, c2 := range m2 {
-		if m1[k] != c2 {
-			out.Confirmed = true
-			out.DiffReason = fmt.Sprintf("live DB bag differs on row %s: q1 has %d, q2 has %d", k, m1[k], c2)
-			return out
-		}
-	}
-	out.Confirmed = false
-	out.DiffReason = "live DB returned identical row multisets (SMT counterexample was spurious)"
 	return out
 }
 
@@ -387,17 +254,11 @@ func BuildInsertStatements(d dialect.Dialect, tbl smt.CounterexampleTable) []str
 	if len(tbl.Rows) == 0 {
 		return nil
 	}
-	qIdent := func(id string) string {
-		if d == dialect.MySQL {
-			return "`" + strings.ReplaceAll(id, "`", "``") + "`"
-		}
-		return `"` + strings.ReplaceAll(id, `"`, `""`) + `"`
-	}
 	cols := make([]string, len(tbl.Columns))
 	for i, c := range tbl.Columns {
-		cols[i] = qIdent(c)
+		cols[i] = ident(d, c)
 	}
-	prefix := fmt.Sprintf("INSERT INTO %s (%s) VALUES ", qIdent(tbl.Table), strings.Join(cols, ", "))
+	prefix := fmt.Sprintf("INSERT INTO %s (%s) VALUES ", ident(d, tbl.Table), strings.Join(cols, ", "))
 	stmts := make([]string, 0, len(tbl.Rows))
 	for _, row := range tbl.Rows {
 		vals := make([]string, len(row))
@@ -409,11 +270,25 @@ func BuildInsertStatements(d dialect.Dialect, tbl smt.CounterexampleTable) []str
 	return stmts
 }
 
+func ident(d dialect.Dialect, id string) string {
+	if d == dialect.MySQL {
+		return "`" + strings.ReplaceAll(id, "`", "``") + "`"
+	}
+	return `"` + strings.ReplaceAll(id, `"`, `""`) + `"`
+}
+
 // SynthesizeDDL builds basic CREATE TABLE statements when only a JSON Schema (no raw DDL) is provided.
 func SynthesizeDDL(d dialect.Dialect, s *schema.Schema) string {
 	var b strings.Builder
+	quoted := func(cols []string) string {
+		names := make([]string, len(cols))
+		for i, c := range cols {
+			names[i] = ident(d, c)
+		}
+		return "(" + strings.Join(names, ", ") + ")"
+	}
 	for _, tbl := range s.Tables {
-		fmt.Fprintf(&b, "CREATE TABLE %s (\n", tbl.Name)
+		fmt.Fprintf(&b, "CREATE TABLE %s (\n", ident(d, tbl.Name))
 		for i, c := range tbl.Columns {
 			if i > 0 {
 				b.WriteString(",\n")
@@ -422,9 +297,29 @@ func SynthesizeDDL(d dialect.Dialect, s *schema.Schema) string {
 			if tp == "" {
 				tp = defaultSQLType(d, c)
 			}
-			fmt.Fprintf(&b, "  %s %s", c.Name, tp)
-			if !c.Nullable {
+			fmt.Fprintf(&b, "  %s %s", ident(d, c.Name), tp)
+			if c.Collation != "" {
+				fmt.Fprintf(&b, " COLLATE %s", ident(d, c.Collation))
+			}
+			if s.IsNotNull(tbl.Name, c.Name) {
 				b.WriteString(" NOT NULL")
+			}
+		}
+		for _, con := range s.Constraints {
+			if !strings.EqualFold(con.Table, tbl.Name) {
+				continue
+			}
+			switch con.Kind {
+			case schema.ConstraintPrimaryKey:
+				fmt.Fprintf(&b, ",\n  PRIMARY KEY %s", quoted(con.Columns))
+			case schema.ConstraintUnique:
+				distinct := ""
+				if con.NullsNotDistinct {
+					distinct = "NULLS NOT DISTINCT "
+				}
+				fmt.Fprintf(&b, ",\n  UNIQUE %s%s", distinct, quoted(con.Columns))
+			case schema.ConstraintForeignKey:
+				fmt.Fprintf(&b, ",\n  FOREIGN KEY %s REFERENCES %s %s", quoted(con.Columns), ident(d, con.RefTable), quoted(con.RefColumns))
 			}
 		}
 		b.WriteString("\n);\n")
@@ -501,74 +396,6 @@ func formatSQLLiteral(v any) string {
 	}
 }
 
-func queryWithSavepoint(ctx context.Context, tx *sql.Tx, sp, query string) ([][]any, error) {
-	if _, err := tx.ExecContext(ctx, "SAVEPOINT "+sp); err != nil {
-		return nil, err
-	}
-	rows, err := tx.QueryContext(ctx, query)
-	if err != nil {
-		_, _ = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+sp)
-		return nil, err
-	}
-	res, scanErr := scanAllRows(rows)
-	rows.Close()
-	if scanErr != nil {
-		_, _ = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+sp)
-		return nil, scanErr
-	}
-	_, _ = tx.ExecContext(ctx, "RELEASE SAVEPOINT "+sp)
-	return res, nil
-}
-
-func execSelect(ctx context.Context, conn *sql.Conn, query string) ([][]any, error) {
-	rows, err := conn.QueryContext(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanAllRows(rows)
-}
-
-func scanAllRows(rows *sql.Rows) ([][]any, error) {
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	var out [][]any
-	for rows.Next() {
-		raw := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range raw {
-			ptrs[i] = &raw[i]
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
-		}
-		norm := make([]any, len(cols))
-		for i, v := range raw {
-			if b, ok := v.([]byte); ok {
-				norm[i] = string(b)
-			} else {
-				norm[i] = v
-			}
-		}
-		out = append(out, norm)
-	}
-	return out, rows.Err()
-}
-
-func canonicalRow(r []any) string {
-	parts := make([]string, len(r))
-	for i, v := range r {
-		if v == nil {
-			parts[i] = "NULL"
-		} else {
-			parts[i] = fmt.Sprintf("%v", v)
-		}
-	}
-	return "(" + strings.Join(parts, ", ") + ")"
-}
-
 func cloneTables(in []smt.CounterexampleTable) []smt.CounterexampleTable {
 	out := make([]smt.CounterexampleTable, len(in))
 	for i, t := range in {
@@ -583,55 +410,6 @@ func cloneTables(in []smt.CounterexampleTable) []smt.CounterexampleTable {
 			Columns: slices.Clone(t.Columns),
 			Rows:    rows,
 		}
-	}
-	return out
-}
-
-func splitSQLStatements(ddl string) []string {
-	var out []string
-	var cur strings.Builder
-	inSingle := false
-	inDouble := false
-	inBacktick := false
-	for i := 0; i < len(ddl); i++ {
-		c := ddl[i]
-		if !inSingle && !inDouble && !inBacktick && c == '-' && i+1 < len(ddl) && ddl[i+1] == '-' {
-			for i < len(ddl) && ddl[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if c == '\'' && !inDouble && !inBacktick {
-			cur.WriteByte(c)
-			if inSingle && i+1 < len(ddl) && ddl[i+1] == '\'' {
-				i++
-				cur.WriteByte(ddl[i])
-				continue
-			}
-			inSingle = !inSingle
-			continue
-		}
-		if c == '"' && !inSingle && !inBacktick {
-			inDouble = !inDouble
-			cur.WriteByte(c)
-			continue
-		}
-		if c == '`' && !inSingle && !inDouble {
-			inBacktick = !inBacktick
-			cur.WriteByte(c)
-			continue
-		}
-		if c == ';' && !inSingle && !inDouble && !inBacktick {
-			if s := strings.TrimSpace(cur.String()); s != "" {
-				out = append(out, s)
-			}
-			cur.Reset()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	if s := strings.TrimSpace(cur.String()); s != "" {
-		out = append(out, s)
 	}
 	return out
 }

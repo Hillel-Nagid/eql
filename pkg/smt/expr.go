@@ -59,6 +59,22 @@ func BigIntLit(v *big.Int) Term {
 	return Term{Raw: v.String(), Sort: SortInt}
 }
 
+// exactNumber parses before rendering: never splice SQL or a decoded model into SMT.
+func exactNumber(text string, sort Sort) (Term, bool) {
+	if sort == SortInt {
+		v, ok := new(big.Int).SetString(text, 10)
+		return BigIntLit(v), ok
+	}
+	v, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return Term{}, false
+	}
+	if v.IsInt() {
+		return ToReal(BigIntLit(v.Num())), true
+	}
+	return Term{Raw: "(/ " + BigIntLit(v.Num()).Raw + " " + v.Denom().String() + ")", Sort: SortReal}, true
+}
+
 func Pow10BigInt(n int) *big.Int {
 	if n <= 0 {
 		return big.NewInt(1)
@@ -359,6 +375,7 @@ type Script struct {
 	decls        []string
 	asserts      []string
 	declaredFuns map[string]bool
+	bindings     map[Term]Term
 	nextID       int
 }
 
@@ -398,16 +415,23 @@ func ApplyFun(name string, retSort Sort, args ...Term) Term {
 	return Term{Raw: "(" + name + " " + strings.Join(parts, " ") + ")", Sort: retSort}
 }
 
-// FreshLet binds a potentially large term to a named SMT constant so Z3 shares sub-DAGs
-// instead of duplicating expressions across nested relational operators.
+// Bind shares identical typed terms within one script. References to outer
+// rows, CTEs and base columns have already been resolved to SMT symbols here.
 func (s *Script) Bind(prefix string, t Term) Term {
 	if len(t.Raw) <= 24 && !strings.Contains(t.Raw, " ") {
 		return t
+	}
+	if v, ok := s.bindings[t]; ok {
+		return v
 	}
 	s.nextID++
 	name := fmt.Sprintf("%s_%d", prefix, s.nextID)
 	v := s.DeclareConst(name, t.Sort)
 	s.Assert(Eq(v, t))
+	if s.bindings == nil {
+		s.bindings = make(map[Term]Term)
+	}
+	s.bindings[t] = v
 	return v
 }
 

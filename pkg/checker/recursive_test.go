@@ -80,8 +80,41 @@ func TestRecursiveScope(t *testing.T) {
 	if r = CheckRecursive(context.Background(), req, 1); r.Verdict != VerdictUnsupported {
 		t.Fatalf("live validation must not run on truncated queries: %+v", r)
 	}
-	req.Dialect, req.LiveValidator = dialect.MySQL, nil
+	req.Dialect, req.LiveValidator = "other", nil
 	if r = CheckRecursive(context.Background(), req, 1); r.Verdict != VerdictUnsupported {
 		t.Fatalf("expected unsupported dialect: %+v", r)
+	}
+}
+
+func TestMySQLRecursive(t *testing.T) {
+	skipIfNoZ3(t)
+	req := Request{Dialect: dialect.MySQL, DDL: edgeDDL, MaxBound: 2,
+		Q1: "WITH RECURSIVE `r`(n) AS (SELECT 1 UNION ALL SELECT r.n+1 FROM `r` WHERE n<4) SELECT * FROM r",
+		Q2: "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3"}
+	if r := CheckRecursive(context.Background(), req, 2); r.Verdict != VerdictEquivalentBounded {
+		t.Fatalf("expected seed + two steps: %+v", r)
+	}
+	if r := CheckRecursive(context.Background(), req, 3); r.Verdict != VerdictNotEquivalent || r.Counterexample == nil {
+		t.Fatalf("expected an extra row: %+v", r)
+	}
+	req.Q1 = `WITH RECURSIVE path(x,y) AS (
+		SELECT src,dst FROM edges UNION ALL
+		SELECT p.x,e.dst FROM edges e JOIN path p ON p.y = e.src
+	) SELECT * FROM path`
+	req.Q2 = `SELECT src,dst FROM edges UNION ALL SELECT a.src,b.dst FROM edges a JOIN edges b ON a.dst=b.src`
+	if r := CheckRecursive(context.Background(), req, 1); r.Verdict != VerdictEquivalentBounded {
+		t.Fatalf("one-step join: %+v", r)
+	}
+	for _, q := range []string{
+		strings.Replace(req.Q1, "UNION ALL", "UNION", 1),
+		strings.Replace(req.Q1, "JOIN path", "LEFT JOIN path", 1),
+		strings.Replace(req.Q1, "edges e", "path e", 1),
+		strings.Replace(req.Q1, "SELECT p.x", "SELECT RAND()", 1),
+		strings.Replace(req.Q1, "SELECT p.x", "SELECT (SELECT x FROM path)", 1),
+	} {
+		req.Q1 = q
+		if r := CheckRecursive(context.Background(), req, 1); r.Verdict != VerdictUnsupported {
+			t.Errorf("expected unsupported %s: %+v", q, r)
+		}
 	}
 }

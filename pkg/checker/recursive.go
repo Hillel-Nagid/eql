@@ -33,8 +33,8 @@ func CheckRecursive(ctx context.Context, req Request, depth int) Result {
 	if depth < 1 || depth > MaxRecursionBound {
 		return fail("pair", fmt.Sprintf("recursion_bound must be in 1..%d", MaxRecursionBound))
 	}
-	if req.Dialect != dialect.Postgres {
-		return fail("pair", "bounded recursion supports PostgreSQL only")
+	if !req.Dialect.Valid() {
+		return fail("pair", "bounded recursion supports PostgreSQL and MySQL only")
 	}
 	rows := req.MaxBound
 	if req.AutoBound {
@@ -47,6 +47,20 @@ func CheckRecursive(ctx context.Context, req Request, depth int) Result {
 	changed := false
 	for i, query := range []*string{&req.Q1, &req.Q2} {
 		id := fmt.Sprintf("q%d", i+1)
+		if req.Dialect == dialect.MySQL {
+			stmt, err := parseMySQLStatement(*query)
+			if err != nil {
+				return translationFailure(req.Dialect, req.MaxBound, id, frontend.CodeSyntaxError, frontend.CategorySyntax, err.Error())
+			}
+			sql, err := unrollMySQL(stmt, req, depth, rows)
+			if err != nil {
+				return fail(id, err.Error())
+			}
+			if sql != "" {
+				*query, changed = sql, true
+			}
+			continue
+		}
 		stmt, err := parseStatement(*query)
 		if err != nil {
 			return translationFailure(req.Dialect, req.MaxBound, id, frontend.CodeSyntaxError, frontend.CategorySyntax, err.Error())
@@ -142,32 +156,42 @@ func unrollRecursive(outer *pg.SelectStmt, depth, bound int) (string, error) {
 	if ref.Alias == nil {
 		ref.Alias = &pg.Alias{Aliasname: ref.Relname}
 	}
+	main, err := selectSQL(outer)
+	if err != nil {
+		return "", err
+	}
+	return recursiveLevels(depth, width, factor, quotePGName(cte.Ctename), cols, main, func(previous string) (string, error) {
+		if previous == "" {
+			return selectSQL(seed)
+		}
+		ref.Relname = previous
+		return selectSQL(step)
+	})
+}
+
+// render receives the preceding working table name, or "" for the seed.
+func recursiveLevels(depth, width, factor int, name, cols, main string, render func(string) (string, error)) (string, error) {
 	remaining := maxUnrolledRows - width
 	var defs, union []string
+	var previous string
 	for i := 0; i <= depth; i++ {
-		term := seed
 		if i > 0 {
-			if width > remaining/factor || remaining <= 0 {
+			if remaining <= 0 || width > remaining/factor {
 				return "", fmt.Errorf("unrolling exceeds %d symbolic rows; reduce recursion_bound or max_bound", maxUnrolledRows)
 			}
 			width *= factor
 			remaining -= width
-			ref.Relname = fmt.Sprintf("%s%d", levelPrefix, i-1)
-			term = step
 		}
-		sql, err := selectSQL(term)
+		sql, err := render(previous)
 		if err != nil {
 			return "", err
 		}
 		level := fmt.Sprintf("%s%d", levelPrefix, i)
 		defs = append(defs, level+cols+" AS ("+sql+")")
 		union = append(union, "SELECT * FROM "+level)
+		previous = level
 	}
-	main, err := selectSQL(outer)
-	if err != nil {
-		return "", err
-	}
-	defs = append(defs, quotePGName(cte.Ctename)+" AS ("+strings.Join(union, " UNION ALL ")+")")
+	defs = append(defs, name+" AS ("+strings.Join(union, " UNION ALL ")+")")
 	return "WITH " + strings.Join(defs, ", ") + " " + main, nil
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -72,8 +73,13 @@ Check / Inspect Flags:
   --cegar-rounds int      Max spurious CEGAR refinement rounds per bound when --validate-dsn is set (default 3)
   --timeout duration      Z3 timeout per cardinality bound (default 5s)
   --strict-order          Treat asymmetric top-level ORDER BY as blocking mismatch
+  --application-contract  Compare caller-visible column and parameter signatures
+  --cardinality string    Optional result constraint: one, zero_or_one, many
+  --require-order         Require top-level ORDER BY in both statements
+  --max-encoding-cost int Limit symbolic expansion before calling Z3
+  --recursion-bound int   Opt into bounded recursive CTE unfolding
   --format string         Output format: json or compact (default "json")
-  --stdin                 Read JSON request from stdin
+  --stdin                 Read JSON request over flag defaults (JSON fields take precedence)
   --z3 string             Path to z3 binary (default "z3")
 
 Check-Batch Flags (in addition to common flags):
@@ -120,80 +126,84 @@ func runCheck(args []string, staticOnly bool) int {
 	cegarRounds := fs.Int("cegar-rounds", checker.DefaultMaxCEGARRounds, "Max CEGAR rounds per bound")
 	timeout := fs.Duration("timeout", checker.DefaultTimeoutPerN, "Z3 timeout per bound")
 	strictOrder := fs.Bool("strict-order", false, "Treat asymmetric ORDER BY as blocking")
+	contract := fs.Bool("application-contract", false, "Check caller-visible SQL signature")
+	cardinality := fs.String("cardinality", "", "one, zero_or_one, or many")
+	requireOrder := fs.Bool("require-order", false, "Require ordered results")
+	cost := fs.Int64("max-encoding-cost", 0, "Maximum symbolic expansion cost")
+	recursion := fs.Int("recursion-bound", 0, "Bounded recursive CTE depth")
 	format := fs.String("format", "json", "Output format: json or compact")
 	fromStdin := fs.Bool("stdin", false, "Read JSON request from stdin")
 	z3Bin := fs.String("z3", "z3", "Path to z3 binary")
 	_ = fs.Parse(args)
 
-	var req checker.Request
+	s, err := loadSchemaFile(*schemaPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error loading schema file: %v\n", err)
+		return 2
+	}
+	req := checker.Request{
+		Dialect:                dialect.Dialect(*dialectStr),
+		DDL:                    readFileOrInline(*ddlArg),
+		Schema:                 s,
+		Q1:                     readFileOrInline(*q1Arg),
+		Q2:                     readFileOrInline(*q2Arg),
+		MaxBound:               *bound,
+		AutoBound:              *autoBound,
+		AutoBoundCap:           *autoBoundCap,
+		StrictNumeric:          *strictNumeric,
+		CheckOverflow:          *checkOverflow,
+		ValidateDSN:            *validateDSN,
+		MinimizeCounterexample: *minimize,
+		MaxCEGARRounds:         *cegarRounds,
+		TimeoutPerN:            *timeout,
+		StrictOrderBy:          *strictOrder,
+		StaticOnly:             staticOnly,
+		Z3Binary:               *z3Bin,
+		MaxEncodingCost:        *cost,
+		RecursionBound:         *recursion,
+	}
+	if *contract || *requireOrder || *cardinality != "" {
+		req.ApplicationContract = &checker.ApplicationContract{RequireOrder: *requireOrder, Cardinality: *cardinality}
+	}
 	if *fromStdin {
-		raw, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error reading stdin: %v\n", err)
-			return 2
-		}
-		if err := json.Unmarshal(raw, &req); err != nil {
+		if err := decodeRequest(os.Stdin, &req); err != nil {
 			fmt.Fprintf(os.Stderr, "invalid JSON request on stdin: %v\n", err)
 			return 2
 		}
-		if staticOnly {
-			req.StaticOnly = true
-		}
-		if req.Z3Binary == "" {
-			req.Z3Binary = *z3Bin
-		}
-	} else {
-		d, err := dialect.Parse(*dialectStr)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 2
-		}
-		s, err := loadSchemaFile(*schemaPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error loading schema file: %v\n", err)
-			return 2
-		}
-		req = checker.Request{
-			Dialect:                d,
-			DDL:                    readFileOrInline(*ddlArg),
-			Schema:                 s,
-			Q1:                     readFileOrInline(*q1Arg),
-			Q2:                     readFileOrInline(*q2Arg),
-			MaxBound:               *bound,
-			AutoBound:              *autoBound,
-			AutoBoundCap:           *autoBoundCap,
-			StrictNumeric:          *strictNumeric,
-			CheckOverflow:          *checkOverflow,
-			ValidateDSN:            *validateDSN,
-			MinimizeCounterexample: *minimize,
-			MaxCEGARRounds:         *cegarRounds,
-			TimeoutPerN:            *timeout,
-			StrictOrderBy:          *strictOrder,
-			StaticOnly:             staticOnly,
-			Z3Binary:               *z3Bin,
-		}
 	}
+	d, err := dialect.Parse(string(req.Dialect))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	req.Dialect = d
+	req.StaticOnly = staticOnly || req.StaticOnly
 
 	res := checker.Check(context.Background(), req)
 
-	switch strings.ToLower(*format) {
-	case "compact", "text":
-		fmt.Print(res.FormatCompact())
-	default:
-		fmt.Println(res.FormatJSON(true))
-	}
+	return printResultAndExitCode(res, *format, staticOnly)
+}
 
-	switch res.Verdict {
-	case checker.VerdictEquivalent, checker.VerdictEquivalentBounded:
-		return 0
-	case checker.VerdictNotEquivalent:
-		return 1
-	default:
-		if staticOnly && len(res.BlockingIssues) == 0 {
-			return 0
-		}
-		return 2
+// Decode into an initialized request, so explicit JSON false and omitted
+// options remain distinct. Do not silently ignore misspelled safety settings.
+func decodeRequest(r io.Reader, dst any) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
 	}
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
+		return fmt.Errorf("expected a JSON request object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return fmt.Errorf("expected a single JSON request")
+	}
+	return nil
 }
 
 func runParseDDL(args []string) int {
@@ -265,55 +275,46 @@ func runCheckBatch(args []string) int {
 	z3Bin := fs.String("z3", "z3", "Path to z3 binary")
 	_ = fs.Parse(args)
 
-	var req checker.BatchRequest
+	s, err := loadSchemaFile(*schemaPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error loading schema: %v\n", err)
+		return 2
+	}
+	pu := *parentUnique
+	req := checker.BatchRequest{
+		Dialect:           dialect.Dialect(*dialectStr),
+		DDL:               readFileOrInline(*ddlArg),
+		Schema:            s,
+		QPerItem:          readFileOrInline(*qItemArg),
+		QBatch:            readFileOrInline(*qBatchArg),
+		ParentParam:       *parentParam,
+		ParentKeyType:     *parentKeyType,
+		ParentUnique:      &pu,
+		BatchKeyColumn:    *batchKey,
+		BatchParam:        *batchParam,
+		ItemMode:          checker.BatchItemMode(*mode),
+		MissingKeyDefault: *missingDef,
+		MaxBound:          *bound,
+		AutoBound:         *autoBound,
+		TimeoutPerN:       *timeout,
+		StrictNumeric:     *strictNumeric,
+		StrictOrderBy:     *strictOrder,
+		Minimize:          *minimize,
+		ValidateDSN:       *validateDSN,
+		Z3Binary:          *z3Bin,
+	}
 	if *fromStdin {
-		raw, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error reading stdin: %v\n", err)
+		if err := decodeRequest(os.Stdin, &req); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid JSON request on stdin: %v\n", err)
 			return 2
-		}
-		if err := json.Unmarshal(raw, &req); err != nil {
-			fmt.Fprintf(os.Stderr, "invalid JSON BatchRequest on stdin: %v\n", err)
-			return 2
-		}
-		if req.Z3Binary == "" {
-			req.Z3Binary = *z3Bin
-		}
-	} else {
-		d, err := dialect.Parse(*dialectStr)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 2
-		}
-		s, err := loadSchemaFile(*schemaPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error loading schema: %v\n", err)
-			return 2
-		}
-		pu := *parentUnique
-		req = checker.BatchRequest{
-			Dialect:           d,
-			DDL:               readFileOrInline(*ddlArg),
-			Schema:            s,
-			QPerItem:          readFileOrInline(*qItemArg),
-			QBatch:            readFileOrInline(*qBatchArg),
-			ParentParam:       *parentParam,
-			ParentKeyType:     *parentKeyType,
-			ParentUnique:      &pu,
-			BatchKeyColumn:    *batchKey,
-			BatchParam:        *batchParam,
-			ItemMode:          checker.BatchItemMode(*mode),
-			MissingKeyDefault: *missingDef,
-			MaxBound:          *bound,
-			AutoBound:         *autoBound,
-			TimeoutPerN:       *timeout,
-			StrictNumeric:     *strictNumeric,
-			StrictOrderBy:     *strictOrder,
-			Minimize:          *minimize,
-			ValidateDSN:       *validateDSN,
-			Z3Binary:          *z3Bin,
 		}
 	}
+	d, err := dialect.Parse(string(req.Dialect))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	req.Dialect = d
 
 	res := checker.CheckBatch(context.Background(), req)
 	return printResultAndExitCode(res, *format, false)
@@ -340,49 +341,40 @@ func runCheckFragment(args []string) int {
 	z3Bin := fs.String("z3", "z3", "Path to z3 binary")
 	_ = fs.Parse(args)
 
-	var req checker.FragmentRequest
+	s, err := loadSchemaFile(*schemaPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error loading schema: %v\n", err)
+		return 2
+	}
+	req := checker.FragmentRequest{
+		Dialect:       dialect.Dialect(*dialectStr),
+		DDL:           readFileOrInline(*ddlArg),
+		Schema:        s,
+		ContextDDL:    readFileOrInline(*contextDDL),
+		Q1:            readFileOrInline(*q1Arg),
+		Q2:            readFileOrInline(*q2Arg),
+		TargetCTE:     *targetCTE,
+		MaxBound:      *bound,
+		AutoBound:     *autoBound,
+		TimeoutPerN:   *timeout,
+		StrictNumeric: *strictNumeric,
+		StrictOrderBy: *strictOrder,
+		Minimize:      *minimize,
+		ValidateDSN:   *validateDSN,
+		Z3Binary:      *z3Bin,
+	}
 	if *fromStdin {
-		raw, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error reading stdin: %v\n", err)
+		if err := decodeRequest(os.Stdin, &req); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid JSON request on stdin: %v\n", err)
 			return 2
-		}
-		if err := json.Unmarshal(raw, &req); err != nil {
-			fmt.Fprintf(os.Stderr, "invalid JSON FragmentRequest on stdin: %v\n", err)
-			return 2
-		}
-		if req.Z3Binary == "" {
-			req.Z3Binary = *z3Bin
-		}
-	} else {
-		d, err := dialect.Parse(*dialectStr)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			return 2
-		}
-		s, err := loadSchemaFile(*schemaPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error loading schema: %v\n", err)
-			return 2
-		}
-		req = checker.FragmentRequest{
-			Dialect:       d,
-			DDL:           readFileOrInline(*ddlArg),
-			Schema:        s,
-			ContextDDL:    readFileOrInline(*contextDDL),
-			Q1:            readFileOrInline(*q1Arg),
-			Q2:            readFileOrInline(*q2Arg),
-			TargetCTE:     *targetCTE,
-			MaxBound:      *bound,
-			AutoBound:     *autoBound,
-			TimeoutPerN:   *timeout,
-			StrictNumeric: *strictNumeric,
-			StrictOrderBy: *strictOrder,
-			Minimize:      *minimize,
-			ValidateDSN:   *validateDSN,
-			Z3Binary:      *z3Bin,
 		}
 	}
+	d, err := dialect.Parse(string(req.Dialect))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	req.Dialect = d
 
 	res := checker.CheckFragment(context.Background(), req)
 	return printResultAndExitCode(res, *format, false)

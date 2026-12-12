@@ -2308,7 +2308,7 @@ func (e *encoder) evalArrayAny(n *ir.ArrayAnyExpr, row SymTuple) (SymVal, error)
 		for _, el := range arr.Elems {
 			cmp := e.applyBinary(n.Op, lhs, el.Cols[0], schema.TypeBool)
 			activeCmp := iteSymVal(Not(el.Del), cmp, SymVal{IsNull: False, Val: True, Type: schema.TypeBool})
-			acc = e.applyBinary(ir.BinAnd, acc, activeCmp, schema.TypeBool)
+			acc = e.bindVal("arrall", e.applyBinary(ir.BinAnd, acc, activeCmp, schema.TypeBool))
 		}
 		return iteSymVal(arr.IsNull, nullValOfType(schema.TypeBool), acc), nil
 	}
@@ -2319,7 +2319,7 @@ func (e *encoder) evalArrayAny(n *ir.ArrayAnyExpr, row SymTuple) (SymVal, error)
 	for _, el := range arr.Elems {
 		cmp := e.applyBinary(n.Op, lhs, el.Cols[0], schema.TypeBool)
 		activeCmp := iteSymVal(Not(el.Del), cmp, SymVal{IsNull: False, Val: False, Type: schema.TypeBool})
-		acc = e.applyBinary(ir.BinOr, acc, activeCmp, schema.TypeBool)
+		acc = e.bindVal("arrany", e.applyBinary(ir.BinOr, acc, activeCmp, schema.TypeBool))
 	}
 	return iteSymVal(arr.IsNull, nullValOfType(schema.TypeBool), acc), nil
 }

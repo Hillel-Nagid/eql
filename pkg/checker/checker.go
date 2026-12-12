@@ -103,9 +103,11 @@ func Check(ctx context.Context, req Request) (res Result) {
 	}
 
 	// 2. Static syntax, schema, and VeriEQL limitation verification.
+	var params smt.ParameterDomain
 	pa := frontend.AnalyzePair(req.Dialect, req.Q1, req.Q2, s, frontend.AnalyzeOptions{
-		MaxBound:      req.MaxBound,
-		StrictOrderBy: req.StrictOrderBy,
+		MaxBound:       req.MaxBound,
+		StrictOrderBy:  req.StrictOrderBy,
+		BindParameters: bindParameters(req, &params, &res),
 	})
 	res.RecommendedMinBound = pa.RecommendedMinBound
 	if req.StaticOnly || req.ApplicationContract != nil {
@@ -184,6 +186,11 @@ func Check(ctx context.Context, req Request) (res Result) {
 		return res
 	}
 
+	if !checkDomain(ctx, req, &params, &res) {
+		res.TotalElapsedMS = time.Since(start).Milliseconds()
+		return res
+	}
+
 	// 3. Canonical structural identity fast-path (unbounded equivalence without Z3).
 	if pa.StructurallyIdentical && (len(res.Caveats) == 0 || req.Q1 == req.Q2) {
 		res.Verdict = VerdictEquivalent
@@ -225,6 +232,8 @@ func Check(ctx context.Context, req Request) (res Result) {
 				Q1:               pa.Q1.IR,
 				Q2:               pa.Q2.IR,
 				Bound:            bound,
+				Parameters:       &params,
+				ArrayBound:       req.ArrayBound,
 				UseListSemantics: pa.UseListSemantics,
 				StrictNumeric:    req.StrictNumeric,
 				CheckOverflow:    req.CheckOverflow,

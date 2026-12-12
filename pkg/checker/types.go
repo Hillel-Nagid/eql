@@ -62,6 +62,10 @@ type Request struct {
 	TableBounds            map[string]int       `json:"table_bounds,omitempty"`
 	MaxEncodingCost        int64                `json:"max_encoding_cost,omitempty"`
 	RecursionBound         int                  `json:"recursion_bound,omitempty"`
+	ParameterContract      *ParameterContract   `json:"parameter_contract,omitempty"`
+	Bindings               map[string]string    `json:"bindings,omitempty"` // rewrite -> original
+	ArrayBound             int                  `json:"array_bound,omitempty"`
+	activation             *Condition
 }
 
 // BoundTiming records solver performance at a single cardinality bound.
@@ -85,6 +89,8 @@ type Result struct {
 	VerifiedBound       int                 `json:"verified_bound"`
 	RequestedBound      int                 `json:"requested_bound"`
 	EffectiveBound      int                 `json:"effective_bound,omitempty"`
+	ArrayBounds         map[string]int      `json:"array_bounds,omitempty"`
+	ParameterContract   *ParameterContract  `json:"parameter_contract,omitempty"`
 	AutoBumpedBound     bool                `json:"auto_bumped_bound,omitempty"`
 	RecommendedMinBound int                 `json:"recommended_min_bound,omitempty"`
 	CEGARFilteredCount  int                 `json:"cegar_filtered_count,omitempty"`

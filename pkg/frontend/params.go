@@ -401,8 +401,8 @@ func isISOTimestamp(s string) bool {
 	return true
 }
 
-// Parameter describes the domain inferred from one query, before remapping.
-type Parameter struct {
+// ParameterInput describes the domain inferred from one query, before remapping.
+type ParameterInput struct {
 	ir.ParamRef
 	LimitOrOffset bool
 	incompatible  bool
@@ -411,13 +411,13 @@ type Parameter struct {
 
 // InferParams infers types separately so a rewrite cannot narrow the original
 // parameter domain (including nullability, integer width, or collation).
-func InferParams(q ir.Query) map[string]*Parameter {
-	info := make(map[string]*Parameter)
+func InferParams(q ir.Query) map[string]*ParameterInput {
+	info := make(map[string]*ParameterInput)
 	record := func(name string, tp schema.DataType, bw, prec, scale int, coll string) {
 		key := strings.ToLower(name)
 		pi, ok := info[key]
 		if !ok {
-			pi = &Parameter{ParamRef: ir.ParamRef{Name: key, Type: schema.TypeUnknown}}
+			pi = &ParameterInput{ParamRef: ir.ParamRef{Name: key, Type: schema.TypeUnknown}}
 			info[key] = pi
 		}
 		if pi.Type == schema.TypeUnknown && tp != schema.TypeUnknown {
@@ -655,7 +655,7 @@ func InferParams(q ir.Query) map[string]*Parameter {
 
 // applyParams binds local placeholders to the supplied source parameters. It
 // operates on IR nodes, never by replacing text in SQL literals or comments.
-func applyParams(q ir.Query, info map[string]*Parameter) {
+func applyParams(q ir.Query, info map[string]*ParameterInput) {
 	if len(info) == 0 {
 		return
 	}
@@ -811,8 +811,8 @@ func applyParams(q ir.Query, info map[string]*Parameter) {
 }
 
 // ParameterBinder can refine the source domain and rename rewrite parameters
-// before unification. Keys are local names, Parameter.Name is the bound name.
-type ParameterBinder func(source, rewrite map[string]*Parameter) error
+// before unification. Keys are local names, ParameterInput.Name is the bound name.
+type ParameterBinder func(source, rewrite map[string]*ParameterInput) error
 
 func unifyParamTypes(q1, q2 ir.Query, bind ParameterBinder) error {
 	source, rewrite := InferParams(q1), InferParams(q2)

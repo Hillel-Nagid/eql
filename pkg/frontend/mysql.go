@@ -8,6 +8,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/opcode"
 	"github.com/pingcap/tidb/pkg/parser/test_driver"
 
@@ -1244,9 +1245,7 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 			if baseVal != nil {
 				cond = &ir.BinaryExpr{Op: ir.BinEq, Left: baseVal, Right: cond, Type: schema.TypeBool}
 			}
-			if resType == schema.TypeUnknown && res.ExprType() != schema.TypeUnknown {
-				resType = res.ExprType()
-			}
+			resType = commonResultType(resType, res.ExprType())
 			whens = append(whens, ir.CaseWhen{Cond: cond, Result: res})
 		}
 		var elseExpr ir.Expr
@@ -1255,9 +1254,7 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 			if elseExpr == nil {
 				return nil
 			}
-			if resType == schema.TypeUnknown {
-				resType = elseExpr.ExprType()
-			}
+			resType = commonResultType(resType, elseExpr.ExprType())
 		}
 		if resType == schema.TypeUnknown {
 			resType = schema.TypeInt
@@ -1311,7 +1308,8 @@ func (l *mysqlLowerer) lowerExpr(e ast.ExprNode, sc *Scope, allowAgg bool) ir.Ex
 				arg = &ir.Literal{Type: schema.TypeFloat, Exact: text}
 			}
 		}
-		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Precision: prec, Scale: scale}
+		unsigned := n.Tp != nil && mysql.HasUnsignedFlag(n.Tp.GetFlag())
+		return &ir.CastExpr{Arg: arg, TargetType: targetType, BitWidth: bw, Unsigned: unsigned, Precision: prec, Scale: scale}
 
 	case *ast.FuncCallExpr:
 		return l.lowerMySQLFunc(n, sc, allowAgg)
@@ -1350,7 +1348,7 @@ func (l *mysqlLowerer) lowerMySQLBinaryOp(op opcode.Op, left, right ir.Expr) ir.
 	case opcode.IntDiv:
 		return &ir.BinaryExpr{Op: ir.BinIntDiv, Left: left, Right: right, Type: schema.TypeInt}
 	case opcode.Mod:
-		return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: schema.TypeInt}
+		return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
 	case opcode.LogicAnd:
 		return &ir.BinaryExpr{Op: ir.BinAnd, Left: left, Right: right, Type: schema.TypeBool}
 	case opcode.LogicOr:
@@ -1415,12 +1413,8 @@ func (l *mysqlLowerer) lowerMySQLAgg(n *ast.AggregateFuncExpr, sc *Scope) ir.Exp
 		if arg == nil {
 			return nil
 		}
-		tp := schema.TypeInt
-		if arg.ExprType() == schema.TypeFloat {
-			tp = schema.TypeFloat
-			l.profile.HasFloatOrAvg = true
-		}
-		return &ir.AggExpr{Func: ir.AggSum, Arg: arg, Distinct: n.Distinct, Type: tp}
+		// MySQL SUM of exact integers returns DECIMAL, not BIGINT.
+		return &ir.AggExpr{Func: ir.AggSum, Arg: arg, Distinct: n.Distinct, Type: schema.TypeFloat}
 
 	case "AVG":
 		if len(n.Args) != 1 {
@@ -1488,10 +1482,7 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 		if cond == nil || thenE == nil || elseE == nil {
 			return nil
 		}
-		tp := thenE.ExprType()
-		if tp == schema.TypeUnknown {
-			tp = elseE.ExprType()
-		}
+		tp := commonResultType(thenE.ExprType(), elseE.ExprType())
 		return &ir.CaseExpr{Whens: []ir.CaseWhen{{Cond: cond, Result: thenE}}, Else: elseE, Type: tp}
 
 	case "IFNULL", "COALESCE":
@@ -1506,9 +1497,7 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 			if ex == nil {
 				return nil
 			}
-			if tp == schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown {
-				tp = ex.ExprType()
-			}
+			tp = commonResultType(tp, ex.ExprType())
 			args = append(args, ex)
 		}
 		if tp == schema.TypeUnknown {
@@ -1570,7 +1559,7 @@ func (l *mysqlLowerer) lowerMySQLFunc(n *ast.FuncCallExpr, sc *Scope, allowAgg b
 		if a == nil || b == nil {
 			return nil
 		}
-		return &ir.BinaryExpr{Op: ir.BinMod, Left: a, Right: b, Type: schema.TypeInt}
+		return &ir.BinaryExpr{Op: ir.BinMod, Left: a, Right: b, Type: promoteNumType(a.ExprType(), b.ExprType())}
 
 	case "DATEDIFF":
 		if len(n.Args) != 2 {
@@ -1716,6 +1705,13 @@ func extractMySQLColNames(cols []*ast.ColumnName) []string {
 	return out
 }
 
+func commonResultType(a, b schema.DataType) schema.DataType {
+	if a == schema.TypeUnknown || (a == schema.TypeInt && b == schema.TypeFloat) {
+		return b
+	}
+	return a
+}
+
 func promoteNumType(a, b schema.DataType) schema.DataType {
 	if a == schema.TypeFloat || b == schema.TypeFloat {
 		return schema.TypeFloat
@@ -1800,11 +1796,7 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 		switch fn {
 		case "SUM":
 			wf = ir.WinSum
-			resType = schema.TypeInt
-			if arg.ExprType() == schema.TypeFloat {
-				resType = schema.TypeFloat
-				l.profile.HasFloatOrAvg = true
-			}
+			resType = schema.TypeFloat
 		case "AVG":
 			wf = ir.WinAvg
 			resType = schema.TypeFloat

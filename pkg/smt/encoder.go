@@ -566,6 +566,7 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 			Type:      c.Type,
 			Nullable:  c.Nullable,
 			BitWidth:  c.BitWidth,
+			Unsigned:  c.Unsigned,
 			Precision: c.Precision,
 			Scale:     c.Scale,
 			Collation: c.Collation,
@@ -590,6 +591,7 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 				Val:           val,
 				Type:          c.Type,
 				BitWidth:      c.BitWidth,
+				Unsigned:      c.Unsigned,
 				Precision:     c.Precision,
 				Scale:         c.Scale,
 				Collation:     c.Collation,
@@ -603,7 +605,7 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 			if c.Nullable {
 				e.sc.Assert(Implies(isNull, Eq(val, zeroVal)))
 			}
-			e.applyNumericColumnBounds(tbl.Name, i, c, del, isNull, &cols[j])
+			e.applyNumericBounds(del, &cols[j])
 			e.applyTemporalColumnBounds(c, del, isNull, val)
 		}
 		rows[i] = SymTuple{Del: del, Cols: cols}
@@ -1217,7 +1219,7 @@ func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (Sy
 		for i := 0; i < n; i++ {
 			terms[i] = Ite(member[i], One, Zero)
 		}
-		return SymVal{IsNull: False, Val: e.sc.Bind("cnt", Add(terms...)), Type: schema.TypeInt}, nil
+		return SymVal{IsNull: False, Val: e.sc.Bind("cnt", Add(terms...)), Type: schema.TypeInt, BitWidth: 64}, nil
 	}
 
 	vals := make([]SymVal, n)
@@ -1250,20 +1252,38 @@ func (e *encoder) evalAggFunc(a *ir.AggExpr, rows []SymTuple, member []Term) (Sy
 
 	switch a.Func {
 	case ir.AggCount:
-		return SymVal{IsNull: False, Val: nonNullCount, Type: schema.TypeInt}, nil
+		return SymVal{IsNull: False, Val: nonNullCount, Type: schema.TypeInt, BitWidth: 64}, nil
 
 	case ir.AggSum:
 		sumTerms := make([]Term, n)
-		zero := defaultZeroForSort(dataTypeToSort(a.Type))
-		for i := 0; i < n; i++ {
-			v := e.coerceType(vals[i], a.Type)
-			sumTerms[i] = Ite(effActive[i], v.Val, zero)
+		tp := a.Type
+		fixed := n > 0
+		for _, v := range vals {
+			// PostgreSQL SUM(int2/int4) returns int8; SUM(int8) is numeric.
+			if v.Type == schema.TypeFloat || v.BitWidth == 64 || e.req.Dialect == dialect.MySQL {
+				tp = schema.TypeFloat
+			}
+			fixed = fixed && v.HasFixedScale && v.Scale == vals[0].Scale && v.Scale >= 0
 		}
-		return SymVal{
-			IsNull: Not(anyNonNull),
-			Val:    e.sc.Bind("sum", Add(sumTerms...)),
-			Type:   a.Type,
-		}, nil
+		res := SymVal{IsNull: Not(anyNonNull), Type: tp}
+		for i, v := range vals {
+			value := v.Val
+			if fixed {
+				value = v.ScaledInt
+			}
+			sumTerms[i] = Ite(effActive[i], value, defaultZeroForSort(value.Sort))
+		}
+		res.Val = e.sc.Bind("sum", Add(sumTerms...))
+		if fixed {
+			res.HasFixedScale, res.Scale, res.ScaledInt = true, vals[0].Scale, res.Val
+			res.Val = RealDiv(ToReal(res.Val), Pow10RealTerm(res.Scale))
+		} else if tp == schema.TypeFloat {
+			res.Val = ToReal(res.Val)
+		} else {
+			res.BitWidth = 64
+			e.recordIntOverflow(res)
+		}
+		return res, nil
 
 	case ir.AggAvg:
 		sumTerms := make([]Term, n)
@@ -1702,6 +1722,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return iteSymVal(eq, nullValOfType(l.Type), l), nil
 
 	case *ir.CastExpr:
+		if n.Precision > 1000 || n.Scale < -1000 || n.Scale > 1000 {
+			return SymVal{}, fmt.Errorf("unsupported numeric precision or scale (%d,%d)", n.Precision, n.Scale)
+		}
 		a, err := e.evalExpr(n.Arg, row)
 		if err != nil {
 			return SymVal{}, err
@@ -1709,6 +1732,9 @@ func (e *encoder) evalExpr(ex ir.Expr, row SymTuple) (SymVal, error) {
 		return e.applyCast(n, a), nil
 
 	case *ir.RoundExpr:
+		if n.Scale < -1000 || n.Scale > 1000 {
+			return SymVal{}, fmt.Errorf("unsupported ROUND scale %d", n.Scale)
+		}
 		a, err := e.evalExpr(n.Arg, row)
 		if err != nil {
 			return SymVal{}, err
@@ -1801,10 +1827,16 @@ func (e *encoder) applyUnary(op ir.UnaryOp, a SymVal, outType schema.DataType) S
 		return SymVal{IsNull: False, Val: Or(a.IsNull, toBoolTerm(a.Val)), Type: schema.TypeBool}
 	case ir.UnaryNeg:
 		res := SymVal{IsNull: a.IsNull, Val: Neg(a.Val), Type: outType, BitWidth: a.BitWidth}
+		if e.req.Dialect == dialect.MySQL && res.Type == schema.TypeInt {
+			res.BitWidth = 64
+		}
 		e.recordIntOverflow(res)
 		return res
 	case ir.UnaryAbs:
-		res := SymVal{IsNull: a.IsNull, Val: Abs(a.Val), Type: outType, BitWidth: a.BitWidth}
+		res := SymVal{IsNull: a.IsNull, Val: Abs(a.Val), Type: outType, BitWidth: a.BitWidth, Unsigned: a.Unsigned}
+		if e.req.Dialect == dialect.MySQL && res.Type == schema.TypeInt {
+			res.BitWidth = 64
+		}
 		e.recordIntOverflow(res)
 		return res
 	default:
@@ -1852,16 +1884,23 @@ func (e *encoder) applyBinary(op ir.BinaryOp, l, r SymVal, outType schema.DataTy
 	case ir.BinGte:
 		return SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Not(e.lessThan(l, r)), Type: schema.TypeBool}
 
-	case ir.BinAdd:
-		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Add(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
-		e.recordIntOverflow(res)
-		return res
-	case ir.BinSub:
-		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Sub(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
-		e.recordIntOverflow(res)
-		return res
-	case ir.BinMul:
-		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Val: Mul(l.Val, r.Val), Type: outType, BitWidth: max(l.BitWidth, r.BitWidth)}
+	case ir.BinAdd, ir.BinSub, ir.BinMul:
+		res := SymVal{IsNull: Or(l.IsNull, r.IsNull), Type: outType}
+		switch op {
+		case ir.BinAdd:
+			res.Val = Add(l.Val, r.Val)
+		case ir.BinSub:
+			res.Val = Sub(l.Val, r.Val)
+		case ir.BinMul:
+			res.Val = Mul(l.Val, r.Val)
+		}
+		if res.Val.Sort == SortReal {
+			res.Type = schema.TypeFloat
+		} else if e.req.Dialect == dialect.MySQL {
+			res.BitWidth, res.Unsigned = 64, l.Unsigned || r.Unsigned
+		} else {
+			res.BitWidth = max(l.BitWidth, r.BitWidth)
+		}
 		e.recordIntOverflow(res)
 		return res
 
@@ -2030,20 +2069,9 @@ func (e *encoder) bindOutputVars(prefix string, rel *SymRel) []string {
 }
 
 func (e *encoder) bindVal(prefix string, v SymVal) SymVal {
-	return SymVal{
-		IsNull:          e.sc.Bind(prefix+"n", v.IsNull),
-		Val:             e.sc.Bind(prefix+"v", v.Val),
-		Type:            v.Type,
-		BitWidth:        v.BitWidth,
-		Precision:       v.Precision,
-		Scale:           v.Scale,
-		HasFixedScale:   v.HasFixedScale,
-		ScaledInt:       v.ScaledInt,
-		Collation:       v.Collation,
-		CaseSensitive:   v.CaseSensitive,
-		ExplicitCase:    v.ExplicitCase,
-		ExplicitCollate: v.ExplicitCollate,
-	}
+	v.IsNull = e.sc.Bind(prefix+"n", v.IsNull)
+	v.Val = e.sc.Bind(prefix+"v", v.Val)
+	return v
 }
 
 func (e *encoder) coerceType(v SymVal, target schema.DataType) SymVal {
@@ -2054,6 +2082,11 @@ func (e *encoder) coerceType(v SymVal, target schema.DataType) SymVal {
 	case schema.TypeFloat:
 		return SymVal{IsNull: v.IsNull, Val: ToReal(v.Val), Type: schema.TypeFloat}
 	case schema.TypeInt:
+		// The actual numeric type (e.g. SUM(bigint)) may only be known
+		// after evaluating the argument. Only an explicit cast may narrow it.
+		if v.Type == schema.TypeFloat {
+			return v
+		}
 		return SymVal{IsNull: v.IsNull, Val: ToInt(v.Val), Type: schema.TypeInt}
 	case schema.TypeBool:
 		return SymVal{IsNull: v.IsNull, Val: toBoolTerm(v.Val), Type: schema.TypeBool}
@@ -2099,6 +2132,12 @@ func iteSymVal(cond Term, a, b SymVal) SymVal {
 	if tp == schema.TypeUnknown {
 		tp = b.Type
 	}
+	if tp == schema.TypeInt && b.Type == schema.TypeFloat {
+		tp = schema.TypeFloat
+	}
+	if tp == schema.TypeFloat {
+		a.Val, b.Val = ToReal(a.Val), ToReal(b.Val)
+	}
 	cs := a.CaseSensitive
 	ec := a.ExplicitCase
 	coll := a.Collation
@@ -2108,13 +2147,14 @@ func iteSymVal(cond Term, a, b SymVal) SymVal {
 		coll = b.Collation
 	}
 	return SymVal{
-		IsNull:          Ite(cond, a.IsNull, b.IsNull),
-		Val:             Ite(cond, a.Val, b.Val),
-		Type:            tp,
-		Collation:       coll,
-		CaseSensitive:   cs,
-		ExplicitCase:    ec,
-		ExplicitCollate: a.ExplicitCollate || b.ExplicitCollate,
+		IsNull:        Ite(cond, a.IsNull, b.IsNull),
+		Val:           Ite(cond, a.Val, b.Val),
+		Type:          tp,
+		BitWidth:      max(a.BitWidth, b.BitWidth),
+		Unsigned:      a.Unsigned || b.Unsigned,
+		Collation:     coll,
+		CaseSensitive: cs,
+		ExplicitCase:  ec, ExplicitCollate: a.ExplicitCollate || b.ExplicitCollate,
 	}
 }
 
@@ -2213,6 +2253,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 		Val:           val,
 		Type:          tp,
 		BitWidth:      p.BitWidth,
+		Unsigned:      p.Unsigned,
 		Precision:     p.Precision,
 		Scale:         p.Scale,
 		Collation:     p.Collation,
@@ -2220,11 +2261,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 		ExplicitCase:  p.Collation != "",
 	}
 
-	if tp == schema.TypeInt && p.BitWidth > 0 && (e.req.StrictNumeric || e.req.CheckOverflow) {
-		if minT, maxT, ok := intBitWidthBounds(p.BitWidth); ok {
-			e.sc.Assert(Implies(Not(isNull), And(Gte(val, minT), Lte(val, maxT))))
-		}
-	}
+	e.applyNumericBounds(False, &sv)
 	e.applyTemporalColumnBounds(schema.Column{Type: tp}, False, isNull, val)
 
 	e.params[key] = sv
@@ -2233,7 +2270,7 @@ func (e *encoder) getOrCreateParam(p *ir.ParamRef) SymVal {
 }
 
 // getOrCreateArray returns a bounded symbolic 1-column relation modeling an array parameter ($1::T[] / sqlc.slice).
-func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullable bool) *SymArray {
+func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullable bool, bitWidth int) *SymArray {
 	key := strings.ToLower(name)
 	if existing, ok := e.arrays[key]; ok {
 		return existing
@@ -2273,11 +2310,13 @@ func (e *encoder) getOrCreateArray(name string, elemType schema.DataType, nullab
 		elems[i] = SymTuple{
 			Del: del,
 			Cols: []SymVal{{
-				IsNull: isNull,
-				Val:    val,
-				Type:   tp,
+				IsNull:   isNull,
+				Val:      val,
+				Type:     tp,
+				BitWidth: bitWidth,
 			}},
 		}
+		e.applyNumericBounds(del, &elems[i].Cols[0])
 	}
 	arr := &SymArray{
 		Name:     key,
@@ -2299,7 +2338,7 @@ func (e *encoder) evalArrayAny(n *ir.ArrayAnyExpr, row SymTuple) (SymVal, error)
 	if elemType == schema.TypeUnknown {
 		elemType = lhs.Type
 	}
-	arr := e.getOrCreateArray(n.ArrayParam, elemType, n.Nullable)
+	arr := e.getOrCreateArray(n.ArrayParam, elemType, n.Nullable, n.BitWidth)
 
 	if n.All {
 		// Exact SQL 3VL ALL: TRUE on empty array, FALSE if any active element yields FALSE,
@@ -2325,7 +2364,7 @@ func (e *encoder) evalArrayAny(n *ir.ArrayAnyExpr, row SymTuple) (SymVal, error)
 }
 
 func (e *encoder) evalArrayCardinality(n *ir.ArrayCardinalityExpr) SymVal {
-	arr := e.getOrCreateArray(n.ArrayParam, n.ElemType, n.Nullable)
+	arr := e.getOrCreateArray(n.ArrayParam, n.ElemType, n.Nullable, n.BitWidth)
 	terms := make([]Term, len(arr.Elems))
 	for i, el := range arr.Elems {
 		terms[i] = Ite(Not(el.Del), One, Zero)
@@ -2390,6 +2429,7 @@ func makeNullCols(attrs []ir.Attr) []SymVal {
 	out := make([]SymVal, len(attrs))
 	for i, a := range attrs {
 		out[i] = nullValOfType(a.Type)
+		out[i].BitWidth, out[i].Unsigned = a.BitWidth, a.Unsigned
 	}
 	return out
 }

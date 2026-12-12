@@ -413,7 +413,7 @@ type ParameterInput struct {
 // parameter domain (including nullability, integer width, or collation).
 func InferParams(q ir.Query) map[string]*ParameterInput {
 	info := make(map[string]*ParameterInput)
-	record := func(name string, tp schema.DataType, bw, prec, scale int, coll string) {
+	record := func(name string, tp schema.DataType, bw, prec, scale int, coll string, unsigned bool) {
 		key := strings.ToLower(name)
 		pi, ok := info[key]
 		if !ok {
@@ -424,7 +424,7 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 			pi.Type = tp
 		}
 		if pi.BitWidth == 0 && bw > 0 {
-			pi.BitWidth = bw
+			pi.BitWidth, pi.Unsigned = bw, unsigned
 		}
 		if pi.Precision == 0 && prec > 0 {
 			pi.Precision = prec
@@ -441,20 +441,24 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 		pi.IsArray = pi.IsArray || array
 	}
 
-	exprMeta := func(e ir.Expr) (schema.DataType, int, int, int, string) {
+	exprMeta := func(e ir.Expr) (schema.DataType, int, int, int, string, bool) {
 		switch n := e.(type) {
 		case *ir.ColRef:
-			return n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation
+			return n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation, n.Unsigned
 		case *ir.ParamRef:
-			return n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation
+			return n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation, n.Unsigned
 		case *ir.CastExpr:
-			return n.TargetType, n.BitWidth, n.Precision, n.Scale, ""
+			return n.TargetType, n.BitWidth, n.Precision, n.Scale, "", n.Unsigned
 		default:
 			if e != nil {
-				return e.ExprType(), 0, 0, 0, ""
+				return e.ExprType(), 0, 0, 0, "", false
 			}
-			return schema.TypeUnknown, 0, 0, 0, ""
+			return schema.TypeUnknown, 0, 0, 0, "", false
 		}
+	}
+	infer := func(name string, e ir.Expr) {
+		tp, bw, pr, sc, co, unsigned := exprMeta(e)
+		record(name, tp, bw, pr, sc, co, unsigned)
 	}
 
 	var collectExpr func(ex ir.Expr)
@@ -466,21 +470,19 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 		}
 		switch n := ex.(type) {
 		case *ir.ParamRef:
-			record(n.Name, n.Type, n.BitWidth, n.Precision, n.Scale, n.Collation)
+			infer(n.Name, n)
 			recordUse(n.Name, n.Nullable, n.IsArray)
 		case *ir.CastExpr:
 			if p, ok := n.Arg.(*ir.ParamRef); ok {
-				record(p.Name, n.TargetType, n.BitWidth, n.Precision, n.Scale, "")
+				infer(p.Name, n)
 			}
 			collectExpr(n.Arg)
 		case *ir.BinaryExpr:
 			if p, ok := n.Left.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Right)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Right)
 			}
 			if p, ok := n.Right.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Left)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Left)
 			}
 			collectExpr(n.Left)
 			collectExpr(n.Right)
@@ -493,31 +495,25 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 			}
 			collectExpr(n.Else)
 		case *ir.CoalesceExpr:
-			var firstTp schema.DataType = schema.TypeUnknown
-			var bw, pr, sc int
-			var co string
+			var first ir.Expr
 			for _, a := range n.Args {
-				if _, isP := a.(*ir.ParamRef); !isP {
-					t, b, p2, s2, c2 := exprMeta(a)
-					if t != schema.TypeUnknown && firstTp == schema.TypeUnknown {
-						firstTp, bw, pr, sc, co = t, b, p2, s2, c2
-					}
+				if _, isP := a.(*ir.ParamRef); !isP && a.ExprType() != schema.TypeUnknown {
+					first = a
+					break
 				}
 			}
 			for _, a := range n.Args {
-				if p, ok := a.(*ir.ParamRef); ok && firstTp != schema.TypeUnknown {
-					record(p.Name, firstTp, bw, pr, sc, co)
+				if p, ok := a.(*ir.ParamRef); ok && first != nil {
+					infer(p.Name, first)
 				}
 				collectExpr(a)
 			}
 		case *ir.NullIfExpr:
 			if p, ok := n.Left.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Right)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Right)
 			}
 			if p, ok := n.Right.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Left)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Left)
 			}
 			collectExpr(n.Left)
 			collectExpr(n.Right)
@@ -525,8 +521,7 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 			collectExpr(n.Arg)
 		case *ir.WindowExpr:
 			if p, ok := n.Default.(*ir.ParamRef); ok {
-				tp, bw, pr, sc, co := exprMeta(n.Arg)
-				record(p.Name, tp, bw, pr, sc, co)
+				infer(p.Name, n.Arg)
 			}
 			collectExpr(n.Arg)
 			collectExpr(n.Default)
@@ -537,10 +532,9 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 				collectExpr(o.Expr)
 			}
 		case *ir.InListExpr:
-			ltp, lbw, lpr, lsc, lco := exprMeta(n.Expr)
 			for _, it := range n.List {
-				if p, ok := it.(*ir.ParamRef); ok && ltp != schema.TypeUnknown {
-					record(p.Name, ltp, lbw, lpr, lsc, lco)
+				if p, ok := it.(*ir.ParamRef); ok && n.Expr.ExprType() != schema.TypeUnknown {
+					infer(p.Name, n.Expr)
 				}
 				collectExpr(it)
 			}
@@ -560,11 +554,11 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 			if n.ElemType == schema.TypeUnknown && n.Elem != nil {
 				n.ElemType = n.Elem.ExprType()
 			}
-			record(n.ArrayParam, n.ElemType, 0, 0, 0, "")
+			record(n.ArrayParam, n.ElemType, n.BitWidth, 0, 0, "", false)
 			recordUse(n.ArrayParam, n.Nullable, true)
 			collectExpr(n.Elem)
 		case *ir.ArrayCardinalityExpr:
-			record(n.ArrayParam, n.ElemType, 0, 0, 0, "")
+			record(n.ArrayParam, n.ElemType, n.BitWidth, 0, 0, "", false)
 			recordUse(n.ArrayParam, n.Nullable, true)
 		case *ir.FuncExpr:
 			for _, a := range n.Args {
@@ -585,7 +579,7 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 					if prev := info[key]; prev != nil && prev.Type != schema.TypeUnknown && (prev.Type != p.Type || prev.BitWidth > 0 && p.BitWidth > 0 && prev.BitWidth != p.BitWidth) {
 						prev.incompatible = true
 					}
-					record(p.Name, p.Type, p.BitWidth, p.Precision, p.Scale, p.Collation)
+					infer(p.Name, p)
 					recordUse(p.Name, p.Nullable, true)
 				}
 				for _, el := range input.Elements {
@@ -637,11 +631,11 @@ func InferParams(q ir.Query) map[string]*ParameterInput {
 		case *ir.Limit:
 			collectQuery(n.Input)
 			if p, ok := n.CountExpr.(*ir.ParamRef); ok {
-				record(p.Name, schema.TypeInt, 64, 0, 0, "")
+				record(p.Name, schema.TypeInt, 64, 0, 0, "", false)
 				info[strings.ToLower(p.Name)].LimitOrOffset = true
 			}
 			if p, ok := n.OffsetExpr.(*ir.ParamRef); ok {
-				record(p.Name, schema.TypeInt, 64, 0, 0, "")
+				record(p.Name, schema.TypeInt, 64, 0, 0, "", false)
 				info[strings.ToLower(p.Name)].LimitOrOffset = true
 			}
 			collectExpr(n.CountExpr)
@@ -679,12 +673,12 @@ func applyParams(q ir.Query, info map[string]*ParameterInput) {
 			}
 		case *ir.ArrayAnyExpr:
 			if pi, ok := info[strings.ToLower(n.ArrayParam)]; ok {
-				n.ArrayParam, n.ElemType, n.Nullable = pi.Name, pi.Type, pi.Nullable
+				n.ArrayParam, n.ElemType, n.Nullable, n.BitWidth = pi.Name, pi.Type, pi.Nullable, pi.BitWidth
 			}
 			applyExpr(n.Elem)
 		case *ir.ArrayCardinalityExpr:
 			if pi, ok := info[strings.ToLower(n.ArrayParam)]; ok {
-				n.ArrayParam, n.ElemType, n.Nullable = pi.Name, pi.Type, pi.Nullable
+				n.ArrayParam, n.ElemType, n.Nullable, n.BitWidth = pi.Name, pi.Type, pi.Nullable, pi.BitWidth
 			}
 		case *ir.UnaryExpr:
 			applyExpr(n.Arg)

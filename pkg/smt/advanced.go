@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"strings"
 
+	"eql/pkg/dialect"
 	"eql/pkg/ir"
 	"eql/pkg/schema"
 )
@@ -108,8 +109,8 @@ func (e *encoder) evalProjectWithWindows(proj *ir.Project, in *SymRel) (*SymRel,
 
 // evalWindowExprAll computes one WindowExpr across all N rows in O(N^2) quantifier-free SMT.
 func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal, error) {
-	prevDel := e.activeRowDel
-	defer func() { e.activeRowDel = prevDel }()
+	previous := e.active
+	defer func() { e.active = previous }()
 	n := len(rows)
 	out := make([]SymVal, n)
 	if n == 0 {
@@ -119,7 +120,6 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 	// 1. Evaluate PARTITION BY keys per row.
 	partKeys := make([][]SymVal, n)
 	for i, r := range rows {
-		e.activeRowDel = r.Del
 		pks := make([]SymVal, len(w.PartitionBy))
 		for k, pe := range w.PartitionBy {
 			v, err := e.evalExpr(pe, r)
@@ -156,7 +156,6 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 	// 2. Evaluate ORDER BY keys per row & pairwise strict-precedence / equality matrices.
 	ordKeys := make([][]SymVal, n)
 	for i, r := range rows {
-		e.activeRowDel = r.Del
 		oks := make([]SymVal, len(w.OrderBy))
 		for k, okSpec := range w.OrderBy {
 			v, err := e.evalExpr(okSpec.Expr, r)
@@ -220,7 +219,6 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 	case ir.WinLag, ir.WinLead, ir.WinFirstValue, ir.WinLastValue:
 		values = make([]SymVal, n)
 		for j, r := range rows {
-			e.activeRowDel = r.Del
 			v, err := e.evalExpr(w.Arg, r)
 			if err != nil {
 				return nil, err
@@ -246,7 +244,7 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 			}
 			if w.Default != nil {
 				present := Or(found...)
-				e.activeRowDel = Or(r.Del, present)
+				r.Del = Or(r.Del, present)
 				fallback, err := e.evalExpr(w.Default, r)
 				if err != nil {
 					return nil, err
@@ -340,7 +338,6 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 		}
 
 		for i := 0; i < n; i++ {
-			e.activeRowDel = rows[i].Del
 			inFrame := make([]Term, n)
 			for j := 0; j < n; j++ {
 				inPart := And(Not(rows[j].Del), samePart[i][j])
@@ -497,31 +494,33 @@ func (e *encoder) evalLateralJoin(j *ir.Join, left *SymRel) (*SymRel, error) {
 	return &SymRel{Attrs: j.Attrs, Rows: rows}, nil
 }
 
-// applyNumericColumnBounds enforces exact SQL integer bit-width ranges (INT2/INT4/INT8)
-// and fixed-scale NUMERIC(p, s) grid constraints on base table columns when StrictNumeric or CheckOverflow is enabled.
-func (e *encoder) applyNumericColumnBounds(tblName string, rowIdx int, c schema.Column, del, isNull Term, col *SymVal) {
+// Apply the same SQL domains to columns, parameters and array elements.
+func (e *encoder) applyNumericBounds(del Term, col *SymVal) {
 	if !e.req.StrictNumeric && !e.req.CheckOverflow {
 		return
 	}
-	activeNonNull := And(Not(del), Not(isNull))
-	if c.Type == schema.TypeInt && c.BitWidth > 0 {
-		minT, maxT, ok := intBitWidthBounds(c.BitWidth)
+	activeNonNull := And(Not(del), Not(col.IsNull))
+	if col.Type == schema.TypeInt && col.BitWidth > 0 {
+		minT, maxT, ok := intBitWidthBounds(col.BitWidth, col.Unsigned)
 		if ok {
 			e.sc.Assert(Implies(activeNonNull, And(Gte(col.Val, minT), Lte(col.Val, maxT))))
 		}
 	}
-	if e.req.StrictNumeric && c.Type == schema.TypeFloat && c.Precision > 0 && c.Precision <= 100 && c.Scale >= 0 && c.Scale <= c.Precision {
+	if col.Type == schema.TypeFloat && col.Precision > 0 && col.Precision <= 1000 && col.Scale >= -1000 && col.Scale <= 1000 {
 		// Constrain NUMERIC(p, s) to exact base-10 multiples of 10^-s in [-(10^p - 1), 10^p - 1]
 		// using arbitrary-precision big.Int literals (handles NUMERIC(19,4), NUMERIC(36,18), etc.).
-		scaled := e.sc.DeclareConst(fmt.Sprintf("dec_%s_%d_%s", sanitizeSMT(tblName), rowIdx, sanitizeSMT(c.Name)), SortInt)
-		maxScaled := new(big.Int).Sub(Pow10BigInt(c.Precision), big.NewInt(1))
-		negMaxScaled := new(big.Int).Neg(maxScaled)
-		e.sc.Assert(Implies(activeNonNull, And(Gte(scaled, BigIntLit(negMaxScaled)), Lte(scaled, BigIntLit(maxScaled)))))
-		e.sc.Assert(Implies(Or(del, isNull), Eq(scaled, Zero)))
-		if c.Scale == 0 {
-			e.sc.Assert(Implies(activeNonNull, Eq(col.Val, ToReal(scaled))))
+		scaled := e.sc.DeclareConst("dec_"+col.Val.Raw, SortInt)
+		maxScaled := BigIntLit(new(big.Int).Sub(Pow10BigInt(col.Precision), big.NewInt(1)))
+		minScaled := Neg(maxScaled)
+		if col.Unsigned {
+			minScaled = Zero
+		}
+		e.sc.Assert(Implies(activeNonNull, And(Gte(scaled, minScaled), Lte(scaled, maxScaled))))
+		e.sc.Assert(Implies(Not(activeNonNull), Eq(scaled, Zero)))
+		if col.Scale < 0 {
+			e.sc.Assert(Implies(activeNonNull, Eq(col.Val, Mul(ToReal(scaled), Pow10RealTerm(-col.Scale)))))
 		} else {
-			e.sc.Assert(Implies(activeNonNull, Eq(Mul(col.Val, Pow10RealTerm(c.Scale)), ToReal(scaled))))
+			e.sc.Assert(Implies(activeNonNull, Eq(Mul(col.Val, Pow10RealTerm(col.Scale)), ToReal(scaled))))
 		}
 		col.HasFixedScale = true
 		col.ScaledInt = scaled
@@ -549,7 +548,7 @@ func (e *encoder) recordIntOverflow(res SymVal) {
 	if !e.req.CheckOverflow || res.Type != schema.TypeInt || res.BitWidth <= 0 || res.Val.Sort != SortInt {
 		return
 	}
-	minT, maxT, ok := intBitWidthBounds(res.BitWidth)
+	minT, maxT, ok := intBitWidthBounds(res.BitWidth, res.Unsigned)
 	if !ok {
 		return
 	}
@@ -641,15 +640,38 @@ func (e *encoder) applyRound(a SymVal, scale int) SymVal {
 
 // applyCast applies CastExpr including NUMERIC(p, s) rounding and INT bit-width overflow tracking.
 func (e *encoder) applyCast(c *ir.CastExpr, a SymVal) SymVal {
-	if c.TargetType == schema.TypeFloat && c.Precision > 0 && (e.req.StrictNumeric || c.Scale >= 0) {
+	if c.TargetType == schema.TypeFloat && c.Precision > 0 {
 		res := e.applyRound(a, c.Scale)
 		res.Precision = c.Precision
 		res.Scale = c.Scale
+		if res.ScaledInt.Raw != "" {
+			limit := BigIntLit(Pow10BigInt(c.Precision))
+			if e.req.Dialect == dialect.MySQL {
+				// MySQL SELECT clips DECIMAL casts to the representable range.
+				hi := Sub(limit, One)
+				lo := Neg(hi)
+				k := res.ScaledInt
+				res.ScaledInt = e.sc.Bind("clip", Ite(Lt(k, lo), lo, Ite(Gt(k, hi), hi, k)))
+				res.Val = RealDiv(ToReal(res.ScaledInt), Pow10RealTerm(c.Scale))
+			} else if e.req.CheckOverflow {
+				e.recordError(errOverflow, And(Not(res.IsNull), Gte(Abs(res.ScaledInt), limit)))
+			}
+		}
 		return res
+	}
+	if c.TargetType == schema.TypeInt && a.Val.Sort == SortReal {
+		a = e.applyRound(a, 0)
+		a = SymVal{IsNull: a.IsNull, Val: ToInt(a.Val), Type: schema.TypeInt}
 	}
 	res := e.coerceType(a, c.TargetType)
 	if c.BitWidth > 0 {
-		res.BitWidth = c.BitWidth
+		res.BitWidth, res.Unsigned = c.BitWidth, c.Unsigned
+		if e.req.Dialect == dialect.MySQL && c.BitWidth == 64 && res.Type == schema.TypeInt {
+			// SIGNED/UNSIGNED casts reinterpret the low 64 bits.
+			lo, _, _ := intBitWidthBounds(64, c.Unsigned)
+			v := Sub(res.Val, lo)
+			res.Val = Add(lo, Term{Raw: "(mod " + v.Raw + " 18446744073709551616)", Sort: SortInt})
+		}
 		e.recordIntOverflow(res)
 	}
 	return res
@@ -764,21 +786,19 @@ func (e *encoder) encodeExcludedModels() error {
 	return nil
 }
 
-func intBitWidthBounds(bw int) (minT, maxT Term, ok bool) {
-	switch bw {
-	case 8:
-		return IntLit(-128), IntLit(127), true
-	case 16:
-		return IntLit(-32768), IntLit(32767), true
-	case 24:
-		return IntLit(-8388608), IntLit(8388607), true
-	case 32:
-		return IntLit(-2147483648), IntLit(2147483647), true
-	case 64:
-		return Term{Raw: "(- 9223372036854775808)", Sort: SortInt}, IntLit(9223372036854775807), true
-	default:
+func intBitWidthBounds(bw int, unsigned bool) (minT, maxT Term, ok bool) {
+	if bw <= 0 || bw > 64 {
 		return Term{}, Term{}, false
 	}
+	minT = Zero
+	if !unsigned {
+		bw--
+	}
+	limit := new(big.Int).Lsh(big.NewInt(1), uint(bw))
+	if !unsigned {
+		minT = Neg(BigIntLit(limit))
+	}
+	return minT, BigIntLit(limit.Sub(limit, big.NewInt(1))), true
 }
 
 func containsWindowExpr(e ir.Expr) bool {

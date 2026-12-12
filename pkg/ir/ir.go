@@ -16,6 +16,7 @@ type Attr struct {
 	Type      schema.DataType // logical data type
 	Nullable  bool            // conservative nullability hint
 	BitWidth  int             // optional integer bit width (16/32/64)
+	Unsigned  bool
 	Precision int             // optional DECIMAL/NUMERIC precision
 	Scale     int             // optional DECIMAL/NUMERIC scale
 	Collation string          // optional SQL collation (e.g. utf8mb4_bin, C)
@@ -274,6 +275,7 @@ type ColRef struct {
 	Name       string
 	Type       schema.DataType
 	BitWidth   int    // optional integer bit width (e.g. 16/32/64)
+	Unsigned   bool
 	Precision  int    // optional DECIMAL/NUMERIC precision
 	Scale      int    // optional DECIMAL/NUMERIC scale
 	Collation  string // optional SQL collation
@@ -291,6 +293,7 @@ type ParamRef struct {
 	Nullable  bool            // true unless known NOT NULL (e.g. sqlc.arg)
 	IsArray   bool            // true for array parameters ($1::T[] / sqlc.slice)
 	BitWidth  int
+	Unsigned  bool
 	Precision int
 	Scale     int
 	Collation string
@@ -305,6 +308,7 @@ type ArrayAnyExpr struct {
 	Elem       Expr
 	ArrayParam string
 	ElemType   schema.DataType
+	BitWidth   int
 	Op         BinaryOp // BinEq, BinNeq, BinLt, BinLte, BinGt, BinGte
 	All        bool     // false = ANY/SOME, true = ALL
 	Nullable   bool     // whether the array parameter itself may be NULL
@@ -317,6 +321,7 @@ func (a *ArrayAnyExpr) ExprType() schema.DataType { return schema.TypeBool }
 type ArrayCardinalityExpr struct {
 	ArrayParam  string
 	ElemType    schema.DataType
+	BitWidth    int
 	NullOnEmpty bool // true for array_length('{}', 1) -> NULL; false for cardinality('{}') -> 0
 	Nullable    bool // whether the array parameter itself may be NULL
 }
@@ -448,6 +453,7 @@ type CastExpr struct {
 	Arg        Expr
 	TargetType schema.DataType
 	BitWidth   int
+	Unsigned   bool
 	Precision  int
 	Scale      int
 }
@@ -822,7 +828,7 @@ func writeExpr(b *strings.Builder, e Expr) {
 	case *CastExpr:
 		fmt.Fprintf(b, "CAST(")
 		writeExpr(b, n.Arg)
-		fmt.Fprintf(b, ",%s:%d:%d:%d)", n.TargetType, n.BitWidth, n.Precision, n.Scale)
+		fmt.Fprintf(b, ",%s:%d:%v:%d:%d)", n.TargetType, n.BitWidth, n.Unsigned, n.Precision, n.Scale)
 	case *RoundExpr:
 		fmt.Fprintf(b, "ROUND(")
 		writeExpr(b, n.Arg)

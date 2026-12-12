@@ -66,6 +66,7 @@ func (sc *Scope) LookupTable(name string) ([]ir.Attr, bool) {
 			Type:      c.Type,
 			Nullable:  c.Nullable,
 			BitWidth:  c.BitWidth,
+			Unsigned:  c.Unsigned,
 			Precision: c.Precision,
 			Scale:     c.Scale,
 			Collation: c.Collation,
@@ -86,7 +87,7 @@ func projectAttrs(items []ir.ProjectItem, input []ir.Attr) []ir.Attr {
 				a = input[x.Index]
 			}
 		case *ir.CastExpr:
-			a.BitWidth, a.Precision, a.Scale = x.BitWidth, x.Precision, x.Scale
+			a.BitWidth, a.Precision, a.Scale, a.Unsigned = x.BitWidth, x.Precision, x.Scale, x.Unsigned
 			a.Nullable = expressionNullable(x.Arg, input)
 		default:
 			a.Nullable = expressionNullable(item.Expr, input)
@@ -205,7 +206,7 @@ func hasQualifier(attrs []ir.Attr, name string) bool {
 func attrRef(i int, a ir.Attr) *ir.ColRef {
 	return &ir.ColRef{
 		Index: i, Table: a.Table, Name: a.Name, Type: a.Type,
-		BitWidth: a.BitWidth, Precision: a.Precision, Scale: a.Scale, Collation: a.Collation,
+		BitWidth: a.BitWidth, Unsigned: a.Unsigned, Precision: a.Precision, Scale: a.Scale, Collation: a.Collation,
 	}
 }
 

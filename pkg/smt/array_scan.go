@@ -12,7 +12,7 @@ func (e *encoder) evalArrayScan(scan *ir.ArrayScan) (*SymRel, error) {
 		if p := input.Param; p != nil {
 			// Share slots with ANY/ALL, cardinality and every scan of this
 			// parameter in either query. Active slots always form a prefix.
-			inputs[j] = e.getOrCreateArray(p.Name, p.Type, p.Nullable).Elems
+			inputs[j] = e.getOrCreateArray(p.Name, p.Type, p.Nullable, p.BitWidth).Elems
 			for _, slot := range inputs[j] {
 				col := slot.Cols[0]
 				e.applyTemporalColumnBounds(schema.Column{Type: p.Type}, slot.Del, col.IsNull, col.Val)

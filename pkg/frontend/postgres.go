@@ -1122,9 +1122,7 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			if baseVal != nil {
 				cond = &ir.BinaryExpr{Op: ir.BinEq, Left: baseVal, Right: cond, Type: schema.TypeBool}
 			}
-			if resType == schema.TypeUnknown && res.ExprType() != schema.TypeUnknown {
-				resType = res.ExprType()
-			}
+			resType = commonResultType(resType, res.ExprType())
 			whens = append(whens, ir.CaseWhen{Cond: cond, Result: res})
 		}
 		var elseExpr ir.Expr
@@ -1133,9 +1131,7 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			if elseExpr == nil {
 				return nil
 			}
-			if resType == schema.TypeUnknown {
-				resType = elseExpr.ExprType()
-			}
+			resType = commonResultType(resType, elseExpr.ExprType())
 		}
 		if resType == schema.TypeUnknown {
 			resType = schema.TypeInt
@@ -1151,9 +1147,7 @@ func (l *pgLowerer) lowerExpr(n *pg_query.Node, sc *Scope, allowAgg bool) ir.Exp
 			if ex == nil {
 				return nil
 			}
-			if tp == schema.TypeUnknown && ex.ExprType() != schema.TypeUnknown {
-				tp = ex.ExprType()
-			}
+			tp = commonResultType(tp, ex.ExprType())
 			args = append(args, ex)
 		}
 		if tp == schema.TypeUnknown {
@@ -1394,6 +1388,7 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 				Elem:       lhs,
 				ArrayParam: p.Name,
 				ElemType:   elemType,
+				BitWidth:   p.BitWidth,
 				Op:         binOp,
 				All:        isAll,
 				Nullable:   p.Nullable,
@@ -1633,7 +1628,7 @@ func (l *pgLowerer) lowerPGAExpr(ae *pg_query.A_Expr, sc *Scope, allowAgg bool) 
 			}
 			return &ir.BinaryExpr{Op: ir.BinDiv, Left: left, Right: right, Type: tp}
 		case "%":
-			return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: schema.TypeInt}
+			return &ir.BinaryExpr{Op: ir.BinMod, Left: left, Right: right, Type: promoteNumType(left.ExprType(), right.ExprType())}
 		default:
 			l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, opName,
 				fmt.Sprintf("unsupported PostgreSQL binary operator %q", opName), "")
@@ -1809,7 +1804,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 		if a == nil || b == nil {
 			return nil
 		}
-		return &ir.BinaryExpr{Op: ir.BinMod, Left: a, Right: b, Type: schema.TypeInt}
+		return &ir.BinaryExpr{Op: ir.BinMod, Left: a, Right: b, Type: promoteNumType(a.ExprType(), b.ExprType())}
 
 	case "NULLIF":
 		if len(fc.GetArgs()) != 2 {
@@ -1835,6 +1830,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 			return &ir.ArrayCardinalityExpr{
 				ArrayParam:  p.Name,
 				ElemType:    p.Type,
+				BitWidth:    p.BitWidth,
 				NullOnEmpty: false,
 				Nullable:    p.Nullable,
 			}
@@ -1864,6 +1860,7 @@ func (l *pgLowerer) lowerPGFuncCall(fc *pg_query.FuncCall, sc *Scope, allowAgg b
 			return &ir.ArrayCardinalityExpr{
 				ArrayParam:  p.Name,
 				ElemType:    p.Type,
+				BitWidth:    p.BitWidth,
 				NullOnEmpty: true,
 				Nullable:    p.Nullable,
 			}

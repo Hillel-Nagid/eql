@@ -13,7 +13,7 @@ import (
 var batchLiteral = regexp.MustCompile(`(?i)^(?:NULL|TRUE|FALSE|[-+]?[0-9]+(?:\.[0-9]+)?|'(?:[^'\\]|'')*')$`)
 
 func (p *batchPlan) prepareConsumption() *Result {
-	if p.ItemMode == BatchModeAllRows && (p.itemOrdered && p.batchOrdered || p.StrictOrderBy && (p.itemOrdered || p.batchOrdered)) {
+	if p.ItemMode == BatchModeAllRows && (p.itemOrdered || p.StrictOrderBy && p.batchOrdered) {
 		p.Ordered = true
 	}
 	if p.Ordered && (!p.itemOrdered || !p.batchOrdered) {
@@ -123,11 +123,35 @@ func (p *batchPlan) observations(stream string) (string, string) {
 	return p.parents + left, p.parents + right
 }
 
-func (p *batchPlan) run(ctx context.Context) Result {
+func (p *batchPlan) run(ctx context.Context) (res Result) {
 	stream := p.batchStream()
 	main := p.check
 	main.Q1, main.Q2 = p.observations(stream)
-	dup := p.check
+	// The synthetic row-number predicates are not SQL LIMITs. Account for
+	// them explicitly so a run confined to one chunk, or at most K children,
+	// isn't mistaken for coverage across the boundary.
+	recommended := max(p.TopK, p.ChunkSize) + 1
+	if p.ItemMode == BatchModeFirstRow || p.Grouping != "group_by" || p.Ordered {
+		recommended = max(recommended, 2)
+	}
+	if main.AutoBound {
+		main.MaxBound = max(main.MaxBound, min(recommended, DefaultAutoBoundCap))
+	}
+	defer func() {
+		res.RequestedBound = p.MaxBound
+		res.RecommendedMinBound = max(res.RecommendedMinBound, recommended)
+		if main.MaxBound > p.MaxBound {
+			res.AutoBumpedBound = true
+		}
+		if res.Verdict == VerdictEquivalentBounded && res.VerifiedBound < recommended {
+			res.Caveats = append(res.Caveats, frontend.Issue{
+				Code: frontend.CodeSmallScopeThreshold, Severity: frontend.SeverityCaveat,
+				Category: frontend.CategoryLimitation, Query: "batch", Feature: "BATCH_BOUND",
+				Message: fmt.Sprintf("checking batch order, top-k or chunk boundaries may require at least %d rows", recommended),
+			})
+		}
+	}()
+	dup := main
 	dup.MaxBound = max(2, main.MaxBound)
 	if main.AutoBound {
 		pair := frontend.AnalyzePair(main.Dialect, main.Q1, main.Q2, main.Schema, frontend.AnalyzeOptions{MaxBound: main.MaxBound})

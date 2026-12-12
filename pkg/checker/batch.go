@@ -3,6 +3,8 @@ package checker
 import (
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -81,11 +83,17 @@ const virtualParentKeyCol = "_k"
 
 func resolveSchema(d dialect.Dialect, s *schema.Schema, ddl string) (*schema.Schema, []frontend.Issue) {
 	if s != nil {
-		if err := s.Normalize(); err != nil {
+		// Normalize updates column nullability and appends constraints. Keep
+		// callers' shared schema snapshots read-only.
+		cp := &schema.Schema{Tables: slices.Clone(s.Tables), Constraints: slices.Clone(s.Constraints)}
+		for i := range cp.Tables {
+			cp.Tables[i].Columns = slices.Clone(cp.Tables[i].Columns)
+		}
+		if err := cp.Normalize(); err != nil {
 			return nil, []frontend.Issue{{Code: frontend.CodeSyntaxError, Severity: frontend.SeverityBlocking,
 				Category: frontend.CategorySchema, Query: "schema", Message: err.Error()}}
 		}
-		return s, nil
+		return cp, nil
 	}
 	if strings.TrimSpace(ddl) == "" {
 		return nil, []frontend.Issue{{
@@ -151,6 +159,9 @@ func CheckBatch(ctx context.Context, req BatchRequest) (res Result) {
 func (req *BatchRequest) defaults() error {
 	if req.ChunkSize < 0 || req.TopK < 0 {
 		return fmt.Errorf("chunk_size and top_k must be positive when enabled")
+	}
+	if max(req.TopK, req.ChunkSize) == math.MaxInt {
+		return fmt.Errorf("chunk_size or top_k is too large to bound")
 	}
 	switch req.ItemMode {
 	case "", BatchModeAllRows:

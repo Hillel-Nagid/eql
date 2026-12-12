@@ -112,13 +112,25 @@ func (p *batchPlan) prepare() *Result {
 	if err != nil {
 		return p.problem("q_per_item", err)
 	}
+	// A WITH clause introduces a fresh scope. Nest it one level below
+	// LATERAL so the outer parent remains visible to its CTE definitions.
+	itemTokens, err := batchTokens(p.Dialect, p.item)
+	if err != nil {
+		return p.problem("q_per_item", err)
+	}
+	wrappedItem := len(itemTokens) > 0 && strings.EqualFold(itemTokens[0].text, "WITH")
+	if wrappedItem {
+		p.item = "SELECT * FROM (" + p.item + ") AS _eql_item_cte"
+	}
 	p.batch, err = bindBatchSQL(p.Dialect, p.QBatch, filters, true)
 	if err != nil {
 		return p.problem("q_batch", err)
 	}
 	source := virtualParentsTable
 	if p.ParentQuery != "" {
-		sql, err := bindBatchSQL(p.Dialect, p.ParentQuery, nil, false)
+		// The parent fetch is a separate call. Its positional arguments are
+		// independent of the child query's; named arguments are shared.
+		sql, err := bindBatchScope(p.Dialect, p.ParentQuery, nil, false, "_eql_parent_pos")
 		if err != nil {
 			return p.problem("parent_query", err)
 		}
@@ -135,6 +147,11 @@ func (p *batchPlan) prepare() *Result {
 	parents, problem := p.analyze("parent_query", p.parents+"SELECT * FROM _eql_keys")
 	if problem != nil {
 		return problem
+	}
+	for i, field := range fields {
+		if field.Type != "" && schema.NormalizeSQLType(field.Type) != parents.IR.OutputAttrs()[i].Type {
+			return p.problem("parent_query", fmt.Errorf("parent column %s does not have the declared type %s", field.Column, field.Type))
+		}
 	}
 	batch, problem := p.analyze("q_batch", p.parents+p.batchSQL())
 	if problem != nil {
@@ -165,7 +182,7 @@ func (p *batchPlan) prepare() *Result {
 	if p.ItemMode == BatchModeScalarValue && len(p.values) != 1 {
 		return p.problem("q_batch", fmt.Errorf("scalar_value expects exactly one value besides the batch keys"))
 	}
-	p.batchOrdered = operandHasOrder(batch.IR)
+	p.batchOrdered = ir.HasTopLevelOrder(batchOperand(batch.IR))
 	item, problem := p.analyze("q_per_item", p.parents+"SELECT _eql_i.* FROM _eql_keys AS _eql_p JOIN LATERAL ("+p.item+") AS _eql_i ON TRUE")
 	if problem != nil {
 		return problem
@@ -173,7 +190,14 @@ func (p *batchPlan) prepare() *Result {
 	if p.ItemMode != BatchModeExistsBool && len(item.IR.OutputAttrs()) != len(p.values) {
 		return p.problem("q_per_item", fmt.Errorf("q_per_item projects %d columns but q_batch has %d non-key outputs", len(item.IR.OutputAttrs()), len(p.values)))
 	}
-	p.itemOrdered = operandHasOrder(item.IR)
+	inner := batchOperand(item.IR)
+	if wrappedItem {
+		inner = batchOperand(inner)
+	}
+	p.itemOrdered = ir.HasTopLevelOrder(inner)
+	if p.ItemMode == BatchModeFirstRow && ir.HasTopLevelLimit(inner) && !p.itemOrdered {
+		return p.problem("q_per_item", fmt.Errorf("first_row with LIMIT requires ORDER BY"))
+	}
 	if problem := p.prepareConsumption(); problem != nil {
 		return problem
 	}
@@ -183,23 +207,24 @@ func (p *batchPlan) prepare() *Result {
 	return nil
 }
 
-func operandHasOrder(q ir.Query) bool {
+func batchOperand(q ir.Query) ir.Query {
 	// Inspect only the wrapped operand, not any ORDER BY in the parent query,
 	// a nested subquery or a window.
-	with, ok := q.(*ir.With)
-	if !ok {
-		return false
+	if with, ok := q.(*ir.With); ok {
+		q = with.Main
 	}
-	proj, ok := with.Main.(*ir.Project)
+	proj, ok := q.(*ir.Project)
 	if !ok {
-		return false
+		return nil
 	}
 	q = proj.Input
 	if join, ok := q.(*ir.Join); ok {
 		q = join.Right
 	}
-	sub, ok := q.(*ir.Rename)
-	return ok && ir.HasTopLevelOrder(sub.Input)
+	if sub, ok := q.(*ir.Rename); ok {
+		return sub.Input
+	}
+	return nil
 }
 
 func (p *batchPlan) batchSQL() string {
@@ -240,7 +265,9 @@ func (p *batchPlan) virtualParents(fields []BatchParentAttribute) error {
 		if nullable {
 			kind = schema.ConstraintUnique
 		}
-		aug.Constraints = append(aug.Constraints, schema.Constraint{Kind: kind, Table: table.Name, Columns: keys})
+		// The application groups NULL keys together, so a unique parent-key
+		// contract must use the same equality as the lookup.
+		aug.Constraints = append(aug.Constraints, schema.Constraint{Kind: kind, Table: table.Name, Columns: keys, NullsNotDistinct: nullable})
 	}
 	probe := frontend.AnalyzeSingle(p.Dialect, "q_batch", "WITH _eql_keys AS (SELECT * FROM "+table.Name+") "+p.batchSQL(), aug)
 	if probe.IR != nil {

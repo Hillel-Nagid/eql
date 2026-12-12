@@ -60,6 +60,8 @@ func TestBatchParentQueryAttributes(t *testing.T) {
 	r.QPerItem += " AND score > $2"
 	r.QBatch += " AND score > 5"
 	checkBatchVerdict(t, r, VerdictEquivalentBounded)
+	r.QPerItem = "WITH filtered AS (" + r.QPerItem + ") SELECT id FROM filtered"
+	checkBatchVerdict(t, r, VerdictEquivalentBounded)
 	r.ParentQuery = "SELECT id, min_score FROM users"
 	checkBatchVerdict(t, r, VerdictNotEquivalent)
 	r.ParentQuery = ""
@@ -71,6 +73,7 @@ func TestBatchParentQueryAttributes(t *testing.T) {
 func TestBatchOrderedCollections(t *testing.T) {
 	r := batchExample()
 	r.QPerItem += " ORDER BY score DESC, id"
+	checkBatchVerdict(t, r, VerdictInvalidQuery)
 	r.QBatch += " ORDER BY owner_id, score DESC, id"
 	checkBatchVerdict(t, r, VerdictEquivalentBounded)
 	r.QBatch = strings.Replace(r.QBatch, "score DESC", "score ASC", 1)
@@ -81,6 +84,40 @@ func TestBatchOrderedCollections(t *testing.T) {
 	checkBatchVerdict(t, r, VerdictEquivalentBounded)
 	r.QBatch += " LIMIT 1"
 	checkBatchVerdict(t, r, VerdictNotEquivalent)
+}
+
+func TestBatchChunkBoundaryCoverage(t *testing.T) {
+	r := batchExample()
+	r.ChunkSize, r.MaxBound = 1, 1
+	repeated := false
+	r.ParentUnique = &repeated
+	got := checkBatchVerdict(t, r, VerdictEquivalentBounded)
+	if got.RecommendedMinBound != 2 || len(got.Caveats) == 0 {
+		t.Fatalf("expected a chunk boundary caveat: %+v", got)
+	}
+	r.AutoBound = true
+	got = checkBatchVerdict(t, r, VerdictNotEquivalent)
+	if got.RequestedBound != 1 || !got.AutoBumpedBound || got.EffectiveBound != 2 {
+		t.Fatalf("incorrect auto-bound reporting: %+v", got)
+	}
+}
+
+func TestBatchParentPositionIsIndependent(t *testing.T) {
+	r := batchExample()
+	r.ParentQuery = "SELECT owner_id FROM child WHERE score > $2"
+	r.QPerItem += " AND score > $2"
+	r.QBatch += " AND score > $2"
+	checkBatchVerdict(t, r, VerdictEquivalentBounded)
+	r.ParentQuery = "SELECT id FROM child WHERE score = $2"
+	r.ParentKeyColumn = "id"
+	r.BatchKeyColumn = "id"
+	r.QPerItem = "SELECT score FROM child WHERE id = $1 AND score = $2"
+	r.QBatch = "SELECT id, score FROM child WHERE id IN ($1)"
+	checkBatchVerdict(t, r, VerdictNotEquivalent)
+	r.QPerItem = "SELECT score FROM child WHERE id = @uid AND score = :score"
+	r.ParentParam = "uid"
+	r.ParentQuery = "SELECT id FROM child WHERE score = :score"
+	checkBatchVerdict(t, r, VerdictEquivalentBounded)
 }
 
 func TestBatchFirstRowAndMaps(t *testing.T) {
@@ -100,6 +137,8 @@ func TestBatchFirstRowAndMaps(t *testing.T) {
 		FROM child WHERE owner_id IN ($1)
 	) r WHERE rn = 1`
 	checkBatchVerdict(t, r, VerdictEquivalentBounded)
+	r.QPerItem = "SELECT id FROM child WHERE owner_id = $1 LIMIT 1"
+	checkBatchVerdict(t, r, VerdictInvalidQuery)
 }
 
 func TestBatchMissingAndNull(t *testing.T) {

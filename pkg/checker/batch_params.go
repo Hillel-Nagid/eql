@@ -100,12 +100,12 @@ func batchTokens(d dialect.Dialect, sql string) ([]batchToken, error) {
 			i++
 		case strings.HasPrefix(sql[i:], "::"):
 			i += 2
-		case c == ':' && i+1 < len(sql) && isSQLIdentOrDigit(sql[i+1]):
+		case (c == ':' || d == dialect.Postgres && c == '@') && i+1 < len(sql) && isSQLIdentOrDigit(sql[i+1]):
 			i++
 			for i < len(sql) && isSQLIdentOrDigit(sql[i]) {
 				i++
 			}
-			param = strings.ToLower(sql[start:i])
+			param = ":" + strings.ToLower(sql[start+1:i])
 		case isSQLIdentOrDigit(c) || c >= 128:
 			if m := batchMacro.FindStringSubmatch(sql[i:]); m != nil {
 				param = ":" + strings.ToLower(m[2]+m[3]+m[4])
@@ -155,10 +155,11 @@ func batchFilter(tokens []batchToken, i int) (int, int, error) {
 			j := i + 1
 			if tokens[j].text == "::" {
 				j++
+				first := j
 				for j < len(tokens) && (batchIdent.MatchString(tokens[j].text) || tokens[j].text == "." || strings.HasPrefix(tokens[j].text, `"`)) {
 					j++
 				}
-				if j+1 >= len(tokens) || tokens[j].text != "[" || tokens[j+1].text != "]" {
+				if j == first || j+1 >= len(tokens) || tokens[j].text != "[" || tokens[j+1].text != "]" {
 					return 0, 0, fmt.Errorf("expected an array cast in ANY(%s)", tokens[i].text)
 				}
 				j += 2
@@ -172,6 +173,10 @@ func batchFilter(tokens []batchToken, i int) (int, int, error) {
 }
 
 func bindBatchSQL(d dialect.Dialect, sql string, bindings map[string]string, filters bool) (string, error) {
+	return bindBatchScope(d, sql, bindings, filters, "_eql_pos")
+}
+
+func bindBatchScope(d dialect.Dialect, sql string, bindings map[string]string, filters bool, prefix string) (string, error) {
 	tokens, err := batchTokens(d, sql)
 	if err != nil {
 		return "", err
@@ -208,7 +213,11 @@ func bindBatchSQL(d dialect.Dialect, sql string, bindings map[string]string, fil
 			// Keep shared non-parent arguments stable if a generated query uses
 			// the same fragment more than once (e.g. chunk expansion).
 			otherPos++
-			replacement = fmt.Sprintf(":_eql_pos%d", otherPos)
+			replacement = fmt.Sprintf(":%s%d", prefix, otherPos)
+		} else if strings.HasPrefix(tok.text, "@") {
+			replacement = "sqlc.arg(" + tok.param[1:] + ")"
+		} else if d == dialect.Postgres && strings.HasPrefix(tok.param, "$") && prefix != "_eql_pos" {
+			replacement = ":" + prefix + tok.param[1:]
 		} else {
 			continue
 		}

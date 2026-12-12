@@ -26,6 +26,7 @@ type mysqlLowerer struct {
 	paramMeta    map[int]ParamMeta
 	paramSeq     int
 	params       []*ir.ParamRef
+	jsonTables   map[string][]jsonTableColumn
 }
 
 func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
@@ -44,6 +45,15 @@ func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 
 	p := parser.New()
 	stmts, _, err := p.Parse(rewritten, "", "")
+	if err != nil && strings.Contains(strings.ToLower(rewritten), "json_table") {
+		var rewriteErr error
+		rewritten, l.jsonTables, rewriteErr = rewriteJSONTables(rewritten)
+		if rewriteErr != nil {
+			l.addBlocking(CodeSetReturningFunc, CategoryUnsupported, "JSON_TABLE", rewriteErr.Error(), "")
+			return l.finish(nil)
+		}
+		stmts, _, err = p.Parse(rewritten, "", "")
+	}
 	if err != nil {
 		l.addBlocking(CodeSyntaxError, CategorySyntax, "mysql_syntax",
 			fmt.Sprintf("MySQL syntax error: %s", err.Error()),
@@ -77,6 +87,10 @@ func analyzeMySQL(queryID, sql string, s *schema.Schema) *SingleAnalysis {
 		return l.finish(nil)
 	}
 
+	if len(l.jsonTables) > 0 {
+		l.addBlocking(CodeSetReturningFunc, CategoryUnsupported, "JSON_TABLE", "JSON_TABLE is supported only as an aliased FROM source", "")
+		return l.finish(nil)
+	}
 	if q != nil {
 		l.profile.OutputColumns = len(q.OutputAttrs())
 		l.profile.HasOrderBy = ir.HasTopLevelOrder(q)
@@ -685,6 +699,13 @@ func (l *mysqlLowerer) lowerResultSetNode(n ast.ResultSetNode, sc *Scope) ir.Que
 			}
 			return &ir.Scan{Table: tblName, Alias: alias, Attrs: attrs}
 		case *ast.SelectStmt, *ast.SetOprStmt:
+			if sel, ok := src.(*ast.SelectStmt); ok && len(l.jsonTables) > 0 && sel.Fields != nil && len(sel.Fields.Fields) == 1 {
+				field := sel.Fields.Fields[0]
+				if cols, ok := l.jsonTables[field.AsName.L]; ok {
+					delete(l.jsonTables, field.AsName.L)
+					return l.lowerJSONTable(alias, field.Expr, cols)
+				}
+			}
 			l.profile.HasSubqueries = true
 			sub := l.lowerSubquery(&ast.SubqueryExpr{Query: src}, sc)
 			if sub == nil {

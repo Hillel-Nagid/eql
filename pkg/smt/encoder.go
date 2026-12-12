@@ -68,6 +68,8 @@ type VerifyRequest struct {
 	Q1               ir.Query
 	Q2               ir.Query
 	Bound            int
+	TableBounds      map[string]int // case-insensitive per-table caps, including zero
+	MaxEncodingCost  int64          // zero uses DefaultMaxEncodingCost
 	UseListSemantics bool
 	StrictNumeric    bool
 	CheckOverflow    bool
@@ -82,6 +84,7 @@ type VerifyOutcome struct {
 	Counterexample *Counterexample
 	Elapsed        time.Duration
 	ErrMsg         string
+	EncodingCost   int64
 }
 
 // Engine executes VeriEQL bounded equivalence verification using Z3.
@@ -95,13 +98,31 @@ func NewEngine(z3Binary string) *Engine {
 
 // VerifyAtBound encodes (Q1, Q2, Schema, ICs) at cardinality bound 0..N and invokes Z3.
 func (eng *Engine) VerifyAtBound(ctx context.Context, req VerifyRequest) VerifyOutcome {
+	plan, err := planEncoding(req)
+	if err != nil {
+		return VerifyOutcome{Bound: req.Bound, Status: StatusError, ErrMsg: err.Error()}
+	}
+	return eng.solvePlan(ctx, plan)
+}
+
+func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutcome {
+	req := plan.req
+	budget := req.MaxEncodingCost
+	if budget == 0 {
+		budget = DefaultMaxEncodingCost
+	}
+	if plan.cost > budget || plan.cost == math.MaxInt64 {
+		return VerifyOutcome{Bound: req.Bound, Status: StatusUnknown, EncodingCost: plan.cost,
+			ErrMsg: fmt.Sprintf("estimated encoding cost %d exceeds budget %d; reduce the bound or set table bounds", plan.cost, budget)}
+	}
 	enc := newEncoder(req)
 	r1, r2, err := enc.encodeAll()
 	if err != nil {
 		return VerifyOutcome{
-			Bound:  req.Bound,
-			Status: StatusError,
-			ErrMsg: err.Error(),
+			Bound:        req.Bound,
+			Status:       StatusError,
+			ErrMsg:       err.Error(),
+			EncodingCost: plan.cost,
 		}
 	}
 
@@ -160,10 +181,11 @@ func (eng *Engine) VerifyAtBound(ctx context.Context, req VerifyRequest) VerifyO
 	res := eng.Solver.Solve(ctx, scriptStr, req.Timeout)
 
 	out := VerifyOutcome{
-		Bound:   req.Bound,
-		Status:  res.Status,
-		Elapsed: res.Elapsed,
-		ErrMsg:  res.ErrMsg,
+		Bound:        req.Bound,
+		Status:       res.Status,
+		Elapsed:      res.Elapsed,
+		ErrMsg:       res.ErrMsg,
+		EncodingCost: plan.cost,
 	}
 	if res.Status == StatusSat {
 		out.Counterexample = enc.decodeCounterexample(res.Values, r1, r2)
@@ -477,6 +499,12 @@ func (e *encoder) collectNeededTables() []string {
 			if _, ok := e.req.Schema.TableByName(n.Table); ok {
 				seen[strings.ToLower(n.Table)] = true
 			}
+		case *ir.Values:
+			for _, row := range n.Rows {
+				for _, ex := range row {
+					walkExpr(ex)
+				}
+			}
 		case *ir.Filter:
 			walk(n.Input)
 			walkExpr(n.Pred)
@@ -560,8 +588,8 @@ func (e *encoder) createBaseTable(tbl *schema.Table) {
 		}
 	}
 
-	rows := make([]SymTuple, e.req.Bound)
-	for i := 0; i < e.req.Bound; i++ {
+	rows := make([]SymTuple, e.req.tableBound(tbl.Name))
+	for i := range rows {
 		del := e.sc.DeclareConst(fmt.Sprintf("del_%s_%d", sanitizeSMT(tbl.Name), i), SortBool)
 		cols := make([]SymVal, len(tbl.Columns))
 		for j, c := range tbl.Columns {

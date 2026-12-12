@@ -525,7 +525,12 @@ func unifyParamTypes(q1, q2 ir.Query) {
 		case *ir.RoundExpr:
 			collectExpr(n.Arg)
 		case *ir.WindowExpr:
+			if p, ok := n.Default.(*ir.ParamRef); ok {
+				tp, bw, pr, sc, co := exprMeta(n.Arg)
+				record(p.Name, tp, bw, pr, sc, co)
+			}
 			collectExpr(n.Arg)
+			collectExpr(n.Default)
 			for _, p := range n.PartitionBy {
 				collectExpr(p)
 			}
@@ -695,6 +700,7 @@ func unifyParamTypes(q1, q2 ir.Query) {
 			applyExpr(n.Arg)
 		case *ir.WindowExpr:
 			applyExpr(n.Arg)
+			applyExpr(n.Default)
 			for _, p := range n.PartitionBy {
 				applyExpr(p)
 			}

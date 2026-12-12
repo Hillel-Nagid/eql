@@ -15,6 +15,7 @@ type Scope struct {
 	Outer  *Scope
 	CTEs   map[string][]ir.Attr // lowercased CTE name -> output attrs
 	Attrs  []ir.Attr            // visible columns in current FROM clause
+	inWindow bool               // reject nested calls within the same SELECT block
 }
 
 func NewRootScope(s *schema.Schema) *Scope {
@@ -250,7 +251,7 @@ func ContainsAgg(e ir.Expr) bool {
 	case *ir.RoundExpr:
 		return ContainsAgg(n.Arg)
 	case *ir.WindowExpr:
-		if ContainsAgg(n.Arg) {
+		if ContainsAgg(n.Arg) || ContainsAgg(n.Default) {
 			return true
 		}
 		for _, p := range n.PartitionBy {
@@ -346,6 +347,9 @@ func ValidateGroupByExpr(e ir.Expr, groupBy []ir.Expr) (badCol string, ok bool) 
 		return ValidateGroupByExpr(n.Arg, groupBy)
 	case *ir.WindowExpr:
 		if bad, ok := ValidateGroupByExpr(n.Arg, groupBy); !ok {
+			return bad, false
+		}
+		if bad, ok := ValidateGroupByExpr(n.Default, groupBy); !ok {
 			return bad, false
 		}
 		for _, p := range n.PartitionBy {

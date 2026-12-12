@@ -153,12 +153,18 @@ const (
 	WinAvg       WindowFunc = "AVG"
 	WinMin       WindowFunc = "MIN"
 	WinMax       WindowFunc = "MAX"
+	WinLag       WindowFunc = "LAG"
+	WinLead      WindowFunc = "LEAD"
+	WinFirstValue WindowFunc = "FIRST_VALUE"
+	WinLastValue  WindowFunc = "LAST_VALUE"
 )
 
 // WindowExpr represents a window function invocation inside Project items (evaluated over input rows).
 type WindowExpr struct {
 	Func        WindowFunc
 	Arg         Expr        // nil for ROW_NUMBER/RANK/DENSE_RANK/COUNT(*)
+	Offset      int64       // LAG/LEAD, including explicit 0 (frontend defaults to 1)
+	Default     Expr        // evaluated at the current row only when no target exists
 	Star        bool
 	Distinct    bool
 	PartitionBy []Expr
@@ -808,6 +814,10 @@ func writeExpr(b *strings.Builder, e Expr) {
 	case *WindowExpr:
 		fmt.Fprintf(b, "WIN(%s,dist=%v,star=%v,", n.Func, n.Distinct, n.Star)
 		writeExpr(b, n.Arg)
+		if n.Func == WinLag || n.Func == WinLead {
+			fmt.Fprintf(b, ",offset=%d,default=", n.Offset)
+			writeExpr(b, n.Default)
+		}
 		b.WriteString(",part=[")
 		for i, p := range n.PartitionBy {
 			if i > 0 {

@@ -91,8 +91,7 @@ func TestCheckerEndToEndLLMLoop(t *testing.T) {
 		t.Logf("Compact LLM output:\n%s", compact)
 	})
 
-	t.Run("unsupported_pg18_window_lag_fast_fail", func(t *testing.T) {
-		// ROW_NUMBER is now supported; LAG/LEAD remain outside the formal subset and fast-fail cleanly.
+	t.Run("pg18_window_lag_first_row_is_null", func(t *testing.T) {
 		res := checker.Check(context.Background(), checker.Request{
 			Dialect:  dialect.Postgres,
 			DDL:      pgDDL,
@@ -100,8 +99,8 @@ func TestCheckerEndToEndLLMLoop(t *testing.T) {
 			Q2:       `SELECT id, total FROM orders`,
 			MaxBound: 3,
 		})
-		if res.Verdict != checker.VerdictUnsupported || res.NextAction != checker.ActionFallbackDBTest {
-			t.Fatalf("expected UNSUPPORTED + fallback_to_db_testing, got %+v", res)
+		if res.Verdict != checker.VerdictNotEquivalent || res.Counterexample == nil || res.Counterexample.Bound != 1 {
+			t.Fatalf("expected a one-row LAG counterexample, got %+v", res)
 		}
 	})
 

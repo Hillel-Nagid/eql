@@ -433,6 +433,7 @@ func (e *encoder) collectNeededTables() []string {
 			walkExpr(n.Arg)
 		case *ir.WindowExpr:
 			walkExpr(n.Arg)
+			walkExpr(n.Default)
 			for _, p := range n.PartitionBy {
 				walkExpr(p)
 			}

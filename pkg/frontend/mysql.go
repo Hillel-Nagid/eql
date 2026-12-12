@@ -300,18 +300,27 @@ func (l *mysqlLowerer) lowerSelect(st *ast.SelectStmt, parentScope *Scope) ir.Qu
 		return nil
 	}
 	prevWin := l.namedWindows
+	defer func() { l.namedWindows = prevWin }()
 	if len(st.WindowSpecs) > 0 {
 		l.namedWindows = make(map[string]*ast.WindowSpec, len(st.WindowSpecs))
 		for i := range st.WindowSpecs {
 			ws := &st.WindowSpecs[i]
 			if ws.Name.L != "" {
+				if l.namedWindows[ws.Name.L] != nil {
+					l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW", fmt.Sprintf("duplicate window %q", ws.Name.O), "")
+					return nil
+				}
 				l.namedWindows[ws.Name.L] = ws
+			}
+		}
+		for i := range st.WindowSpecs {
+			if l.resolveWindow(&ast.WindowSpec{Name: st.WindowSpecs[i].Name, OnlyAlias: true}) == nil {
+				return nil
 			}
 		}
 	} else {
 		l.namedWindows = nil
 	}
-	defer func() { l.namedWindows = prevWin }()
 	if st.Kind == ast.SelectStmtKindValues {
 		l.addBlocking(CodeUnsupportedOperator, CategoryUnsupported, "VALUES",
 			"standalone MySQL VALUES ROW(...) statements are not supported",
@@ -1712,20 +1721,40 @@ func promoteNumType(a, b schema.DataType) schema.DataType {
 
 func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, allowAgg bool) ir.Expr {
 	fn := strings.ToUpper(n.Name)
-	if !allowAgg {
+	if !allowAgg || sc.inWindow || l.inAgg {
 		l.addBlocking(CodeWindowFunction, CategorySchema, fn,
 			fmt.Sprintf("window function %s(...) OVER (...) is only allowed in SELECT and ORDER BY", fn),
 			"compute window functions in a CTE or derived table before filtering in WHERE")
 		return nil
 	}
+	if n.IgnoreNull || n.FromLast || n.Distinct {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "IGNORE NULLS, FROM LAST and DISTINCT window arguments are not supported", "")
+		return nil
+	}
+	sc.inWindow = true
+	defer func() { sc.inWindow = false }()
 	l.profile.HasWindowFunctions = true
 
+	var offset int64
+	var fallback ir.Expr
 	var wf ir.WindowFunc
 	var resType schema.DataType
 	var arg ir.Expr
 	var star bool
 
 	switch fn {
+	case "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE":
+		w, err := navigationArgs(fn, len(n.Args), func(i int) ir.Expr { return l.lowerExpr(n.Args[i], sc, true) },
+			func() (int64, bool) { return extractMySQLIntLit(n.Args[1]) }, &l.profile)
+		if err != nil {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, err.Error(), "")
+			return nil
+		}
+		if w == nil {
+			return nil
+		}
+		wf, arg, resType, offset, fallback = w.Func, w.Arg, w.Type, w.Offset, w.Default
+		l.issues = append(l.issues, windowTiesIssue(l.queryID, fn))
 	case "ROW_NUMBER":
 		wf = ir.WinRowNumber
 		resType = schema.TypeInt
@@ -1786,30 +1815,17 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 	default:
 		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn,
 			fmt.Sprintf("window function %s(...) OVER (...) is not supported by bounded VeriEQL encoding", fn),
-			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX")
+			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN, MAX")
 		return nil
 	}
 
-	spec := n.Spec
+	spec := l.resolveWindow(&n.Spec)
+	if spec == nil {
+		return nil
+	}
 	partClause := spec.PartitionBy
 	ordClause := spec.OrderBy
 	frameClause := spec.Frame
-	if ref := spec.Ref.L; ref != "" {
-		base, ok := l.namedWindows[ref]
-		if !ok {
-			l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW", fmt.Sprintf("unknown named window %q", spec.Ref.O), "")
-			return nil
-		}
-		if partClause == nil {
-			partClause = base.PartitionBy
-		}
-		if ordClause == nil {
-			ordClause = base.OrderBy
-		}
-		if frameClause == nil {
-			frameClause = base.Frame
-		}
-	}
 
 	var partBy []ir.Expr
 	if partClause != nil {
@@ -1891,12 +1907,20 @@ func (l *mysqlLowerer) lowerMySQLWindowFunc(n *ast.WindowFuncExpr, sc *Scope, al
 		if !ok {
 			return nil
 		}
+		if sb.Kind == ir.BoundUnboundedFollowing || eb.Kind == ir.BoundUnboundedPreceding ||
+			sb.Kind == ir.BoundCurrentRow && eb.Kind == ir.BoundPreceding ||
+			sb.Kind == ir.BoundFollowing && (eb.Kind == ir.BoundCurrentRow || eb.Kind == ir.BoundPreceding) {
+			l.addBlocking(CodeWindowFunction, CategorySchema, "WINDOW FRAME", "invalid window frame boundaries", "")
+			return nil
+		}
 		frame = &ir.WindowFrame{Mode: mode, Start: sb, End: eb}
 	}
 
 	return &ir.WindowExpr{
 		Func:        wf,
 		Arg:         arg,
+		Offset:      offset,
+		Default:     fallback,
 		Star:        star,
 		Distinct:    n.Distinct,
 		PartitionBy: partBy,

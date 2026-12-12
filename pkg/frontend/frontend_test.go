@@ -120,13 +120,13 @@ func TestVeriEQLLimitationsDetection(t *testing.T) {
 			t.Fatalf("[%s] expected ROW_NUMBER to be supported with caveat, got issues: %+v", d, pa.Issues)
 		}
 
-		// Unsupported window function (LAG) is still rejected
+		// LAG also depends on the order of peers.
 		pa = AnalyzePair(d,
 			"SELECT id, LAG(salary) OVER (ORDER BY id) FROM users",
 			"SELECT id, salary FROM users",
 			s, AnalyzeOptions{MaxBound: 3})
-		if pa.CanVerify() || !hasCode(pa.Issues, CodeWindowFunction) {
-			t.Fatalf("[%s] expected WINDOW_FUNCTION for unsupported LAG, got issues: %+v", d, pa.Issues)
+		if !pa.CanVerify() || !hasCode(pa.Issues, CodeWindowTiesCaveat) {
+			t.Fatalf("[%s] expected LAG to be supported with caveat, got issues: %+v", d, pa.Issues)
 		}
 
 		// Recursive CTE

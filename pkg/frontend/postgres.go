@@ -190,17 +190,26 @@ func (l *pgLowerer) lowerSelect(st *pg_query.SelectStmt, parentScope *Scope) ir.
 		return nil
 	}
 	prevWin := l.namedWindows
+	defer func() { l.namedWindows = prevWin }()
 	if len(st.GetWindowClause()) > 0 {
 		l.namedWindows = make(map[string]*pg_query.WindowDef, len(st.GetWindowClause()))
 		for _, wn := range st.GetWindowClause() {
 			if wd := wn.GetWindowDef(); wd != nil && wd.GetName() != "" {
-				l.namedWindows[strings.ToLower(wd.GetName())] = wd
+				name := wd.GetName()
+				if l.namedWindows[name] != nil {
+					l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW", fmt.Sprintf("duplicate window %q", name), "")
+					return nil
+				}
+				resolved := l.resolveWindow(wd, true)
+				if resolved == nil {
+					return nil
+				}
+				l.namedWindows[name] = resolved
 			}
 		}
 	} else {
 		l.namedWindows = nil
 	}
-	defer func() { l.namedWindows = prevWin }()
 
 	// Handle Set Operations (UNION / INTERSECT / EXCEPT).
 	if st.GetOp() != pg_query.SetOperation_SETOP_NONE && st.GetOp() != pg_query.SetOperation_SET_OPERATION_UNDEFINED {
@@ -2026,14 +2035,22 @@ const (
 )
 
 func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scope, allowAgg bool) ir.Expr {
-	if !allowAgg {
+	if !allowAgg || sc.inWindow || l.inAgg {
 		l.addBlocking(CodeWindowFunction, CategorySchema, fn,
 			fmt.Sprintf("window function %s(...) OVER (...) is only allowed in SELECT and ORDER BY", fn),
 			"compute window functions in a CTE or derived table before filtering in WHERE")
 		return nil
 	}
+	if fc.GetAggDistinct() || len(fc.GetAggOrder()) != 0 || fc.GetAggWithinGroup() {
+		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "DISTINCT and ordered arguments are not supported in window functions", "")
+		return nil
+	}
+	sc.inWindow = true
+	defer func() { sc.inWindow = false }()
 	l.profile.HasWindowFunctions = true
 
+	var offset int64
+	var fallback ir.Expr
 	var wf ir.WindowFunc
 	var resType schema.DataType
 	var arg ir.Expr
@@ -2057,6 +2074,26 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 	}
 
 	switch fn {
+	case "ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE":
+		if filterPred != nil || fc.GetAggStar() {
+			l.addBlocking(CodeWindowFunction, CategorySchema, fn, "FILTER and * require an aggregate window function", "")
+			return nil
+		}
+	}
+	switch fn {
+	case "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE":
+		args := fc.GetArgs()
+		w, err := navigationArgs(fn, len(args), func(i int) ir.Expr { return l.lowerExpr(args[i], sc, true) },
+			func() (int64, bool) { return pgExtractIntConst(args[1]) }, &l.profile)
+		if err != nil {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, err.Error(), "")
+			return nil
+		}
+		if w == nil {
+			return nil
+		}
+		wf, arg, resType, offset, fallback = w.Func, w.Arg, w.Type, w.Offset, w.Default
+		l.issues = append(l.issues, windowTiesIssue(l.queryID, fn))
 	case "ROW_NUMBER":
 		wf = ir.WinRowNumber
 		resType = schema.TypeInt
@@ -2118,36 +2155,19 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 	default:
 		l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn,
 			fmt.Sprintf("window function %s(...) OVER (...) is not supported by bounded VeriEQL encoding", fn),
-			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX")
+			"supported window functions: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN, MAX")
 		return nil
 	}
 
-	wd := fc.GetOver()
-	// Merge referenced named WINDOW definition if present (`OVER w`).
+	wd := l.resolveWindow(fc.GetOver(), false)
+	if wd == nil {
+		return nil
+	}
 	partNodes := wd.GetPartitionClause()
 	ordNodes := wd.GetOrderClause()
 	frameOpts := wd.GetFrameOptions()
 	startOff := wd.GetStartOffset()
 	endOff := wd.GetEndOffset()
-	if ref := strings.ToLower(wd.GetRefname()); ref != "" {
-		base, ok := l.namedWindows[ref]
-		if !ok {
-			l.addBlocking(CodeSyntaxError, CategorySchema, "WINDOW",
-				fmt.Sprintf("unknown named window %q", wd.GetRefname()), "")
-			return nil
-		}
-		if len(partNodes) == 0 {
-			partNodes = base.GetPartitionClause()
-		}
-		if len(ordNodes) == 0 {
-			ordNodes = base.GetOrderClause()
-		}
-		if frameOpts&pgFrameNonDefault == 0 {
-			frameOpts = base.GetFrameOptions()
-			startOff = base.GetStartOffset()
-			endOff = base.GetEndOffset()
-		}
-	}
 
 	var partBy []ir.Expr
 	for _, pn := range partNodes {
@@ -2163,6 +2183,10 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 		sb := on.GetSortBy()
 		if sb == nil {
 			continue
+		}
+		if sb.GetSortbyDir() == pg_query.SortByDir_SORTBY_USING {
+			l.addBlocking(CodeWindowFunction, CategoryUnsupported, fn, "window ORDER BY USING is not supported", "")
+			return nil
 		}
 		desc := sb.GetSortbyDir() == pg_query.SortByDir_SORTBY_DESC
 		nullsFirst := dialect.Postgres.DefaultNullsFirst(desc)
@@ -2191,6 +2215,8 @@ func (l *pgLowerer) lowerPGWindowFunc(fn string, fc *pg_query.FuncCall, sc *Scop
 	return &ir.WindowExpr{
 		Func:        wf,
 		Arg:         arg,
+		Offset:      offset,
+		Default:     fallback,
 		Star:        star,
 		Distinct:    fc.GetAggDistinct(),
 		PartitionBy: partBy,

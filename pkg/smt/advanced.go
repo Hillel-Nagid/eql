@@ -107,6 +107,8 @@ func (e *encoder) evalProjectWithWindows(proj *ir.Project, in *SymRel) (*SymRel,
 
 // evalWindowExprAll computes one WindowExpr across all N rows in O(N^2) quantifier-free SMT.
 func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal, error) {
+	prevDel := e.activeRowDel
+	defer func() { e.activeRowDel = prevDel }()
 	n := len(rows)
 	out := make([]SymVal, n)
 	if n == 0 {
@@ -116,6 +118,7 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 	// 1. Evaluate PARTITION BY keys per row.
 	partKeys := make([][]SymVal, n)
 	for i, r := range rows {
+		e.activeRowDel = r.Del
 		pks := make([]SymVal, len(w.PartitionBy))
 		for k, pe := range w.PartitionBy {
 			v, err := e.evalExpr(pe, r)
@@ -152,6 +155,7 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 	// 2. Evaluate ORDER BY keys per row & pairwise strict-precedence / equality matrices.
 	ordKeys := make([][]SymVal, n)
 	for i, r := range rows {
+		e.activeRowDel = r.Del
 		oks := make([]SymVal, len(w.OrderBy))
 		for k, okSpec := range w.OrderBy {
 			v, err := e.evalExpr(okSpec.Expr, r)
@@ -210,7 +214,48 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 		posInPart[i] = e.sc.Bind("wpos", Add(terms...))
 	}
 
+	var values []SymVal
 	switch w.Func {
+	case ir.WinLag, ir.WinLead, ir.WinFirstValue, ir.WinLastValue:
+		values = make([]SymVal, n)
+		for j, r := range rows {
+			e.activeRowDel = r.Del
+			v, err := e.evalExpr(w.Arg, r)
+			if err != nil {
+				return nil, err
+			}
+			values[j] = e.bindVal("warg", e.coerceType(v, w.Type))
+		}
+	}
+
+	switch w.Func {
+	case ir.WinLag, ir.WinLead:
+		// Offsets address the entire partition, independent of frame. A
+		// present NULL is a result, not a reason to use the default.
+		for i, r := range rows {
+			target := Sub(posInPart[i], IntLit(w.Offset))
+			if w.Func == ir.WinLead {
+				target = Add(posInPart[i], IntLit(w.Offset))
+			}
+			v := nullValOfType(w.Type)
+			found := make([]Term, n)
+			for j := range rows {
+				found[j] = e.sc.Bind("wmatch", And(Not(rows[j].Del), samePart[i][j], Eq(posInPart[j], target)))
+				v = iteSymVal(found[j], values[j], v)
+			}
+			if w.Default != nil {
+				present := Or(found...)
+				e.activeRowDel = Or(r.Del, present)
+				fallback, err := e.evalExpr(w.Default, r)
+				if err != nil {
+					return nil, err
+				}
+				v = iteSymVal(present, v, e.coerceType(fallback, w.Type))
+			}
+			out[i] = e.bindVal("wnav", v)
+		}
+		return out, nil
+
 	case ir.WinRowNumber:
 		for i := 0; i < n; i++ {
 			out[i] = SymVal{IsNull: False, Val: e.sc.Bind("rn", Add(posInPart[i], One)), Type: schema.TypeInt}
@@ -251,7 +296,7 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 		}
 		return out, nil
 
-	case ir.WinCount, ir.WinSum, ir.WinAvg, ir.WinMin, ir.WinMax:
+	case ir.WinCount, ir.WinSum, ir.WinAvg, ir.WinMin, ir.WinMax, ir.WinFirstValue, ir.WinLastValue:
 		// Build equivalent AggExpr and invoke evalAggFunc over each row's window frame!
 		var af ir.AggFunc
 		switch w.Func {
@@ -294,6 +339,7 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 		}
 
 		for i := 0; i < n; i++ {
+			e.activeRowDel = rows[i].Del
 			inFrame := make([]Term, n)
 			for j := 0; j < n; j++ {
 				inPart := And(Not(rows[j].Del), samePart[i][j])
@@ -339,6 +385,26 @@ func (e *encoder) evalWindowExprAll(w *ir.WindowExpr, rows []SymTuple) ([]SymVal
 					}
 					inFrame[j] = e.sc.Bind("wfr", And(inPart, loOK, hiOK))
 				}
+			}
+			if w.Func == ir.WinFirstValue || w.Func == ir.WinLastValue {
+				// Fold over slot order, retaining the extreme position, not
+				// the extreme value. Empty frames yield a typed NULL.
+				best := IntLit(int64(n))
+				if w.Func == ir.WinLastValue {
+					best = IntLit(-1)
+				}
+				v := nullValOfType(w.Type)
+				for j, member := range inFrame {
+					better := Lt(posInPart[j], best)
+					if w.Func == ir.WinLastValue {
+						better = Gt(posInPart[j], best)
+					}
+					take := e.sc.Bind("wtake", And(member, better))
+					best = e.sc.Bind("wbest", Ite(take, posInPart[j], best))
+					v = iteSymVal(take, values[j], v)
+				}
+				out[i] = e.bindVal("wv", v)
+				continue
 			}
 			outer := e.active
 			e.active = And(outer, Not(rows[i].Del))

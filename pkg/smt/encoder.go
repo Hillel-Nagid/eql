@@ -85,6 +85,7 @@ type VerifyOutcome struct {
 	Elapsed        time.Duration
 	ErrMsg         string
 	EncodingCost   int64
+	ProofScope     *ProofScope
 }
 
 // Engine executes VeriEQL bounded equivalence verification using Z3.
@@ -102,7 +103,7 @@ func (eng *Engine) VerifyAtBound(ctx context.Context, req VerifyRequest) VerifyO
 	if err != nil {
 		return VerifyOutcome{Bound: req.Bound, Status: StatusError, ErrMsg: err.Error()}
 	}
-	return eng.solvePlan(ctx, plan)
+	return eng.solveScoped(ctx, plan)
 }
 
 func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutcome {
@@ -115,6 +116,9 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 		return VerifyOutcome{Bound: req.Bound, Status: StatusUnknown, EncodingCost: plan.cost,
 			ErrMsg: fmt.Sprintf("estimated encoding cost %d exceeds budget %d; reduce the bound or set table bounds", plan.cost, budget)}
 	}
+	if err := ctx.Err(); err != nil {
+		return VerifyOutcome{Bound: req.Bound, Status: StatusTimeout, ErrMsg: err.Error(), EncodingCost: plan.cost}
+	}
 	enc := newEncoder(req)
 	r1, r2, err := enc.encodeAll()
 	if err != nil {
@@ -124,6 +128,26 @@ func (eng *Engine) solvePlan(ctx context.Context, plan encodingPlan) VerifyOutco
 			ErrMsg:       err.Error(),
 			EncodingCost: plan.cost,
 		}
+	}
+
+	if plan.proofOnly {
+		// A locally comparable coercion (e.g. date to timestamp) is not
+		// necessarily interchangeable in the parent's expression.
+		attrs := req.Q1.OutputAttrs()
+		for _, rel := range []*SymRel{r1, r2} {
+			if !slices.Equal(rel.Attrs, attrs) {
+				return VerifyOutcome{Status: StatusUnknown}
+			}
+			for _, row := range rel.Rows {
+				for i, col := range row.Cols {
+					if col.Type != attrs[i].Type || col.Val.Sort != dataTypeToSort(col.Type) {
+						return VerifyOutcome{Status: StatusUnknown}
+					}
+				}
+			}
+		}
+		res := eng.Solver.Solve(ctx, enc.sc.Render(nil), req.Timeout)
+		return VerifyOutcome{Bound: req.Bound, Status: res.Status, Elapsed: res.Elapsed, EncodingCost: plan.cost}
 	}
 
 	// Collect all symbolic variables we need from Z3 if `sat` (counterexample).

@@ -54,7 +54,8 @@ type encodingPlan struct {
 	cost int64
 	ctes map[string]int64
 	// Only closed plans with deterministic operations can be lifted.
-	closed bool
+	closed    bool
+	proofOnly bool
 }
 
 func product(a, b int64) int64 {
@@ -233,6 +234,11 @@ func (p *encodingPlan) expr(ex ir.Expr, calls, groupSize int64) {
 		return
 	}
 	p.charge(calls)
+	// Literal interning order and mixed collations are not invariant under
+	// extraction. Keep such queries in their original encoding context.
+	if ex.ExprType() == schema.TypeString || ex.ExprType() == schema.TypeUnknown {
+		p.closed = false
+	}
 	child := func(x ir.Expr) { p.expr(x, calls, groupSize) }
 	switch n := ex.(type) {
 	case *ir.ColRef:
@@ -267,6 +273,7 @@ func (p *encodingPlan) expr(ex ir.Expr, calls, groupSize int64) {
 			child(a)
 		}
 	case *ir.FuncExpr:
+		p.closed = false
 		for _, a := range n.Args {
 			child(a)
 		}
